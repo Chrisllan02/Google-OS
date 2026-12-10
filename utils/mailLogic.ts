@@ -1455,10 +1455,15 @@ export function filterEmails(
         email.to || '',
         email.cc || '',
         email.subject,
-        email.preview,
-        email.body || '',
+        extractReadableEmailText(email.preview),
+        extractReadableEmailText(email.body || ''),
         ...(email.attachments || []).map((a) => a.name),
-        ...(email.messages || []).map((m) => `${m.from} ${m.body} ${(m.attachments || []).map((a) => a.name).join(' ')}`),
+        ...(email.messages || []).map(
+          (m) =>
+            `${m.from} ${extractReadableEmailText(m.body || m.plainBody || '')} ${(m.attachments || [])
+              .map((a) => a.name)
+              .join(' ')}`,
+        ),
       ]
         .join(' ')
         .toLowerCase();
@@ -1705,7 +1710,7 @@ export function applyAutoFilterRules(
       return email;
     }
     if (wordsTerm || excludeTerm) {
-      const hay = `${email.subject} ${email.preview} ${email.body || ''}`.toLowerCase();
+      const hay = `${email.subject} ${extractReadableEmailText(email.preview)} ${extractReadableEmailText(email.body || '')}`.toLowerCase();
       if (wordsTerm && !hay.includes(wordsTerm)) return email;
       if (excludeTerm && hay.includes(excludeTerm)) return email;
     }
@@ -1727,7 +1732,7 @@ export function applyAutoFilterRules(
       updated.rawLabelIds = mutateRawLabels(updated.rawLabelIds, ['STARRED'], []);
     }
     if (rule.archiveImmediately && updated.folder === 'inbox') {
-      updated.folder = 'archive';
+      updated.folder = 'all';
       updated.rawLabelIds = mutateRawLabels(updated.rawLabelIds, [], ['INBOX']);
     }
     return updated;
@@ -1740,7 +1745,7 @@ export function getSmartRepliesForEmail(email?: Partial<EmailItem> | null): stri
 
   if (text.includes('dashboard') || text.includes('kpi') || text.includes('métrica') || text.includes('relatório')) {
     return [
-      'Obrigado, Gabriel! Vou revisar os KPIs ainda hoje.',
+      'Obrigado! Vou revisar os KPIs ainda hoje.',
       'Excelente trabalho! Dados validados da minha parte ✓',
       'Pode compartilhar o link atualizado da planilha?',
     ];

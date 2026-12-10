@@ -1,3 +1,5 @@
+import { sanitizeCsvCell } from './sanitize';
+
 export type FormQuestionType =
   | 'short_text'
   | 'paragraph'
@@ -472,14 +474,6 @@ export function computeFormAnalytics(form: WorkspaceFormItem): FormQuestionAnaly
   });
 }
 
-function escapeCsvFormulaCell(raw: string): string {
-  const str = String(raw ?? '');
-  const trimmedStart = str.replace(/^[\t\r\n ]+/, '');
-  const neutralized = /^[=+\-@]/.test(trimmedStart) ? `'${str}` : str;
-  const escaped = neutralized.replace(/"/g, '""');
-  return `"${escaped}"`;
-}
-
 export function exportFormResponsesToCsv(form: WorkspaceFormItem): string {
   const headers = [
     'Data/Hora',
@@ -495,7 +489,14 @@ export function exportFormResponsesToCsv(form: WorkspaceFormItem): string {
     }),
   ]);
   return [headers, ...rows]
-    .map((row) => row.map(escapeCsvFormulaCell).join(','))
+    .map((row) =>
+      row
+        .map((cell) => {
+          const neutralized = sanitizeCsvCell(cell, { allowNegativeNumbers: true });
+          return `"${neutralized.replace(/"/g, '""')}"`;
+        })
+        .join(','),
+    )
     .join('\n');
 }
 

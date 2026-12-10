@@ -372,3 +372,66 @@ test('createDemoDriveBundle covers Meu Drive, nested folders, Shared, Starred, S
   assert.equal(trash.files.length, 1);
 });
 
+test('filterAndSortDriveItems supports multiple type: tokens, word-boundary owner:me without corrupting owner:melissa, and NaN-safe activity sorting', () => {
+  const edgeItems: EnrichedDriveItem[] = [
+    {
+      id: 'ed_1',
+      name: 'Relatório Melissa',
+      type: 'doc',
+      owner: 'owner:melissa',
+      ownedByMe: false,
+      date: 'Hoje',
+      lastOpenedIso: 'invalid-date',
+      modifiedIso: 'also-invalid',
+    },
+    {
+      id: 'ed_2',
+      name: 'Contrato Final',
+      type: 'pdf',
+      owner: 'eu',
+      ownedByMe: true,
+      date: 'Hoje',
+      lastOpenedIso: new Date(NOW - 5000).toISOString(),
+    },
+    {
+      id: 'ed_3',
+      name: 'Planilha Extra',
+      type: 'sheet',
+      owner: 'eu',
+      ownedByMe: true,
+      date: 'Hoje',
+      lastOpenedIso: new Date(NOW - 1000).toISOString(),
+    },
+  ];
+
+  // owner:me must not corrupt owner:melissa
+  const melissaSearch = filterAndSortDriveItems(edgeItems, {
+    category: 'my-drive',
+    currentFolderId: null,
+    searchQuery: 'owner:melissa',
+  });
+  assert.deepEqual(melissaSearch.files.map((f) => f.id), ['ed_1']);
+
+  // Multiple type: tokens should match any of the specified types
+  const multiType = filterAndSortDriveItems(edgeItems, {
+    category: 'my-drive',
+    currentFolderId: null,
+    searchQuery: 'type:doc type:pdf',
+  });
+  assert.deepEqual(
+    multiType.files.map((f) => f.id).sort(),
+    ['ed_1', 'ed_2']
+  );
+
+  // Recent sort with invalid ISO timestamps must remain deterministic and not produce NaN
+  const recentSorted = filterAndSortDriveItems(edgeItems, {
+    category: 'recent',
+    currentFolderId: null,
+  });
+  assert.deepEqual(
+    recentSorted.files.map((f) => f.id),
+    ['ed_3', 'ed_2', 'ed_1']
+  );
+});
+
+

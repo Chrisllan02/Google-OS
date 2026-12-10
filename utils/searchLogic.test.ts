@@ -141,3 +141,106 @@ test('type:sheet, is:unread, has:attachment, and from: strictly scope results ac
   assert.equal(fromGabriel.tasks[0].id, 't1');
   assert.equal(fromGabriel.notes.length, 0);
 });
+
+test('matchesDateFilter rejects items without date and future dates in recent filters', () => {
+  const now = new Date('2026-11-18T12:00:00.000Z');
+  const dataset = {
+    emails: [
+      { id: 'e_today', subject: 'Hoje', sender: 'Ana', senderInit: 'A', preview: '', time: '2026-11-18T10:00:00.000Z', folder: 'inbox' as const, read: true },
+      { id: 'e_nodate', subject: 'Sem data', sender: 'Ana', senderInit: 'A', preview: '', time: '', folder: 'inbox' as const, read: true },
+    ],
+    files: [
+      { id: 'f_future', name: 'Futuro.docx', type: 'doc', owner: 'eu', date: '', modifiedIso: '2026-11-22T12:00:00.000Z' },
+      { id: 'f_nodate', name: 'SemData.docx', type: 'doc', owner: 'eu', date: '' },
+      { id: 'f_recent', name: 'Recente.docx', type: 'doc', owner: 'eu', date: '', modifiedIso: '2026-11-15T12:00:00.000Z' },
+    ],
+    events: [
+      { id: 'ev_future', title: 'Reunião futura', start: '2026-11-20T12:00:00.000Z', end: '2026-11-20T13:00:00.000Z', calendarId: 'primary' },
+      { id: 'ev_tomorrow_early', title: 'Madrugada amanhã', start: '2026-11-19T12:00:00.000Z', end: '2026-11-19T13:00:00.000Z', calendarId: 'primary' },
+      { id: 'ev_today_later', title: 'Mais tarde hoje', start: '2026-11-18T18:00:00.000Z', end: '2026-11-18T19:00:00.000Z', calendarId: 'primary' },
+    ],
+    tasks: [
+      { id: 't_nodate', title: 'Tarefa sem data', completed: false },
+      { id: 't_future', title: 'Tarefa futura', completed: false, date: '2026-11-25T10:00:00.000Z' },
+    ],
+    notes: [
+      { id: 1, title: 'Nota sem data', content: 'abc', color: 'yellow', pinned: false, date: '' },
+    ],
+  };
+
+  const todayRes = filterWorkspaceSearchResults(dataset, {
+    query: '',
+    typeFilter: 'all',
+    dateFilter: 'today',
+    senderFilter: '',
+    now,
+  });
+  assert.deepEqual(todayRes.emails.map((e) => e.id), ['e_today']);
+  assert.deepEqual(todayRes.files.map((f) => f.id), []);
+  assert.deepEqual(todayRes.events.map((ev) => ev.id), ['ev_today_later']);
+  assert.deepEqual(todayRes.tasks.map((t) => t.id), []);
+  assert.deepEqual(todayRes.notes.map((n) => n.id), []);
+
+  const sevenDaysRes = filterWorkspaceSearchResults(dataset, {
+    query: '',
+    typeFilter: 'all',
+    dateFilter: '7d',
+    senderFilter: '',
+    now,
+  });
+  assert.deepEqual(sevenDaysRes.emails.map((e) => e.id), ['e_today']);
+  assert.deepEqual(sevenDaysRes.files.map((f) => f.id), ['f_recent']);
+  assert.deepEqual(sevenDaysRes.events.map((ev) => ev.id), ['ev_today_later']);
+  assert.deepEqual(sevenDaysRes.tasks.map((t) => t.id), []);
+  assert.deepEqual(sevenDaysRes.notes.map((n) => n.id), []);
+
+  const thirtyDaysRes = filterWorkspaceSearchResults(dataset, {
+    query: '',
+    typeFilter: 'all',
+    dateFilter: '30d',
+    senderFilter: '',
+    now,
+  });
+  assert.equal(thirtyDaysRes.events.some((ev) => ev.id === 'ev_future'), false);
+  assert.equal(thirtyDaysRes.tasks.some((t) => t.id === 't_future'), false);
+});
+
+test('parseSearchOperators and filterWorkspaceSearchResults handle multiple from: and type: operators', () => {
+  const parsed = parseSearchOperators('relatorio from:ana from:gabriel type:doc type:sheet');
+  assert.equal(parsed.cleanQuery, 'relatorio');
+  assert.deepEqual(parsed.fromTokens, ['ana', 'gabriel']);
+  assert.deepEqual(parsed.typeTokens, ['doc', 'sheet']);
+
+  const dataset = {
+    emails: [
+      { id: 'e1', subject: 'Relatorio Q4', sender: 'Ana Lima', senderInit: 'A', preview: '', time: 'Hoje', folder: 'inbox' as const, read: true },
+      { id: 'e2', subject: 'Relatorio Q4', sender: 'Gabriel Silva', senderInit: 'G', preview: '', time: 'Hoje', folder: 'inbox' as const, read: true },
+      { id: 'e3', subject: 'Relatorio Q4', sender: 'Carlos Souza', senderInit: 'C', preview: '', time: 'Hoje', folder: 'inbox' as const, read: true },
+    ],
+    files: [
+      { id: 'f1', name: 'Relatorio.docx', type: 'doc', owner: 'eu', date: 'Hoje' },
+      { id: 'f2', name: 'Relatorio.xlsx', type: 'sheet', owner: 'eu', date: 'Hoje' },
+      { id: 'f3', name: 'Relatorio.pptx', type: 'slide', owner: 'eu', date: 'Hoje' },
+    ],
+    events: [],
+    tasks: [],
+    notes: [],
+  };
+
+  const multiFrom = filterWorkspaceSearchResults(dataset, {
+    query: 'relatorio from:ana from:gabriel',
+    typeFilter: 'emails',
+    dateFilter: 'any',
+    senderFilter: '',
+  });
+  assert.deepEqual(multiFrom.emails.map((e) => e.id), ['e1', 'e2']);
+
+  const multiType = filterWorkspaceSearchResults(dataset, {
+    query: 'relatorio type:doc type:sheet',
+    typeFilter: 'all',
+    dateFilter: 'any',
+    senderFilter: '',
+  });
+  assert.deepEqual(multiType.files.map((f) => f.id), ['f1', 'f2']);
+  assert.equal(multiType.emails.length, 0);
+});

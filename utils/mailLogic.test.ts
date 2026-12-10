@@ -1031,7 +1031,9 @@ test('applyAutoFilterRules handles to/hasWords/excludeWords and cleanly archives
     archiveImmediately: true,
   });
 
-  assert.equal(result.folder, 'archive');
+  assert.equal(result.folder, 'all');
+  assert.equal(emailBelongsToFolder(result, 'inbox'), false);
+  assert.equal(emailBelongsToFolder(result, 'all'), true);
   assert.equal(result.isImportant, true);
   assert.equal(result.isStarred, true);
   assert.ok(result.labels?.includes('label_finance'));
@@ -1059,6 +1061,54 @@ test('createDemoMailBundle delivers 15 descending inbox conversations with consi
   for (let i = 1; i < inbox.length; i += 1) {
     assert.ok((inbox[i - 1].timestampMs || 0) >= (inbox[i].timestampMs || 0));
   }
+});
+
+test('filterEmails and applyAutoFilterRules ignore HTML tags/attributes/styles during text search and archive rules map to folder all', async () => {
+  const { applyAutoFilterRules } = await import('./mailLogic');
+  const htmlEmail: EmailItem = {
+    id: 'html-1',
+    threadId: 'thr-html-1',
+    sender: 'Portal Bancário',
+    senderInit: 'PB',
+    senderEmail: 'avisos@banco.com.br',
+    subject: 'Comprovante mensal',
+    preview: 'Pagamento confirmado',
+    body: '<html><head><style>.box { color: red; }</style></head><body><table style="color: blue;"><tr><td><a href="https://banco.com.br/recibo">Pagamento confirmado em 08/12</a></td></tr></table></body></html>',
+    time: '08/12 11:00',
+    timestampMs: Date.UTC(2026, 11, 8, 14, 0),
+    folder: 'inbox',
+    read: false,
+    rawLabelIds: ['INBOX', 'UNREAD'],
+  };
+
+  // HTML tag/style/attribute tokens must NOT trigger false positives
+  for (const noiseTerm of ['table', 'style', 'color', 'https']) {
+    const noiseRes = filterEmails([htmlEmail], { folder: 'inbox', searchQuery: noiseTerm });
+    assert.equal(noiseRes.length, 0, `Search for "${noiseTerm}" should not match HTML markup`);
+  }
+
+  // Real visible body text must still match
+  const realMatch = filterEmails([htmlEmail], { folder: 'inbox', searchQuery: 'confirmado' });
+  assert.equal(realMatch.length, 1);
+
+  // applyAutoFilterRules must also ignore HTML markup and archive into folder 'all'
+  const [noMatchRule] = applyAutoFilterRules([htmlEmail], {
+    id: 'rule-noise',
+    hasWords: 'table',
+    archiveImmediately: true,
+  });
+  assert.equal(noMatchRule.folder, 'inbox');
+
+  const [archivedRule] = applyAutoFilterRules([htmlEmail], {
+    id: 'rule-real',
+    hasWords: 'confirmado',
+    archiveImmediately: true,
+  });
+  assert.equal(archivedRule.folder, 'all');
+  assert.ok(!archivedRule.rawLabelIds?.includes('INBOX'));
+
+  const replies = getSmartRepliesForEmail(SAMPLE_EMAILS[0]);
+  assert.equal(replies.some((r) => r.includes('Gabriel')), false);
 });
 
 

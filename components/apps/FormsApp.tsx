@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -83,6 +83,8 @@ export default function FormsApp({
   const [isSaving, setIsSaving] = useState(false);
   const [isCreating, setIsCreating] = useState(false);
   const [dirtyFormIds, setDirtyFormIds] = useState<Record<string, boolean>>({});
+  const dirtyFormIdsRef = useRef(dirtyFormIds);
+  dirtyFormIdsRef.current = dirtyFormIds;
 
   // Live preview / test submission state
   const [previewAnswers, setPreviewAnswers] = useState<Record<string, string | string[]>>({});
@@ -131,6 +133,31 @@ export default function FormsApp({
     setPreviewSubmitted(false);
     setIndividualIdx(0);
   }, [activeForm?.id]);
+
+  useEffect(() => {
+    if (activeTab !== 'responses' || !activeForm || activeForm.source !== 'google') return;
+    let cancelled = false;
+    bridge
+      .refreshFormResponses(activeForm.id)
+      .then((updated) => {
+        if (cancelled || !updated) return;
+        setForms((prev) =>
+          prev.map((f) =>
+            f.id === updated.id
+              ? dirtyFormIdsRef.current[updated.id]
+                ? { ...f, responses: updated.responses, updatedAt: updated.updatedAt }
+                : updated
+              : f,
+          ),
+        );
+      })
+      .catch(() => {
+        // Keep cached responses when offline
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, activeForm?.id, activeForm?.source]);
 
   const updateActiveFormLocal = (updater: (form: WorkspaceFormItem) => WorkspaceFormItem) => {
     if (!activeForm) return;
@@ -1165,9 +1192,9 @@ export default function FormsApp({
 
                         {q.type === 'multiple_choice' && (
                           <div className="space-y-2">
-                            {(q.options || []).map((opt) => (
+                            {(q.options || []).map((opt, optIdx) => (
                               <label
-                                key={opt}
+                                key={`${q.id}_opt_${optIdx}`}
                                 className="flex items-center gap-2.5 text-sm cursor-pointer min-h-[32px]"
                               >
                                 <input
@@ -1187,11 +1214,11 @@ export default function FormsApp({
 
                         {q.type === 'checkboxes' && (
                           <div className="space-y-2">
-                            {(q.options || []).map((opt) => {
+                            {(q.options || []).map((opt, optIdx) => {
                               const checked = Array.isArray(val) && val.includes(opt);
                               return (
                                 <label
-                                  key={opt}
+                                  key={`${q.id}_opt_${optIdx}`}
                                   className="flex items-center gap-2.5 text-sm cursor-pointer min-h-[32px]"
                                 >
                                   <input
@@ -1216,9 +1243,9 @@ export default function FormsApp({
                             className={`w-full sm:w-64 px-3 py-2 min-h-[40px] text-sm rounded-xl border outline-none cursor-pointer ${inputBg}`}
                           >
                             <option value="">Escolher...</option>
-                            {(q.options || []).map((opt) => (
+                            {(q.options || []).map((opt, optIdx) => (
                               <option
-                                key={opt}
+                                key={`${q.id}_opt_${optIdx}`}
                                 value={opt}
                                 className={isDarkMode ? 'bg-[#1a1f2b]' : 'bg-white'}
                               >

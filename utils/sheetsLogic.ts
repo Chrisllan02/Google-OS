@@ -421,6 +421,178 @@ function matchesCriterion(cellVal: string | number, criterionRaw: string): boole
   return evaluateCondition(cellVal, '=', cleanCrit);
 }
 
+function splitLogicalComparison(
+  clause: string
+): { left: string; op: string; right: string } | null {
+  let inDoubleQuotes = false;
+  let inSingleQuotes = false;
+  let parenDepth = 0;
+
+  for (let i = 0; i < clause.length; i++) {
+    const ch = clause[i];
+    if (ch === '"' && !inSingleQuotes) {
+      inDoubleQuotes = !inDoubleQuotes;
+      continue;
+    }
+    if (ch === "'" && !inDoubleQuotes) {
+      inSingleQuotes = !inSingleQuotes;
+      continue;
+    }
+    if (inDoubleQuotes || inSingleQuotes) continue;
+
+    if (ch === '(') {
+      parenDepth++;
+      continue;
+    }
+    if (ch === ')') {
+      if (parenDepth > 0) parenDepth--;
+      continue;
+    }
+    if (parenDepth !== 0) continue;
+
+    const twoChar = clause.slice(i, i + 2);
+    if (twoChar === '>=' || twoChar === '<=' || twoChar === '<>' || twoChar === '!=') {
+      if (i > 0 && i + 2 < clause.length) {
+        return { left: clause.slice(0, i), op: twoChar, right: clause.slice(i + 2) };
+      }
+      return null;
+    }
+    if (ch === '=' || ch === '>' || ch === '<') {
+      if (i > 0 && i + 1 < clause.length) {
+        return { left: clause.slice(0, i), op: ch, right: clause.slice(i + 1) };
+      }
+      return null;
+    }
+  }
+  return null;
+}
+
+function isSingleQuotedLiteral(str: string): boolean {
+  if (!str.startsWith('"') || !str.endsWith('"') || str.length < 2) return false;
+  for (let i = 1; i < str.length - 1; i++) {
+    if (str[i] === '"') {
+      if (str[i + 1] === '"') {
+        i++;
+      } else {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function matchStandaloneFunctionCall(
+  trimmed: string
+): { fnName: string; inside: string } | null {
+  const startMatch = trimmed.match(/^([A-Za-zÀ-ÿ0-9_.]+)\(/);
+  if (!startMatch) return null;
+  const openIdx = startMatch[1].length;
+  let depth = 0;
+  let inDoubleQuotes = false;
+  let inSingleQuotes = false;
+
+  for (let i = openIdx; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (ch === '"' && !inSingleQuotes) {
+      inDoubleQuotes = !inDoubleQuotes;
+      continue;
+    }
+    if (ch === "'" && !inDoubleQuotes) {
+      inSingleQuotes = !inSingleQuotes;
+      continue;
+    }
+    if (inDoubleQuotes || inSingleQuotes) continue;
+
+    if (ch === '(') {
+      depth++;
+    } else if (ch === ')') {
+      depth--;
+      if (depth === 0) {
+        if (i === trimmed.length - 1) {
+          return {
+            fnName: startMatch[1],
+            inside: trimmed.slice(openIdx + 1, i),
+          };
+        }
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function replaceTopLevelFunctionCalls(
+  expr: string,
+  cells: Record<string, SheetCell>,
+  namedRanges: NamedRange[],
+  visited: Set<string>,
+  allSheets: SheetTab[]
+): string {
+  let out = '';
+  let i = 0;
+  let inDoubleQuotes = false;
+  let inSingleQuotes = false;
+
+  while (i < expr.length) {
+    const ch = expr[i];
+    if (ch === '"' && !inSingleQuotes) {
+      inDoubleQuotes = !inDoubleQuotes;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === "'" && !inDoubleQuotes) {
+      inSingleQuotes = !inSingleQuotes;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (!inDoubleQuotes && !inSingleQuotes && /[A-Za-zÀ-ÿ0-9_.]/.test(ch)) {
+      const rest = expr.slice(i);
+      const fnStart = rest.match(/^([A-Za-zÀ-ÿ0-9_.]+)\(/);
+      if (fnStart && (i === 0 || !/[A-Za-zÀ-ÿ0-9_.]/.test(expr[i - 1]))) {
+        const openIdx = i + fnStart[1].length;
+        let depth = 0;
+        let dq = false;
+        let sq = false;
+        let closeIdx = -1;
+        for (let j = openIdx; j < expr.length; j++) {
+          const c = expr[j];
+          if (c === '"' && !sq) {
+            dq = !dq;
+            continue;
+          }
+          if (c === "'" && !dq) {
+            sq = !sq;
+            continue;
+          }
+          if (dq || sq) continue;
+          if (c === '(') depth++;
+          else if (c === ')') {
+            depth--;
+            if (depth === 0) {
+              closeIdx = j;
+              break;
+            }
+          }
+        }
+        if (closeIdx !== -1) {
+          const callStr = expr.slice(i, closeIdx + 1);
+          const res = evaluateExpression(callStr, cells, namedRanges, visited, allSheets);
+          if (typeof res === 'string' && res.startsWith('#')) throw new Error(res);
+          const numVal = typeof res === 'number' ? res : parseNumericValue(res);
+          out += String(numVal ?? 0);
+          i = closeIdx + 1;
+          continue;
+        }
+      }
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
 function evaluateLogicalClause(
   clause: string,
   cells: Record<string, SheetCell>,
@@ -428,12 +600,12 @@ function evaluateLogicalClause(
   visited: Set<string>,
   allSheets: SheetTab[] = []
 ): boolean {
-  const condMatch = clause.match(/^(.+?)(>=|<=|<>|!=|>|<|=)(.+)$/);
+  const condMatch = splitLogicalComparison(clause);
   if (condMatch) {
-    const left = evaluateExpression(condMatch[1], cells, namedRanges, visited, allSheets);
-    const right = evaluateExpression(condMatch[3], cells, namedRanges, visited, allSheets);
+    const left = evaluateExpression(condMatch.left, cells, namedRanges, visited, allSheets);
+    const right = evaluateExpression(condMatch.right, cells, namedRanges, visited, allSheets);
     if (typeof left !== 'object' && typeof right !== 'object') {
-      return evaluateCondition(left, condMatch[2], right);
+      return evaluateCondition(left, condMatch.op, right);
     }
     return false;
   }
@@ -451,8 +623,8 @@ function evaluateExpression(
   const trimmed = expr.trim();
   if (!trimmed) return '';
 
-  if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
-    return trimmed.slice(1, -1);
+  if (isSingleQuotedLiteral(trimmed)) {
+    return trimmed.slice(1, -1).replace(/""/g, '"');
   }
 
   const directNum = parseNumericValue(trimmed);
@@ -470,10 +642,10 @@ function evaluateExpression(
     }
   }
 
-  const fnMatch = trimmed.match(/^([A-Za-zÀ-ÿ0-9_.]+)\(([\s\S]*)\)$/);
+  const fnMatch = matchStandaloneFunctionCall(trimmed);
   if (fnMatch) {
-    const fnName = fnMatch[1].toUpperCase();
-    const inside = fnMatch[2];
+    const fnName = fnMatch.fnName.toUpperCase();
+    const inside = fnMatch.inside;
     const args = splitTopLevelArgs(inside);
 
     switch (fnName) {
@@ -845,11 +1017,7 @@ function evaluateExpression(
     return refEval.value === '' ? 0 : refEval.value;
   }
 
-  let arithmeticStr = trimmed.replace(/([A-Za-zÀ-ÿ0-9_.]+)\(([^()]*)\)/g, (full) => {
-    const res = evaluateExpression(full, cells, namedRanges, visited, allSheets);
-    if (typeof res === 'string' && res.startsWith('#')) throw new Error(res);
-    return typeof res === 'number' ? String(res) : '0';
-  });
+  let arithmeticStr = replaceTopLevelFunctionCalls(trimmed, cells, namedRanges, visited, allSheets);
 
   arithmeticStr = arithmeticStr.replace(/\$?[A-Za-z]+\$?\d+/g, (match) => {
     const c = cellIdToCoord(match);
@@ -1084,15 +1252,19 @@ export function shiftFormulaReferences(
   minCol = 0
 ): string {
   if (!formula.startsWith('=')) return formula;
-  return formula.replace(/(\$?)([A-Za-z]+)(\$?)(\d+)/g, (full, colDollar, colLetters, rowDollar, rowDigits) => {
-    const c = letterToColIndex(colLetters);
-    const r = parseInt(rowDigits, 10) - 1;
-    if (r < 0 || c < 0) return full;
+  return formula.replace(
+    /"(?:""|[^"])*"|(\$?)([A-Za-z]+)(\$?)(\d+)/g,
+    (full, colDollar, colLetters, rowDollar, rowDigits) => {
+      if (full.startsWith('"')) return full;
+      const c = letterToColIndex(colLetters);
+      const r = parseInt(rowDigits, 10) - 1;
+      if (r < 0 || c < 0) return full;
 
-    const nextC = !colDollar && c >= minCol ? Math.max(0, c + colDelta) : c;
-    const nextR = !rowDollar && r >= minRow ? Math.max(0, r + rowDelta) : r;
-    return `${colDollar}${colIndexToLetter(nextC)}${rowDollar}${nextR + 1}`;
-  });
+      const nextC = !colDollar && c >= minCol ? Math.max(0, c + colDelta) : c;
+      const nextR = !rowDollar && r >= minRow ? Math.max(0, r + rowDelta) : r;
+      return `${colDollar}${colIndexToLetter(nextC)}${rowDollar}${nextR + 1}`;
+    }
+  );
 }
 
 export function insertRowInCells(

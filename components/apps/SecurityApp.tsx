@@ -1,10 +1,10 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Shield,
   ShieldCheck,
   Key,
+  KeyRound,
   RefreshCw,
-  QrCode,
   Activity,
   X,
   CheckCircle2,
@@ -35,6 +35,7 @@ import {
   evaluateSecurityChecklist,
   filterAuditLogs,
   generateBackupCodes,
+  getLocalIsoDate,
   getTotpRemainingSeconds,
   isValidSixDigitCode,
   revokeActiveSession,
@@ -103,45 +104,6 @@ function buildCurrentBrowserSession(sessionId: string): ActiveSession {
   };
 }
 
-// Deterministic geometric QR preview SVG generated from the secret string (zero external requests)
-function SecretQrPreview({ secret }: { secret: string }) {
-  const size = 9;
-  const cells: boolean[] = [];
-  for (let r = 0; r < size; r++) {
-    for (let c = 0; c < size; c++) {
-      const isCorner =
-        (r < 3 && c < 3) || (r < 3 && c >= size - 3) || (r >= size - 3 && c < 3);
-      if (isCorner) {
-        cells.push(true);
-      } else {
-        const ch = secret.charCodeAt((r * size + c) % Math.max(1, secret.length)) || 65;
-        cells.push((ch + r * 3 + c * 7) % 2 === 0);
-      }
-    }
-  }
-  return (
-    <svg
-      viewBox={`0 0 ${size} ${size}`}
-      className="w-20 h-20 rounded-lg bg-white p-1.5 border border-gray-200 shrink-0"
-      aria-label="QR Code TOTP"
-    >
-      {cells.map((on, idx) =>
-        on ? (
-          <rect
-            key={idx}
-            x={idx % size}
-            y={Math.floor(idx / size)}
-            width={0.92}
-            height={0.92}
-            fill="#111827"
-            rx={0.12}
-          />
-        ) : null
-      )}
-    </svg>
-  );
-}
-
 export default function SecurityApp({
   onClose,
   data,
@@ -164,6 +126,8 @@ export default function SecurityApp({
   const [currentSessionId] = useState<string>(() => getOrCreateBrowserSessionId());
   const [testTotpInput, setTestTotpInput] = useState('');
   const [testTotpStatus, setTestTotpStatus] = useState<'idle' | 'ok' | 'fail'>('idle');
+  const didMountSessionsRef = useRef(false);
+  const skipNextSessionsCloudPersistRef = useRef(false);
 
   // Sessions & connected third-party OAuth apps (synced across devices via Firestore)
   const [sessions, setSessions] = useState<ActiveSession[]>(() => {
@@ -213,10 +177,18 @@ export default function SecurityApp({
     : 'bg-gray-50 border-gray-200 text-[#202124] placeholder:text-gray-400 focus:border-[#1A73E8] focus:bg-white';
 
   useEffect(() => {
+    if (!didMountSessionsRef.current) {
+      didMountSessionsRef.current = true;
+      return;
+    }
     try {
       localStorage.setItem(SESSIONS_KEY, JSON.stringify(sessions));
     } catch {
       // ignore storage errors
+    }
+    if (skipNextSessionsCloudPersistRef.current) {
+      skipNextSessionsCloudPersistRef.current = false;
+      return;
     }
     bridge.persistCloudPreference(SESSIONS_KEY, sessions);
   }, [sessions]);
@@ -232,13 +204,21 @@ export default function SecurityApp({
       const hasSelf = remoteList.some((s) => s.id === currentSessionId);
       if (hasSelf) {
         sawSelfInCloud = true;
+        skipNextSessionsCloudPersistRef.current = true;
         setSessions(
           remoteList.map((s) => ({
             ...s,
             isCurrent: s.id === currentSessionId,
           }))
         );
-      } else if (sawSelfInCloud && remoteList.length > 0) {
+      } else if (!sawSelfInCloud) {
+        sawSelfInCloud = true;
+        const current = buildCurrentBrowserSession(currentSessionId);
+        const others = remoteList
+          .filter((s) => s.id !== currentSessionId && s.id !== 'sess_current')
+          .map((s) => ({ ...s, isCurrent: false }));
+        setSessions([current, ...others]);
+      } else if (remoteList.length > 0) {
         toast('Esta sessão foi encerrada remotamente por outro dispositivo.');
         signOutGoogle().catch(() => {});
       }
@@ -345,7 +325,7 @@ export default function SecurityApp({
     setShowPairing(false);
     if (enable) {
       setBackupCodes(generateBackupCodes('', 6));
-      toast('Verificação em duas etapas (2FA) ativada. Salve seus códigos de backup agora.');
+      toast('Verificação em duas etapas (2FA) ativada para esta sessão. Códigos de referência disponíveis para cópia ou download.');
     } else {
       setBackupCodes([]);
       toast('Verificação em duas etapas desativada.');
@@ -358,9 +338,9 @@ export default function SecurityApp({
     setBackupCodes(nextCodes);
     await bridge.logAudit(
       'BACKUP_CODES_REGENERATED',
-      'Novos códigos de backup 2FA foram gerados e os anteriores invalidados.'
+      'Novos códigos de referência 2FA foram gerados na sessão atual.'
     );
-    toast('Novos códigos de backup gerados (exibidos apenas nesta sessão).');
+    toast('Novos códigos de referência gerados apenas para esta sessão.');
     loadLogs();
   };
 
@@ -375,9 +355,10 @@ export default function SecurityApp({
 
   const handleDownloadBackupCodes = () => {
     const content = [
-      'Google Workspace OS — Códigos de Backup (2FA)',
+      'Google Workspace OS - Códigos de Referência (2FA)',
       `Conta: ${data?.user?.email || 'Modo local (sem conta conectada)'}`,
       `Gerado em: ${new Date().toLocaleString('pt-BR')}`,
+      'Observação: códigos de referência gerados apenas para a sessão atual.',
       '',
       ...backupCodes.map((c, idx) => `${idx + 1}. ${c}`),
     ].join('\n');
@@ -385,10 +366,10 @@ export default function SecurityApp({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'workspace-backup-codes.txt';
+    a.download = 'workspace-codigos-referencia-2fa.txt';
     a.click();
     URL.revokeObjectURL(url);
-    toast('Códigos de backup baixados.');
+    toast('Códigos de referência baixados.');
   };
 
   const handleRevokeSession = async (session: ActiveSession) => {
@@ -431,7 +412,7 @@ export default function SecurityApp({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `auditoria-seguranca-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.download = `auditoria-seguranca-${getLocalIsoDate()}.csv`;
     a.click();
     URL.revokeObjectURL(url);
     toast(`Exportado CSV com ${filteredLogs.length} registro(s).`);
@@ -452,15 +433,19 @@ export default function SecurityApp({
     [logs]
   );
 
+  const hasWorkspaceToken = Boolean(getWorkspaceAccessToken());
+  const workspaceScopesCount = hasWorkspaceToken ? WORKSPACE_SCOPES.length : 0;
+
   const checklist = useMemo(
     () =>
       evaluateSecurityChecklist({
         mfaEnabled: security.mfaEnabled,
         activeSessionsCount: sessions.length,
         oauthAppsCount: oauthApps.length,
+        workspaceScopesCount,
         blockedAttacksCount: logCounts.BLOCKED,
       }),
-    [security.mfaEnabled, sessions.length, oauthApps.length, logCounts.BLOCKED]
+    [security.mfaEnabled, sessions.length, oauthApps.length, workspaceScopesCount, logCounts.BLOCKED]
   );
 
   const securityScore = useMemo(() => calculateSecurityScore(checklist), [checklist]);
@@ -569,10 +554,10 @@ export default function SecurityApp({
                     }`}
                   >
                     <p className="font-medium flex items-center gap-1.5">
-                      <ShieldCheck size={15} /> Autenticador TOTP configurado
+                      <ShieldCheck size={15} /> Autenticador TOTP configurado para esta sessão
                     </p>
                     <p className="mt-1 opacity-80">
-                      Códigos de backup disponíveis abaixo para recuperação de emergência.
+                      A verificação em duas etapas protege ações críticas desta central na sessão atual. Os códigos abaixo são apenas de referência gerados nesta sessão (não ficam salvos após recarregar).
                     </p>
                   </div>
 
@@ -584,7 +569,7 @@ export default function SecurityApp({
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
                         <span className={`text-[11px] font-semibold uppercase tracking-wide ${subText}`}>
-                          Códigos de backup
+                          Códigos de referência da sessão
                         </span>
                         <div className="flex items-center gap-2.5">
                           <button
@@ -596,7 +581,7 @@ export default function SecurityApp({
                           </button>
                           <button
                             type="button"
-                            onClick={() => handleCopyText(backupCodes.join('\n'), 'Códigos de backup')}
+                            onClick={() => handleCopyText(backupCodes.join('\n'), 'Códigos de referência')}
                             className="text-xs text-[#1A73E8] hover:underline flex items-center gap-1"
                           >
                             <Copy size={11} /> Copiar
@@ -729,7 +714,7 @@ export default function SecurityApp({
               ) : (
                 <div className="space-y-3">
                   <p className={`${subText} text-xs leading-relaxed`}>
-                    Proteja sua conta com verificação em duas etapas via Google Authenticator ou Authy.
+                    A verificação em duas etapas protege ações críticas desta Central de Segurança na sessão atual via aplicativo autenticador (Google Authenticator, Authy ou compatível).
                   </p>
                   {!showPairing ? (
                     <button
@@ -737,8 +722,8 @@ export default function SecurityApp({
                       onClick={handleStartPairing}
                       className="w-full rounded-lg bg-[#1A73E8] hover:bg-[#1557B0] text-white font-medium py-2.5 text-sm flex items-center justify-center gap-2 transition-colors"
                     >
-                      <QrCode size={16} />
-                      Emparelhar autenticador
+                      <KeyRound size={16} />
+                      Configurar autenticador manual
                     </button>
                   ) : (
                     <div
@@ -746,15 +731,27 @@ export default function SecurityApp({
                         isDarkMode ? 'bg-white/5 border-white/10' : 'bg-gray-50 border-gray-200'
                       }`}
                     >
-                      <div className="flex flex-col sm:flex-row items-start gap-3">
-                        <SecretQrPreview secret={pairingSecret} />
-                        <div className="min-w-0 w-full flex-1 space-y-1.5">
+                      <div className="space-y-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className={`text-xs font-semibold ${textColor}`}>
+                            Configuração manual do autenticador
+                          </span>
+                          <span className={`text-[11px] tabular-nums ${subText}`}>
+                            Ciclo TOTP: {totpSecondsLeft}s
+                          </span>
+                        </div>
+
+                        <p className={`text-[11px] leading-relaxed ${subText}`}>
+                          No seu app autenticador, selecione a opção de inserir chave de configuração manualmente e utilize a chave Base32 ou o URI abaixo. Esta proteção vale para ações desta central na sessão atual.
+                        </p>
+
+                        <div className="space-y-1">
                           <span className={`text-[10px] uppercase tracking-wider font-bold block ${subText}`}>
-                            Chave de configuração
+                            Chave Base32
                           </span>
                           <div className="flex items-center gap-1.5 min-w-0">
                             <code
-                              className={`font-mono text-xs font-semibold px-2 py-1 rounded border select-all truncate min-w-0 ${
+                              className={`flex-1 font-mono text-xs font-semibold px-2.5 py-1.5 rounded-lg border select-all truncate min-w-0 ${
                                 isDarkMode ? 'bg-black/40 border-white/10 text-emerald-400' : 'bg-white border-gray-200 text-emerald-700'
                               }`}
                             >
@@ -762,28 +759,46 @@ export default function SecurityApp({
                             </code>
                             <button
                               type="button"
-                              aria-label="Copiar chave secreta"
-                              onClick={() => handleCopyText(pairingSecret, 'Chave secreta')}
-                              className="p-1.5 rounded hover:bg-black/10 dark:hover:bg-white/10 shrink-0"
+                              aria-label="Copiar chave Base32"
+                              onClick={() => handleCopyText(pairingSecret, 'Chave Base32')}
+                              className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1 shrink-0 transition-colors ${
+                                isDarkMode
+                                  ? 'border-white/15 hover:bg-white/10 text-white'
+                                  : 'border-gray-200 hover:bg-gray-100 text-gray-700'
+                              }`}
                             >
-                              <Copy size={13} />
+                              <Copy size={12} />
+                              <span>Copiar</span>
                             </button>
                           </div>
-                          <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                        </div>
+
+                        <div className="space-y-1">
+                          <span className={`text-[10px] uppercase tracking-wider font-bold block ${subText}`}>
+                            URI otpauth://
+                          </span>
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <code
+                              className={`flex-1 font-mono text-[11px] px-2.5 py-1.5 rounded-lg border select-all truncate min-w-0 ${
+                                isDarkMode ? 'bg-black/40 border-white/10 text-white/80' : 'bg-white border-gray-200 text-gray-700'
+                              }`}
+                            >
+                              {otpAuthUri}
+                            </code>
                             <button
                               type="button"
-                              onClick={() => handleCopyText(otpAuthUri, 'Link otpauth://')}
-                              className="text-[11px] text-[#1A73E8] hover:underline font-medium flex items-center gap-1"
+                              aria-label="Copiar URI otpauth://"
+                              onClick={() => handleCopyText(otpAuthUri, 'URI otpauth://')}
+                              className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1 shrink-0 transition-colors ${
+                                isDarkMode
+                                  ? 'border-white/15 hover:bg-white/10 text-white'
+                                  : 'border-gray-200 hover:bg-gray-100 text-gray-700'
+                              }`}
                             >
-                              <Copy size={11} /> Copiar link otpauth://
+                              <Copy size={12} />
+                              <span>Copiar</span>
                             </button>
-                            <span className={`text-[11px] tabular-nums ${subText}`}>
-                              · Ciclo TOTP: {totpSecondsLeft}s
-                            </span>
                           </div>
-                          <p className={`text-[11px] ${subText}`}>
-                            Adicione a chave no Google Authenticator ou Authy e digite o código de 6 dígitos gerado lá.
-                          </p>
                         </div>
                       </div>
 
@@ -933,7 +948,7 @@ export default function SecurityApp({
                   >
                     <div className="flex items-center gap-2.5 min-w-0">
                       <div className={`p-2 rounded-lg shrink-0 ${isDarkMode ? 'bg-white/5' : 'bg-white border border-gray-200'}`}>
-                        {sess.platform.includes('Android') ? <Smartphone size={15} /> : <Monitor size={15} />}
+                        {/Android|iOS|iPhone|iPad/i.test(sess.platform) ? <Smartphone size={15} /> : <Monitor size={15} />}
                       </div>
                       <div className="min-w-0">
                         <p className="font-medium truncate">
@@ -981,7 +996,7 @@ export default function SecurityApp({
                   <Key className="text-[#1A73E8]" size={17} />
                   <div>
                     <h3 className={`font-medium text-sm ${textColor}`}>
-                      Conexões e Permissões OAuth ({getWorkspaceAccessToken() ? WORKSPACE_SCOPES.length : oauthApps.length})
+                      Conexões e Permissões OAuth ({workspaceScopesCount + oauthApps.length})
                     </h3>
                   </div>
                 </div>

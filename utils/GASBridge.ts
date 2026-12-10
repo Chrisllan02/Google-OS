@@ -6082,12 +6082,15 @@ class GASBridge {
     currentUserEmail: string,
   ): Promise<{ sharedByMe: SharedPermission[]; sharedWithMe: SharedPermission[] }> {
     const all = this.readStore<SharedPermission[]>('workspace_permissions', []);
-    if (!currentUserEmail) {
+    const normalized = (currentUserEmail || '').trim().toLowerCase();
+    if (!normalized) {
       return Promise.resolve({ sharedByMe: [], sharedWithMe: [] });
     }
     return Promise.resolve({
-      sharedByMe: all.filter((p) => p.ownerEmail === currentUserEmail && p.status === 'ACTIVE'),
-      sharedWithMe: all.filter((p) => p.collaboratorEmail === currentUserEmail && p.status === 'ACTIVE'),
+      sharedByMe: all.filter((p) => (p.ownerEmail || '').trim().toLowerCase() === normalized && p.status === 'ACTIVE'),
+      sharedWithMe: all.filter(
+        (p) => (p.collaboratorEmail || '').trim().toLowerCase() === normalized && p.status === 'ACTIVE',
+      ),
     });
   }
   async createPermission(

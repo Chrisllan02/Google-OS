@@ -353,14 +353,25 @@ export function evaluateSecurityChecklist(params: {
   activeSessionsCount: number;
   oauthAppsCount: number;
   blockedAttacksCount: number;
+  workspaceScopesCount?: number;
 }): SecurityChecklistItem[] {
+  const scopesCount = Math.max(0, params.workspaceScopesCount ?? 0);
+  const oauthDescription =
+    scopesCount > 0
+      ? params.oauthAppsCount === 0
+        ? `Sessão Google Workspace com ${scopesCount} escopo(s) autorizado(s) e 0 aplicativo(s) de terceiros.`
+        : `Sessão Workspace (${scopesCount} escopos) e ${params.oauthAppsCount} aplicativo(s) externo(s) conectado(s).`
+      : params.oauthAppsCount <= 3
+        ? `${params.oauthAppsCount} aplicativo(s) externo(s) com escopo mínimo.`
+        : `${params.oauthAppsCount} aplicativos externos conectados.`;
+
   return [
     {
       id: 'chk_mfa',
       title: 'Verificação em duas etapas (TOTP)',
       description: params.mfaEnabled
-        ? 'Proteção multifator ativa para novos logins e alterações críticas.'
-        : 'Ative o 2FA para exigir código temporário além da senha.',
+        ? 'Proteção multifator ativa para ações críticas desta central na sessão atual.'
+        : 'Ative o 2FA para exigir código temporário nesta central durante a sessão.',
       passed: params.mfaEnabled,
       actionLabel: params.mfaEnabled ? undefined : 'Configurar 2FA',
     },
@@ -370,17 +381,14 @@ export function evaluateSecurityChecklist(params: {
       description:
         params.activeSessionsCount <= 2
           ? `${params.activeSessionsCount} sessão(ões) ativa(s) sob controle.`
-          : `${params.activeSessionsCount} dispositivos autenticados — revise sessões antigas.`,
+          : `${params.activeSessionsCount} dispositivos autenticados: revise sessões antigas.`,
       passed: params.activeSessionsCount <= 2,
       actionLabel: params.activeSessionsCount <= 2 ? undefined : 'Encerrar antigas',
     },
     {
       id: 'chk_oauth',
-      title: 'Integrações OAuth de terceiros',
-      description:
-        params.oauthAppsCount <= 3
-          ? `${params.oauthAppsCount} aplicativo(s) externo(s) com escopo mínimo.`
-          : `${params.oauthAppsCount} aplicativos externos conectados.`,
+      title: 'Integrações OAuth e escopos autorizados',
+      description: oauthDescription,
       passed: params.oauthAppsCount <= 3,
     },
     {
@@ -436,6 +444,13 @@ export function isExternalCollaborator(email: string, ownerEmail: string): boole
   return emailDomain !== ownerDomain;
 }
 
+export function getLocalIsoDate(date = new Date()): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
 export function validateShareRuleInput(
   email: string,
   ownerEmail: string,
@@ -450,7 +465,7 @@ export function validateShareRuleInput(
     return { valid: false, error: 'Você não pode criar uma regra de compartilhamento para o próprio e-mail.' };
   }
   if (expiresAt) {
-    const today = todayIso || new Date().toISOString().slice(0, 10);
+    const today = todayIso || getLocalIsoDate();
     if (expiresAt < today) {
       return { valid: false, error: 'A data de expiração não pode estar no passado.' };
     }
@@ -466,7 +481,9 @@ export function filterWorkspacePermissions(
 ): SharedPermission[] {
   const q = query.trim().toLowerCase();
   return permissions.filter((perm) => {
-    if (resourceFilter !== 'ALL' && perm.resourceType !== resourceFilter) return false;
+    if (resourceFilter !== 'ALL' && perm.resourceType !== resourceFilter && perm.resourceType !== 'all') {
+      return false;
+    }
     if (accessFilter !== 'ALL' && perm.accessLevel !== accessFilter) return false;
     if (!q) return true;
     const text = `${perm.collaboratorEmail} ${perm.ownerEmail} ${perm.resourceType} ${perm.accessLevel}`.toLowerCase();
@@ -490,25 +507,27 @@ export function filterDrivePermissionRows(
 
 export function permissionsToCsv(
   driveRows: DrivePermissionEntry[],
-  workspacePerms: SharedPermission[]
+  workspacePerms: SharedPermission[],
+  receivedPerms: SharedPermission[] = []
 ): string {
   const esc = (val: string) => `"${sanitizeCsvCell(String(val ?? '')).replace(/"/g, '""')}"`;
   const header = ['origem', 'recurso', 'colaborador', 'nivel', 'expiracao'].join(',');
+  const formatWorkspaceRow = (origin: string, p: SharedPermission, email: string) =>
+    [
+      origin,
+      formatResourceTypeLabel(p.resourceType),
+      email,
+      p.accessLevel === 'write' ? 'Editor' : 'Leitor',
+      p.expiresAt || '',
+    ]
+      .map(esc)
+      .join(',');
   const rows = [
     ...driveRows.map((r) =>
       ['Drive', r.fileName, r.email, r.role === 'editor' ? 'Editor' : 'Leitor', ''].map(esc).join(',')
     ),
-    ...workspacePerms.map((p) =>
-      [
-        'Workspace',
-        formatResourceTypeLabel(p.resourceType),
-        p.collaboratorEmail,
-        p.accessLevel === 'write' ? 'Editor' : 'Leitor',
-        p.expiresAt || '',
-      ]
-        .map(esc)
-        .join(',')
-    ),
+    ...workspacePerms.map((p) => formatWorkspaceRow('Workspace', p, p.collaboratorEmail)),
+    ...receivedPerms.map((p) => formatWorkspaceRow('Recebido', p, p.ownerEmail)),
   ];
   return [header, ...rows].join('\n');
 }

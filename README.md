@@ -2,21 +2,11 @@
 <img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
 </div>
 
-# Google OS — Workspace Dashboard
+# Google OS: Workspace Dashboard
 
-Interface unificada para os principais apps do Google Workspace, com Gemini AI integrado.
+Interface unificada e local-first para os principais apps do Google Workspace com arquitetura 100% gratuita, suporte multi-conta por organização, modo offline (PWA + IndexedDB) e IA configurável (Gemini na nuvem ou Ollama/LM Studio local).
 
-**Apps incluídos:** Gmail · Drive · Agenda · Meet · Docs · Keep · Tasks · Search · Segurança · Permissões
-
----
-
-## Deploy no Vercel (demo com dados mock)
-
-1. Acesse [vercel.com/new](https://vercel.com/new)
-2. Importe o repositório `Chrisllan02/Google-OS`
-3. Em **Environment Variables**, adicione:
-   - `GEMINI_API_KEY` → sua chave do [Google AI Studio](https://aistudio.google.com/app/apikey)
-4. Clique em **Deploy**
+**Apps incluídos:** Central Unificada · Gmail · Agenda · Chat · Drive · Docs · Sheets · Slides · Forms · Tarefas · Keep · Meet · Busca · Segurança · Permissões · Configurações
 
 ---
 
@@ -28,41 +18,56 @@ Interface unificada para os principais apps do Google Workspace, com Gemini AI i
 # 1. Instalar dependências
 npm install
 
-# 2. Criar arquivo de variáveis de ambiente
+# 2. Criar arquivo de variáveis de ambiente (opcional para IA cloud, OAuth persistente ou Neon Free)
 cp .env.example .env.local
-# Edite .env.local e adicione sua GEMINI_API_KEY
 
 # 3. Rodar em modo desenvolvimento
 npm run dev
 ```
 
-Acesse `http://localhost:3000`
+Acesse `http://localhost:3000`.
+
+### Scripts disponíveis
+
+- `npm run dev`: inicia o servidor Vite + middlewares locais de API na porta `3000`
+- `npm run build`: gera o bundle de produção e o Service Worker PWA
+- `npm run preview`: pré-visualiza o build de produção na porta `3000`
+- `npm run lint`: executa verificação de tipos (`tsc --noEmit`)
+- `npm test`: executa os testes unitários (`db/*.test.ts`, `api/_lib/*.test.ts`, `utils/*.test.ts`, `firestore.rules.test.ts`)
+- `npm run check`: executa `npm run lint && npm test`
 
 ---
 
-## Arquitetura
+## Electron Desktop
+
+A pasta `desktop/` contém o wrapper Electron com suporte nativo ao Google Meet:
+
+```bash
+cd desktop
+npm install
+npm run dev
+```
+
+O comando `npm run dev` dentro de `desktop/` abre o app apontando para `http://localhost:3000`.
+
+---
+
+## Arquitetura 100% Gratuita
 
 | Camada | Tecnologia | Descrição |
 |--------|-----------|-----------|
-| Frontend | React 19 + TypeScript + Vite | UI principal |
-| Estilo | Tailwind CSS (CDN) | Glassmorfismo + dark mode |
-| AI | Gemini via `/api/gemini` (função serverless) | Chat, busca e redação; a chave fica só no servidor |
+| Frontend | React 19 + TypeScript + Vite | Interface modular, widgets redimensionáveis e PWA (`vite-plugin-pwa`) |
+| Estilo | Tailwind CSS v4 (`@tailwindcss/vite`) | Glassmorfismo e alternância entre tema claro e escuro |
+| Multi-conta Google | Google Identity Services + OAuth + REST APIs | Central unificada de Gmail, Agenda, Chat, Drive, Docs, Sheets, Slides, Forms e Tarefas |
+| Auth & Sync Cloud | Firebase Spark (plano gratuito) | Autenticação Google e preferências isoladas por usuário |
+| Cache Local | IndexedDB + `localStorage` | Corpos de e-mail completos e arquivos offline sem custo de armazenamento remoto |
+| Banco Remoto (opcional) | Neon PostgreSQL Free (0,5 GB) + Drizzle ORM | Armazena apenas metadados leves de e-mail (preview até 300 chars, `bodyLoaded: false`) e tokens OAuth criptografados (AES-256-GCM) |
+| IA | Gemini via `/api/gemini` ou Ollama / LM Studio local | Chat, busca e redação na nuvem (chave no servidor) ou 100% offline em loopback (`localhost`) |
 | Background | OGL (WebGL) | Aurora animada |
-| Video | PeerJS | Google Meet P2P |
-| Backend (prod) | Google Apps Script | Acesso real ao Workspace |
-
-### Modo de operação
-
-- **Vercel / local**: roda com dados mock. Gemini AI funciona com a API key.
-- **Google Apps Script**: roda com dados reais do Workspace via `google.script.run`.
-
-O `GASBridge` detecta automaticamente o ambiente e alterna entre os modos.
+| Vídeo | PeerJS + Electron Desktop (`desktop/`) | Chamadas Google Meet P2P e janela desktop dedicada |
 
 ### Segurança & Governança
 
-- **Central de Segurança** (app "Segurança" no launcher): controle de verificação em
-  duas etapas (TOTP), trilha de auditoria de logs e simulador de ataques.
-- **Permissões** (app "Permissões" no launcher): criação, edição e revogação de regras
-  de compartilhamento de Agenda/Tarefas com colaboradores.
-- **Alerta de eventos**: notificação automática quando um evento da agenda começa em
-  até 15 minutos.
+- **Central de Segurança** (app "Segurança" no launcher): verificação em duas etapas (TOTP), trilha de auditoria e simulador de ataques.
+- **Permissões** (app "Permissões" no launcher): criação, edição e revogação de regras de compartilhamento de Agenda e Tarefas.
+- **Alerta de eventos**: notificação automática quando um evento da agenda começa em até 15 minutos.

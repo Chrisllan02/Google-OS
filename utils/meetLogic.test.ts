@@ -199,6 +199,21 @@ test('generateMeetingCode uses random non-repeating codes by default and sanitiz
     assert.equal(longChat.senderName?.length, 80);
     assert.equal(longChat.message.length, 1000);
   }
+
+  const screenStatus = sanitizeMeetPeerMessage({
+    type: 'status',
+    cam: false,
+    mic: true,
+    isScreenSharing: true,
+  });
+  assert.deepEqual(screenStatus, {
+    type: 'status',
+    mic: true,
+    cam: false,
+    handRaised: undefined,
+    isScreenSharing: true,
+    name: undefined,
+  });
 });
 
 test('isOfficialMeetUrl and buildOfficialMeetUrl validate official Google Meet links and reject unsafe inputs', async () => {

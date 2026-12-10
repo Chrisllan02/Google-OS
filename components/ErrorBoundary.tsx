@@ -33,13 +33,28 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
 
   render(): React.ReactNode {
     if (this.state.hasError) {
+      let isDark = false;
+      try {
+        isDark = typeof window !== 'undefined' && window.localStorage.getItem('workspace_theme') === 'dark';
+      } catch {
+        isDark = false;
+      }
+
       return (
-        <div className="min-h-screen flex items-center justify-center bg-slate-100 dark:bg-[#0D1117] p-6">
-          <div className="max-w-md w-full rounded-2xl bg-white dark:bg-[#161B22] border border-black/10 dark:border-white/10 p-6 shadow-xl text-center space-y-4">
-            <h2 className="text-lg font-semibold text-gray-900 dark:text-gray-100">
+        <div
+          className={`min-h-screen flex items-center justify-center p-6 ${
+            isDark ? 'bg-[#0D1117]' : 'bg-slate-100'
+          }`}
+        >
+          <div
+            className={`max-w-md w-full rounded-2xl border p-6 shadow-xl text-center space-y-4 ${
+              isDark ? 'bg-[#161B22] border-white/10' : 'bg-white border-black/10'
+            }`}
+          >
+            <h2 className={`text-lg font-semibold ${isDark ? 'text-gray-100' : 'text-gray-900'}`}>
               Ocorreu um erro inesperado
             </h2>
-            <p className="text-sm text-gray-600 dark:text-gray-400 break-words">
+            <p className={`text-sm break-words ${isDark ? 'text-gray-400' : 'text-gray-600'}`}>
               {this.state.message}
             </p>
             <button

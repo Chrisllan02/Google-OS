@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DEFAULT_USER_SETTINGS,
+  PRESERVED_WORKSPACE_KEYS,
   WORKSPACE_SETTINGS_KEY,
   parseUserSettings,
   computeWorkspaceStorageStats,
@@ -77,12 +78,21 @@ test('computeWorkspaceStorageStats calculates accurate storage breakdown and per
   assert.ok(stats100.percentUsed < stats15.percentUsed);
 });
 
-test('clearTransientWorkspaceCache removes transient workspace keys while preserving settings', () => {
+test('clearTransientWorkspaceCache removes transient workspace keys while preserving settings, security, and multi-account data', () => {
   const store = new Map<string, string>([
     [WORKSPACE_SETTINGS_KEY, '{}'],
     ['workspace_nickname', 'Cris'],
+    ['workspace_theme', 'dark'],
+    ['workspace_security', '{"mfaEnabled":true}'],
+    ['workspace_audit_logs', '[{"id":"1"}]'],
+    ['workspace_permissions', '[{"id":"p1"}]'],
+    ['workspace_active_sessions_v2', '[{"id":"s1"}]'],
+    ['workspace_connected_accounts_v1', '[{"id":"acc1"}]'],
+    ['workspace_default_account_id_v1', 'acc1'],
+    ['workspace_ai_provider_config_v1', '{"mode":"local"}'],
     ['workspace_tasks_v2', '[]'],
     ['workspace_emails_v2', '[]'],
+    ['workspace_search_history_v1', '[]'],
     ['unrelated_key', 'keep'],
   ]);
 
@@ -99,9 +109,12 @@ test('clearTransientWorkspaceCache removes transient workspace keys while preser
   };
 
   const removedCount = clearTransientWorkspaceCache(mockStorage);
-  assert.equal(removedCount, 2);
-  assert.equal(store.has(WORKSPACE_SETTINGS_KEY), true);
-  assert.equal(store.has('workspace_nickname'), true);
+  assert.equal(removedCount, 3);
+  for (const key of PRESERVED_WORKSPACE_KEYS) {
+    assert.equal(store.has(key), true, `Expected ${key} to be preserved`);
+  }
   assert.equal(store.has('unrelated_key'), true);
   assert.equal(store.has('workspace_tasks_v2'), false);
+  assert.equal(store.has('workspace_emails_v2'), false);
+  assert.equal(store.has('workspace_search_history_v1'), false);
 });

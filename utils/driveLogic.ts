@@ -216,7 +216,7 @@ export function filterAndSortDriveItems(
   } = options;
 
   let q = searchQuery.trim().toLowerCase();
-  let forcedType: DriveFileTypeFilter | null = null;
+  const forcedTypes = new Set<DriveFileTypeFilter>();
   let forcedStarred = false;
   let forcedOffline = false;
   let forcedShared = false;
@@ -232,32 +232,33 @@ export function filterAndSortDriveItems(
     ['type:video', 'video'],
   ];
   for (const [token, mapped] of typeOperators) {
-    if (q.includes(token)) {
-      forcedType = mapped;
-      q = q.replace(token, '').trim();
-      break;
+    const tokenRegex = new RegExp(`\\b${token}\\b`, 'g');
+    if (tokenRegex.test(q)) {
+      forcedTypes.add(mapped);
+      q = q.replace(tokenRegex, ' ');
     }
   }
 
-  if (q.includes('is:starred')) {
+  if (/\bis:starred\b/.test(q)) {
     forcedStarred = true;
-    q = q.replace('is:starred', '').trim();
+    q = q.replace(/\bis:starred\b/g, ' ');
   }
-  if (q.includes('is:offline')) {
+  if (/\bis:offline\b/.test(q)) {
     forcedOffline = true;
-    q = q.replace('is:offline', '').trim();
+    q = q.replace(/\bis:offline\b/g, ' ');
   }
-  if (q.includes('is:shared')) {
+  if (/\bis:shared\b/.test(q)) {
     forcedShared = true;
-    q = q.replace('is:shared', '').trim();
+    q = q.replace(/\bis:shared\b/g, ' ');
   }
-  if (q.includes('owner:me')) {
+  if (/\bowner:me\b/.test(q)) {
     forcedOwner = 'me';
-    q = q.replace('owner:me', '').trim();
-  } else if (q.includes('owner:others')) {
+    q = q.replace(/\bowner:me\b/g, ' ');
+  } else if (/\bowner:others\b/.test(q)) {
     forcedOwner = 'others';
-    q = q.replace('owner:others', '').trim();
+    q = q.replace(/\bowner:others\b/g, ' ');
   }
+  q = q.replace(/\s+/g, ' ').trim();
 
   const nowMs = Date.now();
   const activeFolderIds = new Set(
@@ -300,8 +301,9 @@ export function filterAndSortDriveItems(
     }
 
     // Type filter
-    const effectiveType = forcedType || typeFilter;
-    if (effectiveType !== 'all' && item.type !== effectiveType) {
+    if (forcedTypes.size > 0) {
+      if (!forcedTypes.has(item.type as DriveFileTypeFilter)) return false;
+    } else if (typeFilter !== 'all' && item.type !== typeFilter) {
       return false;
     }
 
@@ -340,8 +342,12 @@ export function filterAndSortDriveItems(
   });
 
   const getActivityTime = (item: EnrichedDriveItem) => {
-    const iso = item.lastOpenedIso || item.modifiedIso;
-    return iso ? new Date(iso).getTime() : 0;
+    for (const iso of [item.lastOpenedIso, item.modifiedIso]) {
+      if (!iso) continue;
+      const ms = new Date(iso).getTime();
+      if (Number.isFinite(ms)) return ms;
+    }
+    return 0;
   };
 
   const comparator = (a: EnrichedDriveItem, b: EnrichedDriveItem) => {

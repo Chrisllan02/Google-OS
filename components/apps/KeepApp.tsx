@@ -110,8 +110,8 @@ export default function KeepApp({
   const [formTitle, setFormTitle] = useState('');
   const [formContent, setFormContent] = useState('');
   const [formColor, setFormColor] = useState('default');
-  const [formAutoTask, setFormAutoTask] = useState(false);
-  const [formAutoEvent, setFormAutoEvent] = useState(false);
+  const [formChecklist, setFormChecklist] = useState<KeepChecklistItem[]>([]);
+  const [formChecklistDraft, setFormChecklistDraft] = useState('');
 
   // Freehand Drawing Modal State
   const [drawingTargetNoteId, setDrawingTargetNoteId] = useState<number | 'quick' | null>(null);
@@ -344,18 +344,26 @@ export default function KeepApp({
   const handleExtractImageTextOCR = async (note: NoteItem, e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
     setOpenMenuNoteId(null);
-    const extracted = `\n[Texto extraído da imagem via OCR]: Especificação Técnica · Meta Q2 Validada · 99.9% SLA`;
-    const updated = notes.map((n) =>
-      n.id === note.id ? { ...n, content: `${n.content || ''}${extracted}`.trim() } : n
-    );
-    await syncNotes(updated);
-    toast('Texto da imagem extraído para a nota (OCR)!');
+    if (!note.images || note.images.length === 0) {
+      toast('Esta nota não possui imagens para leitura OCR.');
+      return;
+    }
+    toast('A extração automática de texto (OCR) depende de um serviço de OCR local ou IA não configurado neste ambiente.');
   };
 
   // --- QUICK CAPTURE ("CRIAR UMA NOTA...") ---
   const handleSaveQuickCapture = async () => {
+    const pendingDraft = quickChecklistDraft.trim();
+    const finalChecklist: KeepChecklistItem[] = quickIsChecklist
+      ? pendingDraft
+        ? [
+            ...quickChecklist,
+            { id: `qc_${Date.now()}`, text: pendingDraft, checked: false },
+          ]
+        : quickChecklist
+      : [];
     const hasText = quickTitle.trim() || quickContent.trim();
-    const hasList = quickIsChecklist && quickChecklist.length > 0;
+    const hasList = quickIsChecklist && finalChecklist.length > 0;
     const hasMedia = quickImages.length > 0;
 
     if (!hasText && !hasList && !hasMedia) {
@@ -372,7 +380,7 @@ export default function KeepApp({
       date: new Date().toISOString(),
       reminder: quickReminder,
       labels: quickLabels.length > 0 ? quickLabels : undefined,
-      checklist: quickIsChecklist ? quickChecklist : undefined,
+      checklist: quickIsChecklist ? finalChecklist : undefined,
       images: quickImages.length > 0 ? quickImages : undefined,
       status: 'upcoming',
       badgeType: 'plus',
@@ -431,29 +439,42 @@ export default function KeepApp({
     }
   }, [drawingTargetNoteId]);
 
+  const getCanvasPointerCoords = (
+    canvas: HTMLCanvasElement,
+    e: React.PointerEvent<HTMLCanvasElement>
+  ) => {
+    const rect = canvas.getBoundingClientRect();
+    const scaleX = rect.width > 0 ? canvas.width / rect.width : 1;
+    const scaleY = rect.height > 0 ? canvas.height / rect.height : 1;
+    return {
+      x: (e.clientX - rect.left) * scaleX,
+      y: (e.clientY - rect.top) * scaleY,
+    };
+  };
+
   const startDrawing = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const canvas = drawingCanvasRef.current;
     if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
+    const { x, y } = getCanvasPointerCoords(canvas, e);
     isDrawingRef.current = true;
     ctx.beginPath();
-    ctx.moveTo(e.clientX - rect.left, e.clientY - rect.top);
+    ctx.moveTo(x, y);
   };
 
   const drawMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (!isDrawingRef.current) return;
     const canvas = drawingCanvasRef.current;
     if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
+    const { x, y } = getCanvasPointerCoords(canvas, e);
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
     ctx.strokeStyle = brushColor;
     ctx.lineWidth = brushSize;
-    ctx.lineTo(e.clientX - rect.left, e.clientY - rect.top);
+    ctx.lineTo(x, y);
     ctx.stroke();
   };
 
@@ -471,10 +492,16 @@ export default function KeepApp({
     }
   };
 
+  const MAX_KEEP_BASE64_LENGTH = 1024 * 1024;
+  const MAX_KEEP_IMAGE_DIM = 1200;
+
   const handleSaveDrawing = async () => {
     const canvas = drawingCanvasRef.current;
     if (!canvas || drawingTargetNoteId === null) return;
-    const dataUrl = canvas.toDataURL('image/png');
+    let dataUrl = canvas.toDataURL('image/png');
+    if (dataUrl.length > MAX_KEEP_BASE64_LENGTH) {
+      dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+    }
 
     if (drawingTargetNoteId === 'quick') {
       setQuickImages((prev) => [...prev, dataUrl]);
@@ -498,6 +525,54 @@ export default function KeepApp({
   const MAX_KEEP_IMAGE_BYTES = 5 * 1024 * 1024;
   const ALLOWED_KEEP_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
 
+  const prepareKeepImageDataUrl = (rawDataUrl: string, mimeType: string): Promise<string> => {
+    return new Promise((resolve, reject) => {
+      if (mimeType === 'image/gif') {
+        if (rawDataUrl.length <= MAX_KEEP_BASE64_LENGTH) {
+          resolve(rawDataUrl);
+        } else {
+          reject(new Error('GIF excede o limite de 1 MB.'));
+        }
+        return;
+      }
+
+      const img = new Image();
+      img.onload = () => {
+        const maxSide = Math.max(img.width, img.height);
+        const needsResize = maxSide > MAX_KEEP_IMAGE_DIM;
+        const needsCompress = rawDataUrl.length > MAX_KEEP_BASE64_LENGTH;
+        if (!needsResize && !needsCompress) {
+          resolve(rawDataUrl);
+          return;
+        }
+
+        const scale = needsResize ? MAX_KEEP_IMAGE_DIM / maxSide : 1;
+        const targetW = Math.max(1, Math.round(img.width * scale));
+        const targetH = Math.max(1, Math.round(img.height * scale));
+        const offscreen = document.createElement('canvas');
+        offscreen.width = targetW;
+        offscreen.height = targetH;
+        const ctx = offscreen.getContext('2d');
+        if (!ctx) {
+          reject(new Error('Não foi possível processar a imagem.'));
+          return;
+        }
+        ctx.drawImage(img, 0, 0, targetW, targetH);
+
+        for (const quality of [0.85, 0.72, 0.58, 0.45]) {
+          const candidate = offscreen.toDataURL('image/jpeg', quality);
+          if (candidate.length <= MAX_KEEP_BASE64_LENGTH) {
+            resolve(candidate);
+            return;
+          }
+        }
+        reject(new Error('A imagem continua acima de 1 MB mesmo após redimensionamento.'));
+      };
+      img.onerror = () => reject(new Error('Não foi possível carregar a imagem selecionada.'));
+      img.src = rawDataUrl;
+    });
+  };
+
   const handleImageFileSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file || imageUploadTargetId === null) return;
@@ -511,24 +586,40 @@ export default function KeepApp({
       e.target.value = '';
       return;
     }
+    const targetId = imageUploadTargetId;
     const reader = new FileReader();
     reader.onload = async () => {
-      const dataUrl = typeof reader.result === 'string' ? reader.result : '';
-      if (!isSafeImageUrl(dataUrl)) {
+      const rawDataUrl = typeof reader.result === 'string' ? reader.result : '';
+      if (!isSafeImageUrl(rawDataUrl)) {
         toast('Não foi possível validar a imagem selecionada.');
+        setImageUploadTargetId(null);
         return;
       }
-      if (imageUploadTargetId === 'quick') {
-        setQuickImages((prev) => [...prev, dataUrl]);
-        setIsQuickCaptureExpanded(true);
-        toast('Imagem adicionada à nova nota!');
-      } else {
-        const updated = notes.map((n) =>
-          n.id === imageUploadTargetId ? { ...n, images: [...(n.images || []), dataUrl] } : n
-        );
-        await syncNotes(updated);
-        toast('Imagem anexada à nota!');
+      try {
+        const finalDataUrl = await prepareKeepImageDataUrl(rawDataUrl, file.type);
+        if (!isSafeImageUrl(finalDataUrl)) {
+          toast('Não foi possível validar a imagem processada.');
+          return;
+        }
+        if (targetId === 'quick') {
+          setQuickImages((prev) => [...prev, finalDataUrl]);
+          setIsQuickCaptureExpanded(true);
+          toast('Imagem adicionada à nova nota!');
+        } else {
+          const updated = notes.map((n) =>
+            n.id === targetId ? { ...n, images: [...(n.images || []), finalDataUrl] } : n
+          );
+          await syncNotes(updated);
+          toast('Imagem anexada à nota!');
+        }
+      } catch (err) {
+        toast(err instanceof Error ? err.message : 'Imagem excede o limite de 1 MB para armazenamento.');
+      } finally {
+        setImageUploadTargetId(null);
       }
+    };
+    reader.onerror = () => {
+      toast('Falha ao ler o arquivo de imagem.');
       setImageUploadTargetId(null);
     };
     reader.readAsDataURL(file);
@@ -564,24 +655,25 @@ export default function KeepApp({
       return;
     }
 
-    const newTaskId = `tk_keep_${Date.now()}`;
-    const newTask: TaskItem = {
-      id: newTaskId,
-      title: note.title || 'Tarefa do Google Keep',
-      details: note.content,
-      completed: note.status === 'completed',
-      date: new Date().toISOString(),
-      listId: 'default',
-    };
+    const res = await bridge.createTask(
+      note.title || 'Tarefa do Google Keep',
+      note.content,
+      'default',
+      new Date().toISOString(),
+    );
+    if (!res.success || !res.task?.id) {
+      toast('Não foi possível criar a tarefa no Google Tasks.');
+      return;
+    }
 
     if (onUpdateTasks) {
-      onUpdateTasks([newTask, ...(data?.tasks || [])]);
+      const freshTasks = await bridge.getTasks('all');
+      onUpdateTasks(freshTasks);
     }
-    await bridge.createTask(newTask.title, newTask.details, 'default', newTask.date);
 
-    const updatedNotes = notes.map((n) => (n.id === note.id ? { ...n, linkedTaskId: newTaskId } : n));
+    const updatedNotes = notes.map((n) => (n.id === note.id ? { ...n, linkedTaskId: res.task.id } : n));
     await syncNotes(updatedNotes);
-    toast(`"${note.title}" virou uma atividade sincronizada no Tasks!`);
+    toast(`"${note.title || 'Nota'}" virou uma atividade sincronizada no Tasks!`);
   };
 
   const handleScheduleNoteInCalendar = async (note: NoteItem, e?: React.MouseEvent) => {
@@ -691,7 +783,15 @@ export default function KeepApp({
   };
 
   const handleSaveNoteModal = async () => {
-    if (!formTitle.trim() && !formContent.trim()) {
+    const pendingDraft = formChecklistDraft.trim();
+    const cleanedChecklist = formChecklist
+      .map((item) => ({ ...item, text: item.text.trim() }))
+      .filter((item) => item.text.length > 0);
+    const finalChecklist = pendingDraft
+      ? [...cleanedChecklist, { id: `chk_${Date.now()}`, text: pendingDraft, checked: false }]
+      : cleanedChecklist;
+
+    if (!formTitle.trim() && !formContent.trim() && finalChecklist.length === 0) {
       setIsModalOpen(false);
       return;
     }
@@ -699,60 +799,30 @@ export default function KeepApp({
     if (editingNote) {
       const updated = notes.map((n) =>
         n.id === editingNote.id
-          ? { ...n, title: formTitle.trim(), content: formContent.trim(), color: formColor }
+          ? {
+              ...n,
+              title: formTitle.trim(),
+              content: formContent.trim(),
+              color: formColor,
+              checklist: finalChecklist.length > 0 ? finalChecklist : undefined,
+            }
           : n
       );
       await syncNotes(updated);
       toast('Nota atualizada!');
     } else {
       const newId = Date.now();
-      let linkedTaskId: string | undefined;
-      let linkedEventId: string | undefined;
-
-      if (formAutoTask) {
-        linkedTaskId = `tk_keep_${newId}`;
-        const newTask: TaskItem = {
-          id: linkedTaskId,
-          title: formTitle.trim() || 'Nova Atividade Keep',
-          details: formContent.trim(),
-          completed: false,
-          date: new Date().toISOString(),
-          listId: 'default',
-        };
-        if (onUpdateTasks) onUpdateTasks([newTask, ...(data?.tasks || [])]);
-        await bridge.createTask(newTask.title, newTask.details, 'default', newTask.date);
-      }
-
-      if (formAutoEvent) {
-        linkedEventId = `ev_keep_${newId}`;
-        const start = new Date();
-        start.setHours(start.getHours() + 2, 0, 0, 0);
-        const end = new Date(start.getTime() + 45 * 60000);
-        const newEv: CalendarEvent = {
-          id: linkedEventId,
-          title: formTitle.trim() || 'Bloco Agendado Keep',
-          start: start.toISOString(),
-          end: end.toISOString(),
-          calendarId: 'primary',
-          color: '#34A853',
-          description: formContent.trim(),
-        };
-        if (onUpdateEvents) onUpdateEvents([...(data?.events || []), newEv]);
-        await bridge.createCalendarEvent(newEv);
-      }
-
       const newNote: NoteItem = {
         id: newId,
-        title: formTitle.trim() || 'Nota Keep',
+        title: formTitle.trim() || (finalChecklist.length > 0 ? 'Lista Keep' : 'Nota Keep'),
         content: formContent.trim(),
         color: formColor,
         pinned: true,
         date: new Date().toISOString(),
+        checklist: finalChecklist.length > 0 ? finalChecklist : undefined,
         status: 'upcoming',
         badgeType: formColor === 'purple' ? 'media' : 'plus',
         connectedTo: notes.length > 0 ? [notes[0].id] : [],
-        linkedTaskId,
-        linkedEventId,
       };
 
       const nextNotes = [newNote, ...notes];
@@ -764,8 +834,8 @@ export default function KeepApp({
     setEditingNote(null);
     setFormTitle('');
     setFormContent('');
-    setFormAutoTask(false);
-    setFormAutoEvent(false);
+    setFormChecklist([]);
+    setFormChecklistDraft('');
   };
 
   const handleToggleSidebarTask = async (task: TaskItem) => {
@@ -971,6 +1041,8 @@ export default function KeepApp({
                 setFormTitle('');
                 setFormContent('');
                 setFormColor('default');
+                setFormChecklist([]);
+                setFormChecklistDraft('');
                 setIsModalOpen(true);
               }}
               className={`px-2.5 sm:px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all shadow-xs shrink-0 ${
@@ -2036,6 +2108,89 @@ export default function KeepApp({
                 }`}
               />
 
+              {(formChecklist.length > 0 || editingNote) && (
+                <div
+                  className={`rounded-2xl p-3 border space-y-2 ${
+                    isDarkMode ? 'bg-white/[0.03] border-white/10' : 'bg-zinc-50 border-zinc-200'
+                  }`}
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-bold opacity-70 flex items-center gap-1.5">
+                      <CheckSquare size={13} /> Lista de verificação
+                    </span>
+                    {formChecklist.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setFormChecklist([])}
+                        className="text-[11px] text-red-400 hover:underline"
+                      >
+                        Limpar lista
+                      </button>
+                    )}
+                  </div>
+
+                  {formChecklist.map((item) => (
+                    <div key={item.id} className="flex items-center gap-2 text-xs">
+                      <input
+                        type="checkbox"
+                        checked={item.checked}
+                        aria-label={`Marcar item ${item.text}`}
+                        onChange={() =>
+                          setFormChecklist((prev) =>
+                            prev.map((c) => (c.id === item.id ? { ...c, checked: !c.checked } : c))
+                          )
+                        }
+                        className="rounded accent-amber-500 shrink-0"
+                      />
+                      <input
+                        type="text"
+                        value={item.text}
+                        aria-label="Texto do item da lista"
+                        onChange={(e) =>
+                          setFormChecklist((prev) =>
+                            prev.map((c) => (c.id === item.id ? { ...c, text: e.target.value } : c))
+                          )
+                        }
+                        className={`flex-1 bg-transparent outline-none py-0.5 ${
+                          item.checked ? 'line-through opacity-50' : ''
+                        }`}
+                      />
+                      <button
+                        type="button"
+                        aria-label="Remover item da lista"
+                        onClick={() =>
+                          setFormChecklist((prev) => prev.filter((c) => c.id !== item.id))
+                        }
+                        className="p-1 opacity-50 hover:opacity-100"
+                      >
+                        <X size={13} />
+                      </button>
+                    </div>
+                  ))}
+
+                  <div className="flex items-center gap-2 pt-1 border-t border-black/5 dark:border-white/5">
+                    <Plus size={13} className="opacity-50 shrink-0" />
+                    <input
+                      type="text"
+                      value={formChecklistDraft}
+                      onChange={(e) => setFormChecklistDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && formChecklistDraft.trim()) {
+                          e.preventDefault();
+                          setFormChecklist((prev) => [
+                            ...prev,
+                            { id: `chk_${Date.now()}`, text: formChecklistDraft.trim(), checked: false },
+                          ]);
+                          setFormChecklistDraft('');
+                        }
+                      }}
+                      placeholder="Adicionar item à lista..."
+                      className="flex-1 bg-transparent text-xs outline-none"
+                    />
+                  </div>
+                </div>
+              )}
+
               <div className="flex items-center gap-1.5 flex-wrap pt-1">
                 {KEEP_COLORS.map((opt) => (
                   <button
@@ -2132,6 +2287,8 @@ export default function KeepApp({
               setFormTitle(note.title);
               setFormContent(note.content);
               setFormColor(note.color || 'default');
+              setFormChecklist(note.checklist ? note.checklist.map((c) => ({ ...c })) : []);
+              setFormChecklistDraft('');
               setIsModalOpen(true);
             }}
             className="text-left flex-1 min-w-0"
@@ -2590,6 +2747,8 @@ export default function KeepApp({
                           setFormTitle(note.title);
                           setFormContent(note.content);
                           setFormColor(note.color || 'default');
+                          setFormChecklist(note.checklist ? note.checklist.map((c) => ({ ...c })) : []);
+                          setFormChecklistDraft('');
                           setOpenMenuNoteId(null);
                           setIsModalOpen(true);
                         }}

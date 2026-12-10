@@ -166,7 +166,7 @@ const ParticipantTile: React.FC<{
     if (!participant.isLocal && remoteVideoRef.current && participant.stream) {
       remoteVideoRef.current.srcObject = participant.stream;
     }
-  }, [participant.isLocal, participant.stream]);
+  }, [participant.isLocal, participant.stream, participant.cam, participant.isScreenSharing]);
 
   const initial = (participant.name || 'C').trim()[0]?.toUpperCase() || 'C';
   const showScreenStage = Boolean(participant.isLocal && participant.isScreenSharing);
@@ -219,8 +219,13 @@ const ParticipantTile: React.FC<{
             </div>
           )}
         </>
-      ) : participant.stream && participant.cam ? (
-        <video ref={remoteVideoRef} autoPlay playsInline className="w-full h-full object-cover" />
+      ) : participant.stream && (participant.cam || participant.isScreenSharing) ? (
+        <video
+          ref={remoteVideoRef}
+          autoPlay
+          playsInline
+          className={`w-full h-full ${participant.isScreenSharing ? 'object-contain bg-[#111317]' : 'object-cover'}`}
+        />
       ) : (
         <div className="flex flex-col items-center justify-center gap-2">
           <div
@@ -411,8 +416,29 @@ export default function MeetApp({
   const handledDeepLinkRef = useRef<string | null>(null);
   const micOnRef = useRef(micOn);
   const camOnRef = useRef(camOn);
+  const sidePanelRef = useRef(sidePanel);
+  const handRaisedRef = useRef(handRaised);
+  const isRecordingRef = useRef(isRecording);
+  const isScreenSharingRef = useRef(isScreenSharing);
+  const viewRef = useRef(view);
+  const lastRecordingUrlRef = useRef<string | null>(null);
   micOnRef.current = micOn;
   camOnRef.current = camOn;
+  sidePanelRef.current = sidePanel;
+  handRaisedRef.current = handRaised;
+  isRecordingRef.current = isRecording;
+  isScreenSharingRef.current = isScreenSharing;
+  viewRef.current = view;
+  lastRecordingUrlRef.current = lastRecording?.url || null;
+
+  useEffect(() => {
+    return () => {
+      if (lastRecordingUrlRef.current) {
+        URL.revokeObjectURL(lastRecordingUrlRef.current);
+        lastRecordingUrlRef.current = null;
+      }
+    };
+  }, []);
 
   const toast = (msg: string) => {
     if (showToast) showToast(msg);
@@ -446,7 +472,7 @@ export default function MeetApp({
   const attachPeerListeners = (peer: Peer, fallbackHostId?: string) => {
     peer.on('open', (id) => {
       setMyPeerId(id);
-      if (fallbackHostId && id !== fallbackHostId && localStream.current) {
+      if (fallbackHostId && id !== fallbackHostId && viewRef.current === 'call') {
         try {
           connectToPeer(fallbackHostId);
         } catch {
@@ -457,10 +483,8 @@ export default function MeetApp({
 
     peer.on('call', (call) => {
       if (admittedPeersRef.current.has(call.peer)) {
-        if (localStream.current) {
-          call.answer(localStream.current);
-          handleMediaCall(call);
-        }
+        call.answer(localStream.current || undefined);
+        handleMediaCall(call);
         return;
       }
       // Security: never auto-answer incoming calls; hold in waiting room until host explicitly admits.
@@ -598,10 +622,10 @@ export default function MeetApp({
     }
     const timer = setInterval(() => {
       setCallSeconds((s) => s + 1);
-      setRecordingSeconds((r) => (isRecording ? r + 1 : r));
+      setRecordingSeconds((r) => (isRecordingRef.current ? r + 1 : r));
     }, 1000);
     return () => clearInterval(timer);
-  }, [view, isRecording]);
+  }, [view]);
 
   // Clock update (only triggers re-render when the displayed minute actually changes)
   useEffect(() => {
@@ -707,7 +731,8 @@ export default function MeetApp({
         type: 'status',
         mic: micOnRef.current,
         cam: camOnRef.current,
-        handRaised,
+        handRaised: handRaisedRef.current,
+        isScreenSharing: isScreenSharingRef.current,
         name: data?.user?.name || 'Usuário',
       });
     };
@@ -748,7 +773,7 @@ export default function MeetApp({
             isSelf: false,
           },
         ]);
-        if (sidePanel !== 'chat') {
+        if (sidePanelRef.current !== 'chat') {
           setUnreadChatCount((c) => c + 1);
           toast(`Nova mensagem de ${incoming.senderName || 'Convidado'}`);
         }
@@ -765,6 +790,7 @@ export default function MeetApp({
                   mic: incoming.mic !== undefined ? incoming.mic : p.mic,
                   cam: incoming.cam !== undefined ? incoming.cam : p.cam,
                   handRaised: incoming.handRaised !== undefined ? incoming.handRaised : p.handRaised,
+                  isScreenSharing: incoming.isScreenSharing !== undefined ? incoming.isScreenSharing : p.isScreenSharing,
                   name: incoming.name || p.name,
                 }
               : p
@@ -791,16 +817,23 @@ export default function MeetApp({
   };
 
   const connectToPeer = (remoteId: string) => {
-    if (!peerRef.current || !localStream.current) return;
+    if (!peerRef.current || peerRef.current.destroyed) return;
     admittedPeersRef.current.add(remoteId);
-    const call = peerRef.current.call(remoteId, localStream.current);
-    handleMediaCall(call);
+    if (localStream.current) {
+      const call = peerRef.current.call(remoteId, localStream.current);
+      if (call) handleMediaCall(call);
+    }
     const conn = peerRef.current.connect(remoteId);
-    handleDataConnection(conn, true);
+    if (conn) handleDataConnection(conn, true);
   };
 
   const setupAudioAnalysis = (stream: MediaStream) => {
+    if (viewRef.current === 'call') return;
     try {
+      if (animationRef.current) {
+        cancelAnimationFrame(animationRef.current);
+        animationRef.current = null;
+      }
       if (!audioContext.current) {
         const AudioCtx = window.AudioContext || (window as WindowWithWebMedia).webkitAudioContext;
         if (!AudioCtx) return;
@@ -816,6 +849,10 @@ export default function MeetApp({
       let lastSampleAt = 0;
       let lastLevel = -1;
       const updateVolume = (now = performance.now()) => {
+        if (viewRef.current === 'call') {
+          animationRef.current = null;
+          return;
+        }
         if (now - lastSampleAt >= 100 && analyser.current && dataArray.current) {
           lastSampleAt = now;
           analyser.current.getByteFrequencyData(dataArray.current);
@@ -1042,11 +1079,33 @@ export default function MeetApp({
             ? { deviceId: { exact: selectedMicId }, noiseSuppression: noiseReduction }
             : { noiseSuppression: noiseReduction },
       };
-      const stream = await navigator.mediaDevices.getUserMedia(constraints);
+
+      let stream: MediaStream | null = null;
+      let hasVideo = false;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia(constraints);
+        hasVideo = stream.getVideoTracks().length > 0;
+      } catch {
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+          hasVideo = false;
+          toast('Câmera indisponível. Conectando apenas com microfone.');
+        } catch {
+          stream = null;
+        }
+      }
+
+      if (!stream) {
+        setMicOn(false);
+        setCamOn(false);
+        toast('Sem acesso à câmera e ao microfone. Verifique as permissões do navegador.');
+        return;
+      }
+
       localStream.current = stream;
 
       const targetMic = preserveToggleState ? micOnRef.current : true;
-      const targetCam = preserveToggleState ? camOnRef.current : true;
+      const targetCam = hasVideo ? (preserveToggleState ? camOnRef.current : true) : false;
       stream.getAudioTracks().forEach((t) => {
         t.enabled = targetMic;
       });
@@ -1055,16 +1114,24 @@ export default function MeetApp({
       });
 
       if (localVideoRef.current) localVideoRef.current.srcObject = stream;
-      setupAudioAnalysis(stream);
+      if (viewRef.current !== 'call') {
+        setupAudioAnalysis(stream);
+      }
       setCamOn(targetCam);
       setMicOn(targetMic);
     } catch {
+      setMicOn(false);
       setCamOn(false);
+      toast('Não foi possível inicializar a câmera e o microfone.');
     }
   };
 
   useEffect(() => {
     if (view === 'lobby' || view === 'call') {
+      if (view === 'call' && animationRef.current) {
+        cancelAnimationFrame(animationRef.current);
+        animationRef.current = null;
+      }
       const hasLiveTracks = Boolean(
         localStream.current && localStream.current.getTracks().some((track) => track.readyState === 'live')
       );
@@ -1085,7 +1152,10 @@ export default function MeetApp({
       stopAllMedia();
     }
     return () => {
-      if (animationRef.current) cancelAnimationFrame(animationRef.current);
+      if (animationRef.current) {
+        cancelAnimationFrame(animationRef.current);
+        animationRef.current = null;
+      }
     };
   }, [view]);
 
@@ -1432,6 +1502,7 @@ export default function MeetApp({
     setIsHost(Boolean(calEvent));
 
     setRemoteParticipants([]);
+    bindRoomPeer(normalized, false);
     setView('lobby');
   };
 
@@ -1473,12 +1544,13 @@ export default function MeetApp({
 
   const enterCall = () => {
     setSavedSummaryDoc(null);
+    viewRef.current = 'call';
     if (meetingId) {
       if (isHost) {
         bindRoomPeer(meetingId, true);
       } else {
         const targetHostPeerId = buildMeetHostPeerId(meetingId) || meetingId;
-        if (peerRef.current && !peerRef.current.destroyed && localStream.current) {
+        if (peerRef.current && !peerRef.current.destroyed) {
           try {
             connectToPeer(targetHostPeerId);
           } catch {
@@ -1520,8 +1592,10 @@ export default function MeetApp({
   };
 
   const rejoinCall = () => {
-    setSavedSummaryDoc(null);
-    setView('call');
+    if (meetingId && !isHost) {
+      bindRoomPeer(meetingId, false);
+    }
+    enterCall();
   };
 
   const returnToHome = () => {
@@ -1650,9 +1724,7 @@ export default function MeetApp({
     const pendingCall = pendingCallsRef.current.get(guest.id);
     if (pendingCall) {
       pendingCallsRef.current.delete(guest.id);
-      if (localStream.current) {
-        pendingCall.answer(localStream.current);
-      }
+      pendingCall.answer(localStream.current || undefined);
       handleMediaCall(pendingCall);
     }
 

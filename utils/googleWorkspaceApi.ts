@@ -208,7 +208,9 @@ export function buildRfc2822Base64UrlEmail(params: {
   attachments?: EmailMimeAttachmentInput[];
 }): string {
   const safeSubject = sanitizeHeaderValue(params.subject);
-  const encodedSubject = `=?UTF-8?B?${encodeBase64UrlUtf8(safeSubject).replace(/-/g, '+').replace(/_/g, '/')}?=`;
+  const b64SubjectRaw = encodeBase64UrlUtf8(safeSubject).replace(/-/g, '+').replace(/_/g, '/');
+  const b64SubjectPadded = b64SubjectRaw + '='.repeat((4 - (b64SubjectRaw.length % 4)) % 4);
+  const encodedSubject = `=?UTF-8?B?${b64SubjectPadded}?=`;
   const attachments = (params.attachments || []).filter((a) => a && a.name && a.data);
 
   const pushThreadingHeaders = (headers: string[]) => {
@@ -522,11 +524,10 @@ export function parseGmailMessageToEmailItem(raw: RawGmailMessage): EmailItem {
   const subject = getHeader('Subject') || '(Sem assunto)';
   const labels = raw.labelIds ?? [];
   const timestampMs = resolveRawMessageTimestampMs(raw, getHeader('Date'));
-  const extracted = extractEmailBodyFromPayload(raw.payload);
-  const preview = cleanEmailSnippet(raw.snippet || '', extracted.html, extracted.plain);
-  const body = extracted.html || `<p>${escapeHtml(preview)}</p>`;
-  const attachments = extractAttachmentsFromParts(raw.payload, raw.id);
   const threadMessage = parseGmailMessageToThreadMessage(raw);
+  const preview = cleanEmailSnippet(raw.snippet || '', threadMessage.body || '', threadMessage.plainBody || '');
+  const body = threadMessage.body || `<p>${escapeHtml(preview)}</p>`;
+  const attachments = threadMessage.attachments || [];
 
   return {
     id: raw.id,
@@ -1166,6 +1167,10 @@ export function buildGoogleDocsRichRequests(
         blocks.push({ kind, runs });
       }
     }
+  }
+  const trailingText = html.slice(lastIdx).replace(/<[^>]+>/g, '').trim();
+  if (trailingText) {
+    blocks.push({ kind: 'p', runs: [{ text: decodeHtmlEntities(trailingText) }] });
   }
 
   if (blocks.length === 0) {

@@ -383,6 +383,19 @@ export default function DriveApp({
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        const hasOverlayOpen = Boolean(
+          showNewMenu ||
+            showMobileSidebar ||
+            contextMenu ||
+            modalMode ||
+            shareItem ||
+            moveItems.length > 0 ||
+            versionItem ||
+            previewItem ||
+            showShortcutsModal ||
+            showColorPickerForId ||
+            showPickerAuthModal
+        );
         setShowNewMenu(false);
         setShowMobileSidebar(false);
         setContextMenu(null);
@@ -393,7 +406,10 @@ export default function DriveApp({
         setPreviewItem(null);
         setShowShortcutsModal(false);
         setShowColorPickerForId(null);
-        setSelectedIds([]);
+        setShowPickerAuthModal(false);
+        if (!hasOverlayOpen) {
+          setSelectedIds([]);
+        }
         return;
       }
 
@@ -441,7 +457,21 @@ export default function DriveApp({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [selectedItem, selectedItems, modalMode]);
+  }, [
+    selectedItem,
+    selectedItems,
+    modalMode,
+    showNewMenu,
+    showMobileSidebar,
+    contextMenu,
+    shareItem,
+    moveItems.length,
+    versionItem,
+    previewItem,
+    showShortcutsModal,
+    showColorPickerForId,
+    showPickerAuthModal,
+  ]);
 
   const breadcrumbs = useMemo(
     () => buildFolderBreadcrumbs(allItems, currentFolderId),
@@ -570,7 +600,8 @@ export default function DriveApp({
   const handleRename = async () => {
     const name = modalInput.trim();
     if (!name || !modalTargetId) return;
-    await bridge.renameDriveItem(modalTargetId, name);
+    const ok = await bridge.renameDriveItem(modalTargetId, name);
+    if (!ok) return;
     setModalMode(null);
     setModalInput('');
     setModalTargetId(null);
@@ -580,7 +611,8 @@ export default function DriveApp({
 
   const handleToggleStar = async (item: EnrichedDriveItem) => {
     const nextStarred = !item.isStarred;
-    await bridge.setStarredDriveItem(item.id, nextStarred);
+    const ok = await bridge.setStarredDriveItem(item.id, nextStarred);
+    if (!ok) return;
     toast(nextStarred ? `"${item.name}" adicionado a Com estrela.` : `Estrela removida de "${item.name}".`);
     await loadDriveItems();
     if (previewItem?.id === item.id) {
@@ -590,13 +622,16 @@ export default function DriveApp({
 
   const handleBatchStar = async (itemsToStar: EnrichedDriveItem[]) => {
     const shouldStar = itemsToStar.some((i) => !i.isStarred);
+    let updatedCount = 0;
     for (const it of itemsToStar) {
-      await bridge.setStarredDriveItem(it.id, shouldStar);
+      const ok = await bridge.setStarredDriveItem(it.id, shouldStar);
+      if (ok) updatedCount += 1;
     }
+    if (updatedCount === 0) return;
     toast(
       shouldStar
-        ? `${itemsToStar.length} item(ns) adicionado(s) a Com estrela.`
-        : `Estrela removida de ${itemsToStar.length} item(ns).`
+        ? `${updatedCount} item(ns) adicionado(s) a Com estrela.`
+        : `Estrela removida de ${updatedCount} item(ns).`
     );
     await loadDriveItems();
   };
@@ -612,13 +647,16 @@ export default function DriveApp({
 
   const handleTrashItems = async (ids: string[]) => {
     if (ids.length === 0) return;
+    const trashedIds: string[] = [];
     for (const id of ids) {
-      await bridge.trashDriveItem(id);
+      const ok = await bridge.trashDriveItem(id);
+      if (ok) trashedIds.push(id);
     }
-    const label = ids.length === 1 ? 'Item movido para a lixeira.' : `${ids.length} itens movidos para a lixeira.`;
-    setSelectedIds((prev) => prev.filter((id) => !ids.includes(id)));
+    if (trashedIds.length === 0) return;
+    const label = trashedIds.length === 1 ? 'Item movido para a lixeira.' : `${trashedIds.length} itens movidos para a lixeira.`;
+    setSelectedIds((prev) => prev.filter((id) => !trashedIds.includes(id)));
     if (undoTimerRef.current) clearTimeout(undoTimerRef.current);
-    setUndoTrashBanner({ ids, label });
+    setUndoTrashBanner({ ids: trashedIds, label });
     undoTimerRef.current = setTimeout(() => setUndoTrashBanner(null), 6000);
     await loadDriveItems();
   };
@@ -672,14 +710,16 @@ export default function DriveApp({
   };
 
   const handleEmptyTrash = async () => {
-    await bridge.emptyTrash();
+    const ok = await bridge.emptyTrash();
+    if (!ok) return;
     toast('Lixeira esvaziada com sucesso.');
     setSelectedIds([]);
     await loadDriveItems();
   };
 
   const handleChangeFolderColor = async (folderId: string, hex: string) => {
-    await bridge.updateDriveItemMeta(folderId, { folderColor: hex });
+    const ok = await bridge.updateDriveItemMeta(folderId, { folderColor: hex });
+    if (!ok) return;
     setShowColorPickerForId(null);
     toast('Cor da pasta atualizada.');
     await loadDriveItems();
@@ -755,17 +795,32 @@ export default function DriveApp({
     try {
       const reader = new FileReader();
       reader.onload = async (ev) => {
-        const resultStr = (ev.target?.result as string) || '';
-        const base64 = resultStr.includes(',') ? resultStr.split(',')[1] : '';
-        await bridge.uploadFileToDrive(base64, safeFileName, file.type, currentFolderId);
-        setUploadStatus({ state: 'success', fileName: safeFileName, progress: 100 });
-        toast(`Upload concluído: "${safeFileName}"`);
-        await loadDriveItems();
+        try {
+          const resultStr = (ev.target?.result as string) || '';
+          const base64 = resultStr.includes(',') ? resultStr.split(',')[1] : '';
+          await bridge.uploadFileToDrive(base64, safeFileName, file.type, currentFolderId);
+          setUploadStatus({ state: 'success', fileName: safeFileName, progress: 100 });
+          toast(`Upload concluído: "${safeFileName}"`);
+          await loadDriveItems();
+        } catch {
+          setUploadStatus({ state: 'error', fileName: safeFileName, progress: 0 });
+          toast(`Falha ao enviar "${safeFileName}".`);
+        } finally {
+          setTimeout(() => setUploadStatus(null), 2500);
+        }
+      };
+      reader.onerror = () => {
+        setUploadStatus({ state: 'error', fileName: safeFileName, progress: 0 });
+        toast(`Não foi possível ler "${safeFileName}".`);
         setTimeout(() => setUploadStatus(null), 2500);
+      };
+      reader.onabort = () => {
+        setUploadStatus(null);
       };
       reader.readAsDataURL(file);
     } catch {
       setUploadStatus({ state: 'error', fileName: safeFileName, progress: 0 });
+      setTimeout(() => setUploadStatus(null), 2500);
     }
   };
 
@@ -855,7 +910,12 @@ export default function DriveApp({
   const handleAddCollaborator = async (emailToInvite?: string) => {
     const email = (emailToInvite || shareEmailInput).trim();
     if (!email || !shareItem) return;
-    await bridge.addDrivePermission(shareItem.id, email, shareRoleInput);
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      toast('Informe um endereço de e-mail válido.');
+      return;
+    }
+    const ok = await bridge.addDrivePermission(shareItem.id, email, shareRoleInput);
+    if (!ok) return;
     setShareEmailInput('');
     setContactSuggestions([]);
     await loadDriveItems();
@@ -866,7 +926,8 @@ export default function DriveApp({
 
   const handleChangeCollaboratorRole = async (email: string, nextRole: 'editor' | 'viewer') => {
     if (!shareItem) return;
-    await bridge.addDrivePermission(shareItem.id, email, nextRole);
+    const ok = await bridge.addDrivePermission(shareItem.id, email, nextRole);
+    if (!ok) return;
     await loadDriveItems();
     const updated = (await bridge.getAllDriveItems()).find((i) => i.id === shareItem.id) || null;
     setShareItem(updated);
@@ -875,7 +936,8 @@ export default function DriveApp({
 
   const handleRemoveCollaborator = async (email: string) => {
     if (!shareItem) return;
-    await bridge.removeDrivePermission(shareItem.id, email);
+    const ok = await bridge.removeDrivePermission(shareItem.id, email);
+    if (!ok) return;
     await loadDriveItems();
     const updated = (await bridge.getAllDriveItems()).find((i) => i.id === shareItem.id) || null;
     setShareItem(updated);
@@ -890,13 +952,16 @@ export default function DriveApp({
         return;
       }
     }
+    let movedCount = 0;
     for (const item of moveItems) {
-      await bridge.moveDriveItem(item.id, moveDestFolderId);
+      const ok = await bridge.moveDriveItem(item.id, moveDestFolderId);
+      if (ok) movedCount += 1;
     }
+    if (movedCount === 0) return;
     const label =
-      moveItems.length === 1
+      movedCount === 1 && moveItems.length === 1
         ? `"${moveItems[0].name}" movido com sucesso.`
-        : `${moveItems.length} itens movidos com sucesso.`;
+        : `${movedCount} item(ns) movido(s) com sucesso.`;
     setMoveItems([]);
     await loadDriveItems();
     toast(label);

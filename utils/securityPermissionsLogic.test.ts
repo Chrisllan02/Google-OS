@@ -14,6 +14,7 @@ import {
   filterWorkspacePermissions,
   generateBackupCodes,
   generateTotpCode,
+  getLocalIsoDate,
   getTotpRemainingSeconds,
   isExternalCollaborator,
   isValidSixDigitCode,
@@ -199,4 +200,65 @@ test('extractDrivePermissionRows and workspace permission filters accurately ref
   const csv = permissionsToCsv(driveRows, wsPerms);
   assert.match(csv, /"Drive","Métricas de Marketing & Funil Q2","gabriel@workspace\.os","Editor"/);
   assert.match(csv, /"Workspace","Drive & Arquivos","ana@workspace\.os","Editor"/);
+});
+
+test('filterWorkspacePermissions includes resourceType "all" on specific tabs, permissionsToCsv includes received rules, and getLocalIsoDate formats local date', () => {
+  const wsWithAll: SharedPermission[] = [
+    {
+      id: 'p_all',
+      ownerEmail: 'chrisllan@workspace.os',
+      collaboratorEmail: 'gestor@workspace.os',
+      resourceType: 'all',
+      accessLevel: 'read',
+      status: 'ACTIVE',
+      createdAt: '2026-11-18T12:00:00.000Z',
+    },
+    {
+      id: 'p_tasks',
+      ownerEmail: 'chrisllan@workspace.os',
+      collaboratorEmail: 'ana@workspace.os',
+      resourceType: 'tasks',
+      accessLevel: 'write',
+      status: 'ACTIVE',
+      createdAt: '2026-11-18T12:00:00.000Z',
+    },
+  ];
+  const received: SharedPermission[] = [
+    {
+      id: 'p_recv',
+      ownerEmail: 'diretor@workspace.os',
+      collaboratorEmail: 'chrisllan@workspace.os',
+      resourceType: 'calendar',
+      accessLevel: 'read',
+      status: 'ACTIVE',
+      createdAt: '2026-11-18T12:00:00.000Z',
+    },
+  ];
+
+  assert.deepEqual(
+    filterWorkspacePermissions(wsWithAll, '', 'drive').map((p) => p.id),
+    ['p_all']
+  );
+  assert.deepEqual(
+    filterWorkspacePermissions(wsWithAll, '', 'tasks').map((p) => p.id),
+    ['p_all', 'p_tasks']
+  );
+
+  const csvWithReceived = permissionsToCsv([], wsWithAll, received);
+  assert.match(csvWithReceived, /"Workspace","Workspace completo","gestor@workspace\.os","Leitor"/);
+  assert.match(csvWithReceived, /"Recebido","Google Agenda","diretor@workspace\.os","Leitor"/);
+
+  const sampleLocalDate = new Date(2026, 10, 5, 23, 50, 0);
+  assert.equal(getLocalIsoDate(sampleLocalDate), '2026-11-05');
+
+  const checklistWithScopes = evaluateSecurityChecklist({
+    mfaEnabled: true,
+    activeSessionsCount: 1,
+    oauthAppsCount: 0,
+    workspaceScopesCount: 19,
+    blockedAttacksCount: 0,
+  });
+  const oauthItem = checklistWithScopes.find((c) => c.id === 'chk_oauth');
+  assert.equal(oauthItem?.passed, true);
+  assert.match(oauthItem?.description || '', /19 escopo\(s\) autorizado\(s\)/);
 });

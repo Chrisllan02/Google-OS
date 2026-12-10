@@ -39,7 +39,7 @@ import {
 } from '../../utils/accountsStore';
 import { askGemini } from '../../utils/gemini';
 import { sanitizeHtml, escapeHtml } from '../../utils/sanitize';
-import { buildOfficialMeetUrl, generateMeetingCode } from '../../utils/meetLogic';
+import { buildOfficialMeetUrl, formatLocalDateInput, generateMeetingCode } from '../../utils/meetLogic';
 import { getCalendarEventKey } from '../../utils/calendarLogic';
 import { EmailHtmlFrame } from '../EmailHtmlFrame';
 import {
@@ -410,15 +410,29 @@ export default function MailApp({
   });
 
   // Undo Send Banner State
-  const [undoSendState, setUndoSendState] = useState<{
+  type PendingSendPayload = {
     emailId: string;
     to: string;
     cc?: string;
     bcc?: string;
     subject: string;
-    body: string;
-  } | null>(null);
+    rawSubject: string;
+    finalBody: string;
+    rawBody: string;
+    attachments: EmailAttachment[];
+    composerAttachments: { file?: File; name: string; size: string; mimeType?: string; data?: string }[];
+    draftId?: string;
+    threadId?: string;
+    inReplyTo?: string;
+    references?: string;
+    accountId?: string;
+    accountLocked: boolean;
+    actingEmailLabel: string;
+  };
+  const [undoSendState, setUndoSendState] = useState<PendingSendPayload | null>(null);
   const undoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingSendRef = useRef<PendingSendPayload | null>(null);
+  const threadReqSeqRef = useRef(0);
 
   // AI Composer State
   const [showAiWriter, setShowAiWriter] = useState(false);
@@ -435,7 +449,7 @@ export default function MailApp({
     description: string;
   }>({
     title: '',
-    date: new Date().toISOString().slice(0, 10),
+    date: formatLocalDateInput(),
     startTime: '10:00',
     endTime: '11:00',
     location: 'Google Meet',
@@ -475,6 +489,8 @@ export default function MailApp({
   activeEmailIdRef.current = activeEmailId;
   const selectedAccountRef = useRef<'all' | string>(selectedAccountId);
   selectedAccountRef.current = selectedAccountId;
+  const onUpdateEmailsRef = useRef(onUpdateEmails);
+  onUpdateEmailsRef.current = onUpdateEmails;
 
   useEffect(() => {
     const unsub = bridge.subscribeConnectedAccounts(
@@ -1173,6 +1189,7 @@ export default function MailApp({
   // --- EMAIL CLICK & THREAD LOADING ---
   const handleEmailClick = async (email: EmailItem) => {
     if (email.folder === 'drafts') {
+      threadReqSeqRef.current += 1;
       setEditingDraftId(String(email.draftId || email.id));
       setReplyThreadMeta(email.threadId ? { threadId: email.threadId } : null);
       const draftAcc = normalizeAccountId(email.accountId || email.accountEmail || '') || resolveDefaultComposeAccountId();
@@ -1194,6 +1211,7 @@ export default function MailApp({
       return;
     }
 
+    const reqSeq = ++threadReqSeqRef.current;
     setActiveEmailId(String(email.id));
     setActivePane('email');
     setMobileView('detail');
@@ -1234,6 +1252,7 @@ export default function MailApp({
         email.threadId || email.id,
         email.accountId || email.accountEmail,
       );
+      if (reqSeq !== threadReqSeqRef.current) return;
       if (details.success && details.messages && details.messages.length > 0) {
         setActiveThreadMessages(details.messages);
         if (details.messages.length > 2) {
@@ -1242,6 +1261,7 @@ export default function MailApp({
         }
         if (!wasBodyLoaded) {
           const updatedAll = await bridge.getEmails();
+          if (reqSeq !== threadReqSeqRef.current) return;
           setEmails(deduplicateAndGroupEmailsByThread(updatedAll));
         }
         setSyncMeta(bridge.getGmailSyncMeta(selectedAccountId));
@@ -1263,7 +1283,9 @@ export default function MailApp({
     } catch (e) {
       console.error('Failed to load thread', e);
     } finally {
-      setLoadingThread(false);
+      if (reqSeq === threadReqSeqRef.current) {
+        setLoadingThread(false);
+      }
     }
   };
 
@@ -1542,7 +1564,7 @@ export default function MailApp({
     const tomorrow = new Date(Date.now() + 24 * 60 * 60 * 1000);
     setActiveEvent({
       title: targetEmail.subject || 'Reunião sobre e-mail',
-      date: tomorrow.toISOString().slice(0, 10),
+      date: formatLocalDateInput(tomorrow),
       startTime: '10:00',
       endTime: '11:00',
       location: 'Google Meet',
@@ -1681,6 +1703,56 @@ export default function MailApp({
     }
   };
 
+  const executeSendPayload = async (payload: PendingSendPayload, isUnmount = false) => {
+    const res = await bridge.sendEmail(
+      payload.to,
+      payload.subject,
+      payload.finalBody,
+      payload.attachments,
+      {
+        cc: payload.cc,
+        bcc: payload.bcc,
+        draftId: payload.draftId,
+        threadId: payload.threadId,
+        inReplyTo: payload.inReplyTo,
+        references: payload.references,
+        accountId: payload.accountId,
+      }
+    );
+    if (!res.success || isUnmount) return;
+
+    const updatedEmails = await bridge.getEmails();
+    setEmails(updatedEmails);
+    if (onUpdateEmailsRef.current) onUpdateEmailsRef.current(updatedEmails);
+    setSyncMeta(bridge.getGmailSyncMeta(selectedAccountRef.current));
+
+    if (res.queued) {
+      toast('E-mail salvo na fila offline, será enviado automaticamente ao conectar!');
+    } else {
+      toast(payload.actingEmailLabel ? `E-mail enviado por ${payload.actingEmailLabel}!` : 'E-mail enviado!');
+    }
+  };
+
+  const flushPendingSend = (isUnmount = false) => {
+    if (undoTimerRef.current) {
+      clearTimeout(undoTimerRef.current);
+      undoTimerRef.current = null;
+    }
+    const pending = pendingSendRef.current;
+    if (!pending) return;
+    pendingSendRef.current = null;
+    if (!isUnmount) {
+      setUndoSendState(null);
+    }
+    void executeSendPayload(pending, isUnmount);
+  };
+
+  useEffect(() => {
+    return () => {
+      flushPendingSend(true);
+    };
+  }, []);
+
   const handleSendEmail = async () => {
     if (!composeTo.trim() && !composeSubject.trim()) {
       toast('Preencha o destinatário ou assunto para enviar.');
@@ -1716,71 +1788,76 @@ export default function MailApp({
       return;
     }
 
-    const targetAccId = composeAccountId || resolveDefaultComposeAccountId() || undefined;
-    const res = await bridge.sendEmail(
-      recipient,
-      composeSubject || '(Sem assunto)',
-      finalBody,
-      processedAttachments,
-      {
-        cc: composeCc,
-        bcc: composeBcc,
-        draftId: editingDraftId || undefined,
-        threadId: replyThreadMeta?.threadId,
-        inReplyTo: replyThreadMeta?.inReplyTo,
-        references: replyThreadMeta?.references,
-        accountId: targetAccId,
-      }
-    );
-    if (!res.success) return;
-
-    const updatedEmails = await bridge.getEmails();
-    setEmails(updatedEmails);
-    if (onUpdateEmails) onUpdateEmails(updatedEmails);
-    setSyncMeta(bridge.getGmailSyncMeta(selectedAccountId));
-
-    // Setup Undo Send banner
-    if (res?.email) {
-      if (undoTimerRef.current) clearTimeout(undoTimerRef.current);
-      setUndoSendState({
-        emailId: res.email.id,
-        to: recipient,
-        cc: composeCc || undefined,
-        bcc: composeBcc || undefined,
-        subject: composeSubject || '(Sem assunto)',
-        body: rawBody,
-      });
-      undoTimerRef.current = setTimeout(() => {
-        setUndoSendState(null);
-      }, mailSettings.undoSendSeconds * 1000);
+    if (pendingSendRef.current) {
+      flushPendingSend(false);
     }
+
+    const targetAccId = composeAccountId || resolveDefaultComposeAccountId() || undefined;
+    const actingEmailLabel = targetAccId ? accountById.get(normalizeAccountId(targetAccId))?.email || targetAccId : '';
+    const payload: PendingSendPayload = {
+      emailId: `pending_${Date.now()}`,
+      to: recipient,
+      cc: composeCc || undefined,
+      bcc: composeBcc || undefined,
+      subject: composeSubject || '(Sem assunto)',
+      rawSubject: composeSubject,
+      finalBody,
+      rawBody,
+      attachments: processedAttachments,
+      composerAttachments: [...composeAttachments],
+      draftId: editingDraftId || undefined,
+      threadId: replyThreadMeta?.threadId,
+      inReplyTo: replyThreadMeta?.inReplyTo,
+      references: replyThreadMeta?.references,
+      accountId: targetAccId,
+      accountLocked: composeAccountLocked,
+      actingEmailLabel,
+    };
 
     setIsComposerMinimized(false);
     setActivePane('email');
-    const actingEmailLabel = targetAccId ? accountById.get(normalizeAccountId(targetAccId))?.email || targetAccId : '';
     resetComposerFields();
-    if (res.queued) {
-      toast('E-mail salvo na fila offline — será enviado automaticamente ao conectar!');
-    } else {
-      toast(actingEmailLabel ? `E-mail enviado por ${actingEmailLabel}!` : 'E-mail enviado!');
+
+    if (mailSettings.undoSendSeconds > 0) {
+      pendingSendRef.current = payload;
+      setUndoSendState(payload);
+      undoTimerRef.current = setTimeout(() => {
+        flushPendingSend(false);
+      }, mailSettings.undoSendSeconds * 1000);
+      return;
     }
+
+    await executeSendPayload(payload, false);
   };
 
-  const handleUndoSend = async () => {
-    if (!undoSendState) return;
-    if (undoTimerRef.current) clearTimeout(undoTimerRef.current);
-    const filtered = emails.filter((e) => String(e.id) !== String(undoSendState.emailId));
-    await syncEmails(filtered);
-    setComposeTo(undoSendState.to);
-    setComposeCc(undoSendState.cc || '');
-    setComposeBcc(undoSendState.bcc || '');
-    setShowCcBcc(Boolean(undoSendState.cc || undoSendState.bcc));
-    setComposeSubject(undoSendState.subject);
+  const handleUndoSend = () => {
+    const pending = pendingSendRef.current || undoSendState;
+    if (!pending) return;
+    if (undoTimerRef.current) {
+      clearTimeout(undoTimerRef.current);
+      undoTimerRef.current = null;
+    }
+    pendingSendRef.current = null;
+    setUndoSendState(null);
+
+    setComposeTo(pending.to);
+    setComposeCc(pending.cc || '');
+    setComposeBcc(pending.bcc || '');
+    setShowCcBcc(Boolean(pending.cc || pending.bcc));
+    setComposeSubject(pending.rawSubject);
+    setComposeAttachments(pending.composerAttachments);
+    setEditingDraftId(pending.draftId || null);
+    setReplyThreadMeta(
+      pending.threadId || pending.inReplyTo || pending.references
+        ? { threadId: pending.threadId, inReplyTo: pending.inReplyTo, references: pending.references }
+        : null,
+    );
+    setComposeAccountId(pending.accountId || resolveDefaultComposeAccountId());
+    setComposeAccountLocked(pending.accountLocked);
     setActivePane('compose');
     setMobileView('detail');
     setIsComposerMinimized(false);
-    const bodyToRestore = undoSendState.body;
-    setUndoSendState(null);
+    const bodyToRestore = pending.rawBody;
     setTimeout(() => {
       if (editorRef.current) editorRef.current.innerHTML = sanitizeHtml(bodyToRestore);
     }, 60);
@@ -2024,6 +2101,9 @@ export default function MailApp({
   const handleQuickReply = async (customText?: string) => {
     const textToSend = (customText ?? quickReplyText).trim();
     if (!activeEmail || !textToSend) return;
+    if (pendingSendRef.current) {
+      flushPendingSend(false);
+    }
     setIsQuickReplying(true);
     try {
       const lastMsg = activeThreadMessages[activeThreadMessages.length - 1];
@@ -2228,7 +2308,7 @@ export default function MailApp({
       {/* Undo Send Floating Toast */}
       {undoSendState && (
         <div className="fixed bottom-6 left-6 z-50 bg-[#202124] text-white border border-white/15 px-4 py-3 rounded-xl shadow-2xl flex items-center gap-4 animate-in fade-in slide-in-from-bottom-3">
-          <span className="text-xs font-medium">Mensagem enviada.</span>
+          <span className="text-xs font-medium">Enviando...</span>
           <button
             type="button"
             onClick={handleUndoSend}
@@ -2238,9 +2318,9 @@ export default function MailApp({
           </button>
           <button
             type="button"
-            onClick={() => setUndoSendState(null)}
+            onClick={() => flushPendingSend(false)}
             className="text-white/50 hover:text-white"
-            aria-label="Fechar aviso de envio"
+            aria-label="Enviar agora e fechar aviso"
           >
             <X size={14} />
           </button>
@@ -5200,16 +5280,23 @@ export default function MailApp({
                 <button
                   type="button"
                   onClick={async () => {
+                    try {
+                      localStorage.setItem('workspace_mail_settings_v1', JSON.stringify(mailSettings));
+                    } catch { /* storage unavailable */ }
+                    await bridge.persistCloudPreference('workspace_mail_settings_v1', mailSettings);
                     const ok = await bridge.saveMailVacationSettings({
                       enableAutoReply: mailSettings.vacationResponder,
                       responseSubject: mailSettings.vacationSubject,
                       responseBodyPlainText: mailSettings.vacationMessage,
                     });
                     if (ok) {
-                      bridge.persistCloudPreference('workspace_mail_settings_v1', mailSettings);
                       toast('Configurações do Gmail salvas e sincronizadas!');
-                      setActivePane('email');
+                    } else if (mailSettings.vacationResponder) {
+                      toast('Configurações salvas localmente. A resposta de férias não foi sincronizada online.');
+                    } else {
+                      toast('Configurações salvas localmente!');
                     }
+                    setActivePane('email');
                   }}
                   className="bg-blue-600 hover:bg-blue-500 text-white px-5 py-2 rounded-xl text-xs font-bold"
                 >

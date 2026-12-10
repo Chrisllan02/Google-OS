@@ -19,6 +19,7 @@ import {
   autoFillRange,
   splitTextToColumns,
   transposeRangeInCells,
+  shiftFormulaReferences,
   evaluateSafeArithmetic,
   extractChartDataPoints,
   filterSheetComments,
@@ -321,6 +322,38 @@ test('expandRange blocks massive DoS ranges and exportCellsToDelimited neutraliz
   assert.ok(csv.includes("'+CMD|' /C calc'!A0"));
   assert.ok(csv.includes("'@SUM(A1:A2)"));
   assert.ok(csv.includes('-450'));
+});
+
+test('formula parser handles compound expressions, quoted comparison operators, and shiftFormulaReferences ignores quoted literals', () => {
+  const cells: Record<string, SheetCell> = {
+    A1: { raw: '10' },
+    A2: { raw: '20' },
+    A3: { raw: '30' },
+    B1: { raw: '5' },
+    B2: { raw: '15' },
+    B3: { raw: '25' },
+    C1: { raw: 'a>b' },
+    D1: { raw: '=SOMA(A1:A3)+SOMA(B1:B3)' },
+    D2: { raw: '=(SOMA(A1:A3)+ARRED(MÉDIA(B1:B3);0))*2' },
+    D3: { raw: '=SE(C1="a>b";1;2)' },
+    D4: { raw: '=SE("a>b"=C1;10;20)' },
+    D5: { raw: '=SE(C1="x=y";1;2)' },
+  };
+
+  assert.equal(evaluateCell('D1', cells).value, 105);
+  assert.equal(evaluateCell('D2', cells).value, 150);
+  assert.equal(evaluateCell('D3', cells).value, 1);
+  assert.equal(evaluateCell('D4', cells).value, 10);
+  assert.equal(evaluateCell('D5', cells).value, 2);
+
+  assert.equal(
+    shiftFormulaReferences('=SE(A1>0;"Q1";"Q2")', 1, 0),
+    '=SE(A2>0;"Q1";"Q2")'
+  );
+  assert.equal(
+    shiftFormulaReferences('=CONCAT(A1;" - B2";$C$1)', 2, 1),
+    '=CONCAT(B3;" - B2";$C$1)'
+  );
 });
 
 

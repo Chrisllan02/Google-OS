@@ -1009,7 +1009,13 @@ export function exportDeckToHtml(title: string, slides: SlidePage[]): string {
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+
+  const num = (val: unknown, fallback = 0): number => {
+    const parsed = Number(val);
+    return Number.isFinite(parsed) ? parsed : fallback;
+  };
 
   const safeCssValue = (val: string, fallback: string) => {
     const clean = (val || '').trim();
@@ -1020,16 +1026,19 @@ export function exportDeckToHtml(title: string, slides: SlidePage[]): string {
   const slideBlocks = slides
     .map((slide, i) => {
       const els = [...slide.elements]
-        .sort((a, b) => (a.style.zIndex || 1) - (b.style.zIndex || 1))
+        .sort((a, b) => num(a.style.zIndex, 1) - num(b.style.zIndex, 1))
         .map((el) => {
-          const base = `position:absolute;left:${el.x}px;top:${el.y}px;width:${el.w}px;height:${el.h}px;box-sizing:border-box;z-index:${el.style.zIndex || 1};opacity:${el.style.opacity ?? 1};`;
+          const base = `position:absolute;left:${num(el.x)}px;top:${num(el.y)}px;width:${num(el.w)}px;height:${num(el.h)}px;box-sizing:border-box;z-index:${num(el.style.zIndex, 1)};opacity:${num(el.style.opacity, 1)};`;
           if (el.type === 'image' && el.imageUrl && isSafeSlideImageUrl(el.imageUrl)) {
-            return `<img src="${escapeHtml(el.imageUrl)}" alt="${escapeHtml(el.content || 'Slide image')}" style="${base}object-fit:cover;border-radius:${el.style.borderRadius || 0}px;" />`;
+            return `<img src="${escapeHtml(el.imageUrl)}" alt="${escapeHtml(el.content || 'Slide image')}" style="${base}object-fit:cover;border-radius:${num(el.style.borderRadius, 0)}px;" />`;
           }
-          const borderCss = el.style.borderWidth
-            ? `border:${el.style.borderWidth}px solid ${safeCssValue(el.style.borderColor || '#1A73E8', '#1A73E8')};`
+          const borderWidth = num(el.style.borderWidth, 0);
+          const borderCss = borderWidth
+            ? `border:${borderWidth}px solid ${safeCssValue(el.style.borderColor || '#1A73E8', '#1A73E8')};`
             : '';
-          const styleStr = `${base}${borderCss}background:${safeCssValue(el.style.backgroundColor || 'transparent', 'transparent')};color:${safeCssValue(el.style.color || '#111', '#111')};font-size:${el.style.fontSize || 18}px;font-family:${safeCssValue(el.style.fontFamily || 'sans-serif', 'sans-serif')};font-weight:${el.style.fontWeight || 'normal'};font-style:${el.style.fontStyle || 'normal'};text-decoration:${el.style.textDecoration || 'none'};text-align:${el.style.textAlign || 'left'};border-radius:${el.style.borderRadius || 0}px;padding:${el.style.padding || 0}px;white-space:pre-wrap;`;
+          const shapeFlexCss =
+            el.type === 'shape' ? 'display:flex;align-items:center;justify-content:center;' : '';
+          const styleStr = `${base}${shapeFlexCss}${borderCss}background:${safeCssValue(el.style.backgroundColor || 'transparent', 'transparent')};color:${safeCssValue(el.style.color || '#111', '#111')};font-size:${num(el.style.fontSize, 18)}px;font-family:${safeCssValue(el.style.fontFamily || 'sans-serif', 'sans-serif')};font-weight:${safeCssValue(el.style.fontWeight || 'normal', 'normal')};font-style:${safeCssValue(el.style.fontStyle || 'normal', 'normal')};text-decoration:${safeCssValue(el.style.textDecoration || 'none', 'none')};text-align:${safeCssValue(el.style.textAlign || 'left', 'left')};border-radius:${num(el.style.borderRadius, 0)}px;padding:${num(el.style.padding, 0)}px;white-space:pre-wrap;`;
           return `<div style="${styleStr}">${escapeHtml(el.content || '')}</div>`;
         })
         .join('');

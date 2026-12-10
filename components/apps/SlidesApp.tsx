@@ -456,15 +456,15 @@ export default function SlidesApp({
 
   const commitSlides = useCallback(
     (nextSlides: SlidePage[], recordHistory = true) => {
-      setBundle((prev) => {
-        if (recordHistory) {
-          setUndoStack((u) => [...u.slice(-24), prev.slides]);
-          setRedoStack([]);
-        }
-        const updated = { ...prev, slides: nextSlides };
-        scheduleSave(updated);
-        return updated;
-      });
+      const prev = bundleRef.current;
+      if (recordHistory) {
+        setUndoStack((u) => [...u.slice(-24), prev.slides]);
+        setRedoStack([]);
+      }
+      const updated = { ...prev, slides: nextSlides };
+      bundleRef.current = updated;
+      setBundle(updated);
+      scheduleSave(updated);
     },
     [scheduleSave]
   );
@@ -472,32 +472,32 @@ export default function SlidesApp({
   const handleUndo = useCallback(() => {
     if (undoStack.length === 0) return;
     const previous = undoStack[undoStack.length - 1];
+    const prev = bundleRef.current;
     setUndoStack((u) => u.slice(0, -1));
-    setRedoStack((r) => [...r, slides]);
-    setBundle((prev) => {
-      const updated = { ...prev, slides: previous };
-      scheduleSave(updated);
-      return updated;
-    });
+    setRedoStack((r) => [...r, prev.slides]);
+    const updated = { ...prev, slides: previous };
+    bundleRef.current = updated;
+    setBundle(updated);
+    scheduleSave(updated);
     setActiveSlideIdx((i) => Math.min(i, previous.length - 1));
     setSelectedElementId(null);
     toast('Ação desfeita');
-  }, [undoStack, slides, scheduleSave]);
+  }, [undoStack, scheduleSave]);
 
   const handleRedo = useCallback(() => {
     if (redoStack.length === 0) return;
     const next = redoStack[redoStack.length - 1];
+    const prev = bundleRef.current;
     setRedoStack((r) => r.slice(0, -1));
-    setUndoStack((u) => [...u, slides]);
-    setBundle((prev) => {
-      const updated = { ...prev, slides: next };
-      scheduleSave(updated);
-      return updated;
-    });
+    setUndoStack((u) => [...u, prev.slides]);
+    const updated = { ...prev, slides: next };
+    bundleRef.current = updated;
+    setBundle(updated);
+    scheduleSave(updated);
     setActiveSlideIdx((i) => Math.min(i, next.length - 1));
     setSelectedElementId(null);
     toast('Ação refeita');
-  }, [redoStack, slides, scheduleSave]);
+  }, [redoStack, scheduleSave]);
 
   // Element Drag & Resize Pointer Listeners
   useEffect(() => {
@@ -509,54 +509,60 @@ export default function SlidesApp({
       const dy = (e.clientY - interactionState.startClientY) / scaleFactor;
       if (Math.abs(dx) > 1 || Math.abs(dy) > 1) moved = true;
 
-      setBundle((prev) => {
-        const nextSlides = prev.slides.map((s, idx) => {
-          if (idx !== activeSlideIdx) return s;
-          return {
-            ...s,
-            elements: s.elements.map((el) => {
-              if (el.id !== interactionState.elementId) return el;
+      let nextGuides: { x: boolean; y: boolean } | null = null;
+      const prev = bundleRef.current;
+      const nextSlides = prev.slides.map((s, idx) => {
+        if (idx !== activeSlideIdx) return s;
+        return {
+          ...s,
+          elements: s.elements.map((el) => {
+            if (el.id !== interactionState.elementId) return el;
 
-              if (interactionState.mode === 'move') {
-                let nextX = Math.round(interactionState.startX + dx);
-                let nextY = Math.round(interactionState.startY + dy);
-                const snapCenterX = Math.round((SLIDE_CANVAS_WIDTH - el.w) / 2);
-                const snapCenterY = Math.round((SLIDE_CANVAS_HEIGHT - el.h) / 2);
+            if (interactionState.mode === 'move') {
+              let nextX = Math.round(interactionState.startX + dx);
+              let nextY = Math.round(interactionState.startY + dy);
+              const snapCenterX = Math.round((SLIDE_CANVAS_WIDTH - el.w) / 2);
+              const snapCenterY = Math.round((SLIDE_CANVAS_HEIGHT - el.h) / 2);
 
-                const isNearX = showSnapGuides && Math.abs(nextX - snapCenterX) <= 10;
-                const isNearY = showSnapGuides && Math.abs(nextY - snapCenterY) <= 10;
-                if (isNearX) nextX = snapCenterX;
-                if (isNearY) nextY = snapCenterY;
-                setCenterGuides({ x: isNearX, y: isNearY });
+              const isNearX = showSnapGuides && Math.abs(nextX - snapCenterX) <= 10;
+              const isNearY = showSnapGuides && Math.abs(nextY - snapCenterY) <= 10;
+              if (isNearX) nextX = snapCenterX;
+              if (isNearY) nextY = snapCenterY;
+              nextGuides = { x: isNearX, y: isNearY };
 
-                return { ...el, x: nextX, y: nextY };
-              }
+              return { ...el, x: nextX, y: nextY };
+            }
 
-              // Resize handles
-              const h = interactionState.handle || 'se';
-              let { startX: nx, startY: ny, startW: nw, startH: nh } = interactionState;
-              const minW = 36;
-              const minH = el.type === 'line' ? 4 : 24;
+            // Resize handles
+            const h = interactionState.handle || 'se';
+            let { startX: nx, startY: ny, startW: nw, startH: nh } = interactionState;
+            const minW = 36;
+            const minH = el.type === 'line' ? 4 : 24;
 
-              if (h.includes('e')) nw = Math.max(minW, Math.round(interactionState.startW + dx));
-              if (h.includes('s')) nh = Math.max(minH, Math.round(interactionState.startH + dy));
-              if (h.includes('w')) {
-                const candidateW = Math.max(minW, Math.round(interactionState.startW - dx));
-                nx = Math.round(interactionState.startX + (interactionState.startW - candidateW));
-                nw = candidateW;
-              }
-              if (h.includes('n')) {
-                const candidateH = Math.max(minH, Math.round(interactionState.startH - dy));
-                ny = Math.round(interactionState.startY + (interactionState.startH - candidateH));
-                nh = candidateH;
-              }
+            if (h.includes('e')) nw = Math.max(minW, Math.round(interactionState.startW + dx));
+            if (h.includes('s')) nh = Math.max(minH, Math.round(interactionState.startH + dy));
+            if (h.includes('w')) {
+              const candidateW = Math.max(minW, Math.round(interactionState.startW - dx));
+              nx = Math.round(interactionState.startX + (interactionState.startW - candidateW));
+              nw = candidateW;
+            }
+            if (h.includes('n')) {
+              const candidateH = Math.max(minH, Math.round(interactionState.startH - dy));
+              ny = Math.round(interactionState.startY + (interactionState.startH - candidateH));
+              nh = candidateH;
+            }
 
-              return { ...el, x: nx, y: ny, w: nw, h: nh };
-            }),
-          };
-        });
-        return { ...prev, slides: nextSlides };
+            return { ...el, x: nx, y: ny, w: nw, h: nh };
+          }),
+        };
       });
+
+      if (nextGuides) {
+        setCenterGuides(nextGuides);
+      }
+      const updated = { ...prev, slides: nextSlides };
+      bundleRef.current = updated;
+      setBundle(updated);
     };
 
     const handlePointerUp = () => {
@@ -653,11 +659,18 @@ export default function SlidesApp({
     return () => clearInterval(timer);
   }, [isPresenting]);
 
-  const handleRenameTitle = async (nextTitle: string) => {
-    setTitle(nextTitle);
-    const trimmed = nextTitle.trim();
-    if (trimmed && activeDeckId) {
-      await bridge.renameDriveItem(activeDeckId, trimmed);
+  const commitDeckTitle = async () => {
+    const clean = title.trim() || 'Apresentação sem título';
+    setTitle(clean);
+    if (activeDeckId) {
+      try {
+        const ok = await bridge.renameDriveItem(activeDeckId, clean);
+        if (ok) {
+          toast(`Apresentação renomeada para "${clean}"`);
+        }
+      } catch {
+        toast('Não foi possível renomear a apresentação no Drive.');
+      }
     }
   };
 
@@ -736,13 +749,14 @@ export default function SlidesApp({
   };
 
   const handleApplyTheme = (themeId: string) => {
-    const themedSlides = applyThemeToSlides(slides, themeId);
-    setBundle((prev) => {
-      setUndoStack((u) => [...u.slice(-24), prev.slides]);
-      const updated = { ...prev, themeId, slides: themedSlides };
-      scheduleSave(updated);
-      return updated;
-    });
+    const prev = bundleRef.current;
+    const themedSlides = applyThemeToSlides(prev.slides, themeId);
+    setUndoStack((u) => [...u.slice(-24), prev.slides]);
+    setRedoStack([]);
+    const updated = { ...prev, themeId, slides: themedSlides };
+    bundleRef.current = updated;
+    setBundle(updated);
+    scheduleSave(updated);
     toast(`Tema "${getThemeById(themeId).name}" aplicado`);
   };
 
@@ -763,12 +777,12 @@ export default function SlidesApp({
   };
 
   const handleUpdateSpeakerNotes = (notes: string) => {
-    setBundle((prev) => {
-      const nextSlides = prev.slides.map((s, i) => (i === activeSlideIdx ? { ...s, notes } : s));
-      const updated = { ...prev, slides: nextSlides };
-      scheduleSave(updated);
-      return updated;
-    });
+    const prev = bundleRef.current;
+    const nextSlides = prev.slides.map((s, i) => (i === activeSlideIdx ? { ...s, notes } : s));
+    const updated = { ...prev, slides: nextSlides };
+    bundleRef.current = updated;
+    setBundle(updated);
+    scheduleSave(updated);
   };
 
   // Element Operations
@@ -869,6 +883,7 @@ export default function SlidesApp({
 
   const handleUploadImageFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
     const reader = new FileReader();
     reader.onload = () => {
@@ -896,6 +911,14 @@ export default function SlidesApp({
     setShowFindReplaceModal(false);
   };
 
+  const updateCommentsAndSave = (transform: (comments: SlideComment[]) => SlideComment[]) => {
+    const prev = bundleRef.current;
+    const updated = { ...prev, comments: transform(prev.comments) };
+    bundleRef.current = updated;
+    setBundle(updated);
+    scheduleSave(updated);
+  };
+
   // Comments & Versions
   const handleAddComment = () => {
     const txt = newCommentText.trim();
@@ -909,11 +932,7 @@ export default function SlidesApp({
       resolved: false,
       replies: [],
     };
-    setBundle((prev) => {
-      const updated = { ...prev, comments: [comment, ...prev.comments] };
-      scheduleSave(updated);
-      return updated;
-    });
+    updateCommentsAndSave((prevComments) => [comment, ...prevComments]);
     setNewCommentText('');
     setCommentFilter('open');
     toast('Comentário adicionado');
@@ -921,6 +940,7 @@ export default function SlidesApp({
 
   const handleSaveVersion = () => {
     const customName = newVersionName.trim();
+    const prev = bundleRef.current;
     const ver = {
       id: `sv_${Date.now()}`,
       name:
@@ -928,13 +948,12 @@ export default function SlidesApp({
         `Snapshot ${new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}`,
       createdAt: 'Agora',
       author: data?.user?.name || 'Você',
-      slides: JSON.parse(JSON.stringify(slides)) as SlidePage[],
+      slides: JSON.parse(JSON.stringify(prev.slides)) as SlidePage[],
     };
-    setBundle((prev) => {
-      const updated = { ...prev, versions: [ver, ...prev.versions] };
-      scheduleSave(updated);
-      return updated;
-    });
+    const updated = { ...prev, versions: [ver, ...prev.versions] };
+    bundleRef.current = updated;
+    setBundle(updated);
+    scheduleSave(updated);
     setNewVersionName('');
     toast(`Versão "${ver.name}" salva no histórico`);
   };
@@ -1337,7 +1356,14 @@ export default function SlidesApp({
               type="text"
               aria-label="Título da apresentação"
               value={title}
-              onChange={(e) => handleRenameTitle(e.target.value)}
+              onChange={(e) => setTitle(e.target.value)}
+              onBlur={() => void commitDeckTitle()}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  (e.target as HTMLInputElement).blur();
+                }
+              }}
               className={`text-sm sm:text-base font-medium bg-transparent border border-transparent focus:border-[#1A73E8] rounded px-1.5 py-0.5 outline-none truncate min-w-0 flex-1 max-w-[260px] ${
                 isDarkMode ? 'text-white hover:border-white/15' : 'text-gray-900 hover:border-gray-300'
               }`}
@@ -2574,20 +2600,15 @@ export default function SlidesApp({
                                 onKeyDown={(e) => {
                                   if (e.key === 'Enter' && replyDraft.trim()) {
                                     e.preventDefault();
-                                    setBundle((prev) => {
-                                      const updated = {
-                                        ...prev,
-                                        comments: addSlideCommentReply(
-                                          prev.comments,
-                                          c.id,
-                                          currentUserName,
-                                          replyDraft,
-                                          'Agora'
-                                        ),
-                                      };
-                                      scheduleSave(updated);
-                                      return updated;
-                                    });
+                                    updateCommentsAndSave((prevComments) =>
+                                      addSlideCommentReply(
+                                        prevComments,
+                                        c.id,
+                                        currentUserName,
+                                        replyDraft,
+                                        'Agora'
+                                      )
+                                    );
                                     setReplyDrafts((prev) => ({ ...prev, [c.id]: '' }));
                                   }
                                 }}
@@ -2601,20 +2622,15 @@ export default function SlidesApp({
                                 disabled={!replyDraft.trim()}
                                 onClick={() => {
                                   if (!replyDraft.trim()) return;
-                                  setBundle((prev) => {
-                                    const updated = {
-                                      ...prev,
-                                      comments: addSlideCommentReply(
-                                        prev.comments,
-                                        c.id,
-                                        currentUserName,
-                                        replyDraft,
-                                        'Agora'
-                                      ),
-                                    };
-                                    scheduleSave(updated);
-                                    return updated;
-                                  });
+                                  updateCommentsAndSave((prevComments) =>
+                                    addSlideCommentReply(
+                                      prevComments,
+                                      c.id,
+                                      currentUserName,
+                                      replyDraft,
+                                      'Agora'
+                                    )
+                                  );
                                   setReplyDrafts((prev) => ({ ...prev, [c.id]: '' }));
                                 }}
                                 className="p-1.5 rounded-md bg-[#1A73E8] text-white disabled:opacity-40"
@@ -2627,14 +2643,9 @@ export default function SlidesApp({
                               <button
                                 type="button"
                                 onClick={() =>
-                                  setBundle((prev) => {
-                                    const updated = {
-                                      ...prev,
-                                      comments: toggleResolveSlideComment(prev.comments, c.id),
-                                    };
-                                    scheduleSave(updated);
-                                    return updated;
-                                  })
+                                  updateCommentsAndSave((prevComments) =>
+                                    toggleResolveSlideComment(prevComments, c.id)
+                                  )
                                 }
                                 className="text-[11px] font-medium text-[#1A73E8] hover:underline flex items-center gap-1"
                               >
@@ -2652,14 +2663,9 @@ export default function SlidesApp({
                                 type="button"
                                 aria-label={`Excluir comentário de ${c.author}`}
                                 onClick={() =>
-                                  setBundle((prev) => {
-                                    const updated = {
-                                      ...prev,
-                                      comments: deleteSlideComment(prev.comments, c.id),
-                                    };
-                                    scheduleSave(updated);
-                                    return updated;
-                                  })
+                                  updateCommentsAndSave((prevComments) =>
+                                    deleteSlideComment(prevComments, c.id)
+                                  )
                                 }
                                 className="text-[11px] text-red-500 hover:underline"
                               >
@@ -3015,16 +3021,18 @@ export default function SlidesApp({
                   value={generalAccess}
                   onChange={async (e) => {
                     const nextVal = e.target.value as 'restricted' | 'anyone_with_link';
-                    setGeneralAccess(nextVal);
-                    await bridge.updateDriveItemMeta(activeDeckId, {
-                      generalAccess: nextVal,
-                      generalRole,
-                    });
-                    toast(
-                      nextVal === 'anyone_with_link'
-                        ? 'Qualquer pessoa com o link pode acessar'
-                        : 'Acesso restrito a convidados'
-                    );
+                    try {
+                      const ok = await bridge.setDriveGeneralAccess(activeDeckId, nextVal, generalRole);
+                      if (!ok) return;
+                      setGeneralAccess(nextVal);
+                      toast(
+                        nextVal === 'anyone_with_link'
+                          ? 'Qualquer pessoa com o link pode acessar'
+                          : 'Acesso restrito a convidados'
+                      );
+                    } catch {
+                      toast('Não foi possível atualizar o acesso geral no Drive.');
+                    }
                   }}
                   className={`flex-1 min-w-[160px] rounded-lg border px-2.5 py-1.5 text-xs outline-none ${
                     isDarkMode ? 'bg-[#282A2D] border-white/15' : 'bg-gray-50 border-gray-300'
@@ -3039,12 +3047,18 @@ export default function SlidesApp({
                     value={generalRole}
                     onChange={async (e) => {
                       const nextRole = e.target.value as 'viewer' | 'commenter' | 'editor';
-                      setGeneralRole(nextRole);
-                      await bridge.updateDriveItemMeta(activeDeckId, {
-                        generalAccess: 'anyone_with_link',
-                        generalRole: nextRole,
-                      });
-                      toast('Permissão do link atualizada');
+                      try {
+                        const ok = await bridge.setDriveGeneralAccess(
+                          activeDeckId,
+                          'anyone_with_link',
+                          nextRole
+                        );
+                        if (!ok) return;
+                        setGeneralRole(nextRole);
+                        toast('Permissão do link atualizada');
+                      } catch {
+                        toast('Não foi possível atualizar a permissão no Drive.');
+                      }
                     }}
                     className={`rounded-lg border px-2.5 py-1.5 text-xs outline-none ${
                       isDarkMode ? 'bg-[#282A2D] border-white/15' : 'bg-gray-50 border-gray-300'

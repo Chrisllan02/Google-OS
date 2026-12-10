@@ -34,29 +34,35 @@ export const SEARCH_HISTORY_KEY = 'workspace_search_history_v1';
 export function parseSearchOperators(rawQuery: string): {
   cleanQuery: string;
   fromToken: string;
+  fromTokens: string[];
   typeToken: string;
+  typeTokens: string[];
   starredOnly: boolean;
   unreadOnly: boolean;
   hasAttachmentOnly: boolean;
 } {
   let clean = rawQuery;
-  let fromToken = '';
-  let typeToken = '';
+  const fromTokens: string[] = [];
+  const typeTokens: string[] = [];
   let starredOnly = false;
   let unreadOnly = false;
   let hasAttachmentOnly = false;
 
-  const fromMatch = clean.match(/\bfrom:([^\s]+)/i);
-  if (fromMatch) {
-    fromToken = fromMatch[1].toLowerCase();
-    clean = clean.replace(fromMatch[0], '');
+  for (const match of clean.matchAll(/\bfrom:([^\s]+)/gi)) {
+    const token = (match[1] || '').trim().toLowerCase();
+    if (token && !fromTokens.includes(token)) {
+      fromTokens.push(token);
+    }
   }
+  clean = clean.replace(/\bfrom:([^\s]+)/gi, '');
 
-  const typeMatch = clean.match(/\btype:([^\s]+)/i);
-  if (typeMatch) {
-    typeToken = typeMatch[1].toLowerCase();
-    clean = clean.replace(typeMatch[0], '');
+  for (const match of clean.matchAll(/\btype:([^\s]+)/gi)) {
+    const token = (match[1] || '').trim().toLowerCase();
+    if (token && !typeTokens.includes(token)) {
+      typeTokens.push(token);
+    }
   }
+  clean = clean.replace(/\btype:([^\s]+)/gi, '');
 
   if (/\bis:starred\b/i.test(clean)) {
     starredOnly = true;
@@ -74,47 +80,83 @@ export function parseSearchOperators(rawQuery: string): {
   }
 
   return {
-    cleanQuery: clean.trim().toLowerCase(),
-    fromToken,
-    typeToken,
+    cleanQuery: clean.replace(/\s+/g, ' ').trim().toLowerCase(),
+    fromToken: fromTokens[0] || '',
+    fromTokens,
+    typeToken: typeTokens[0] || '',
+    typeTokens,
     starredOnly,
     unreadOnly,
     hasAttachmentOnly,
   };
 }
 
+function parseDateTimestamp(raw: string): number {
+  const dateOnlyMatch = raw.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (dateOnlyMatch) {
+    const year = Number(dateOnlyMatch[1]);
+    const month = Number(dateOnlyMatch[2]);
+    const day = Number(dateOnlyMatch[3]);
+    return new Date(year, month - 1, day, 12, 0, 0, 0).getTime();
+  }
+  return Date.parse(raw);
+}
+
 function matchesDateFilter(isoOrLabel: string | undefined, dateFilter: SearchDateFilter, now: Date): boolean {
   if (dateFilter === 'any') return true;
-  if (!isoOrLabel) return true;
+  const trimmed = (isoOrLabel || '').trim();
+  if (!trimmed) return false;
 
-  const lowered = isoOrLabel.toLowerCase();
-  if (lowered.includes('hoje') || /^\d{1,2}:\d{2}$/.test(lowered)) {
+  const lowered = trimmed.toLowerCase();
+  if (lowered.includes('hoje') || lowered === 'agora' || /^\d{1,2}:\d{2}$/.test(lowered)) {
     return true;
   }
   if (lowered.includes('ontem')) {
     return dateFilter !== 'today';
   }
 
-  const parsed = Date.parse(isoOrLabel);
+  const parsed = parseDateTimestamp(trimmed);
   if (Number.isNaN(parsed)) {
     return dateFilter === '30d';
   }
 
-  const diffDays = Math.abs(now.getTime() - parsed) / (1000 * 60 * 60 * 24);
-  if (dateFilter === 'today') return diffDays <= 1;
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0).getTime();
+  const endOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999).getTime();
+
+  // Never treat future dates beyond today as "Hoje" or "Últimos N dias"
+  if (parsed > endOfToday) {
+    return false;
+  }
+
+  if (dateFilter === 'today') {
+    return parsed >= startOfToday && parsed <= endOfToday;
+  }
+
+  const diffDays = (now.getTime() - parsed) / (1000 * 60 * 60 * 24);
   if (dateFilter === '7d') return diffDays <= 7;
   return diffDays <= 30;
 }
 
 const FILE_SUBTYPES = new Set(['doc', 'sheet', 'slide', 'folder', 'pdf', 'image', 'file']);
 
+function subTypeTargetsModule(subType: string, target: Exclude<SearchTypeFilter, 'all'>): boolean {
+  if (FILE_SUBTYPES.has(subType)) return target === 'files';
+  if (subType === 'mail' || subType === 'email' || subType === 'emails') return target === 'emails';
+  if (subType === 'event' || subType === 'events' || subType === 'calendar') return target === 'events';
+  if (subType === 'task' || subType === 'tasks') return target === 'tasks';
+  if (subType === 'note' || subType === 'notes' || subType === 'keep') return target === 'notes';
+  return target === 'files';
+}
+
 export function filterWorkspaceSearchResults(
   data: WorkspaceSearchInput,
   options: SearchFilterOptions
 ): FilteredSearchResults {
-  const { cleanQuery, fromToken, typeToken, starredOnly, unreadOnly, hasAttachmentOnly } = parseSearchOperators(options.query);
-  const senderNeedle = (options.senderFilter || fromToken || '').trim().toLowerCase();
-  const subType = (options.fileTypeSubfilter || typeToken || '').trim().toLowerCase();
+  const { cleanQuery, fromTokens, typeTokens, starredOnly, unreadOnly, hasAttachmentOnly } = parseSearchOperators(options.query);
+  const explicitSender = options.senderFilter.trim().toLowerCase();
+  const senderNeedles = explicitSender ? [explicitSender] : fromTokens;
+  const explicitSubType = (options.fileTypeSubfilter || '').trim().toLowerCase();
+  const activeSubTypes = (explicitSubType ? [explicitSubType] : typeTokens).filter((t) => t && t !== 'all');
   const now = options.now || new Date();
 
   const matchText = (...fields: Array<string | undefined>) => {
@@ -122,27 +164,25 @@ export function filterWorkspaceSearchResults(
     return fields.some((f) => (f || '').toLowerCase().includes(cleanQuery));
   };
 
+  const matchSender = (...fields: Array<string | undefined>) => {
+    if (senderNeedles.length === 0) return true;
+    return senderNeedles.some((needle) => fields.some((f) => (f || '').toLowerCase().includes(needle)));
+  };
+
   const allow = (target: Exclude<SearchTypeFilter, 'all'>) => {
     if (options.typeFilter !== 'all' && options.typeFilter !== target) return false;
-    if (!subType || subType === 'all') return true;
-    if (FILE_SUBTYPES.has(subType)) return target === 'files';
-    if (subType === 'mail' || subType === 'email' || subType === 'emails') return target === 'emails';
-    if (subType === 'event' || subType === 'events' || subType === 'calendar') return target === 'events';
-    if (subType === 'task' || subType === 'tasks') return target === 'tasks';
-    if (subType === 'note' || subType === 'notes' || subType === 'keep') return target === 'notes';
-    return target === 'files';
+    if (activeSubTypes.length === 0) return true;
+    return activeSubTypes.some((subType) => subTypeTargetsModule(subType, target));
   };
+
+  const fileSubtypesOnly = activeSubTypes.filter(
+    (subType) => subType !== 'file' && subTypeTargetsModule(subType, 'files')
+  );
 
   const emails = allow('emails')
     ? (data.emails || []).filter((e) => {
         if (!matchText(e.subject, e.preview, e.sender, e.senderEmail)) return false;
-        if (
-          senderNeedle &&
-          !(e.sender || '').toLowerCase().includes(senderNeedle) &&
-          !(e.senderEmail || '').toLowerCase().includes(senderNeedle)
-        ) {
-          return false;
-        }
+        if (!matchSender(e.sender, e.senderEmail)) return false;
         if (starredOnly && !e.isStarred) return false;
         if (unreadOnly && e.read) return false;
         if (hasAttachmentOnly && (!e.attachments || e.attachments.length === 0)) return false;
@@ -156,8 +196,8 @@ export function filterWorkspaceSearchResults(
       ? (data.files || []).filter((f: EnrichedDriveItem) => {
           if (f.trashed) return false;
           if (!matchText(f.name, f.owner, f.description, f.type)) return false;
-          if (senderNeedle && !(f.owner || '').toLowerCase().includes(senderNeedle)) return false;
-          if (subType && subType !== 'all' && subType !== 'file' && (f.type || '').toLowerCase() !== subType) {
+          if (!matchSender(f.owner)) return false;
+          if (fileSubtypesOnly.length > 0 && !fileSubtypesOnly.includes((f.type || '').toLowerCase())) {
             return false;
           }
           if (starredOnly && !f.isStarred) return false;
@@ -171,12 +211,8 @@ export function filterWorkspaceSearchResults(
       ? (data.events || []).filter((ev) => {
           if (!matchText(ev.title, ev.description, ev.location)) return false;
           if (
-            senderNeedle &&
-            !(ev.guests || []).some(
-              (g) =>
-                (g.name || '').toLowerCase().includes(senderNeedle) ||
-                (g.email || '').toLowerCase().includes(senderNeedle)
-            )
+            senderNeedles.length > 0 &&
+            !(ev.guests || []).some((g) => matchSender(g.name, g.email))
           ) {
             return false;
           }
@@ -189,13 +225,7 @@ export function filterWorkspaceSearchResults(
     allow('tasks') && !unreadOnly && !hasAttachmentOnly
       ? (data.tasks || []).filter((t) => {
           if (!matchText(t.title, t.details, t.linkedSource?.label)) return false;
-          if (
-            senderNeedle &&
-            !(t.title || '').toLowerCase().includes(senderNeedle) &&
-            !(t.details || '').toLowerCase().includes(senderNeedle)
-          ) {
-            return false;
-          }
+          if (!matchSender(t.title, t.details)) return false;
           if (starredOnly && !t.starred) return false;
           if (!matchesDateFilter(t.date, options.dateFilter, now)) return false;
           return true;
@@ -208,12 +238,8 @@ export function filterWorkspaceSearchResults(
           if (n.trashed) return false;
           if (!matchText(n.title, n.content, (n.labels || []).join(' '))) return false;
           if (
-            senderNeedle &&
-            !(n.participants || []).some(
-              (p) =>
-                (p.name || '').toLowerCase().includes(senderNeedle) ||
-                (p.email || '').toLowerCase().includes(senderNeedle)
-            )
+            senderNeedles.length > 0 &&
+            !(n.participants || []).some((p) => matchSender(p.name, p.email))
           ) {
             return false;
           }

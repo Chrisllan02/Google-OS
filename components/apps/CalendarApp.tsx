@@ -212,6 +212,7 @@ export default function CalendarApp({
   // Create / Edit Modal state
   const [showEventModal, setShowEventModal] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [editingEventKey, setEditingEventKey] = useState<string | null>(null);
   const [entryType, setEntryType] = useState<CalendarEntryType>('event');
   const [modalTab, setModalTab] = useState<'details' | 'findTime'>('details');
   const [evTitle, setEvTitle] = useState('');
@@ -244,7 +245,8 @@ export default function CalendarApp({
   const [evNotificationMins, setEvNotificationMins] = useState(15);
   const [evVisibility, setEvVisibility] = useState<'default' | 'public' | 'private'>('default');
   const [evBusyStatus, setEvBusyStatus] = useState<'busy' | 'free'>('busy');
-  const [draggedEventId, setDraggedEventId] = useState<string | null>(null);
+  const [draggedEventKey, setDraggedEventKey] = useState<string | null>(null);
+  const [creatingMeetSpace, setCreatingMeetSpace] = useState(false);
   const [isSyncingCalendar, setIsSyncingCalendar] = useState(false);
   const [lastCalendarSyncAt, setLastCalendarSyncAt] = useState<number | null>(
     () => bridge.getCalendarSyncMeta().lastSyncAt,
@@ -268,6 +270,11 @@ export default function CalendarApp({
   const gridScrollRef = useRef<HTMLDivElement>(null);
   const icsFileInputRef = useRef<HTMLInputElement>(null);
   const undoTimerRef = useRef<number | null>(null);
+  const notifiedRemindersRef = useRef<Set<string>>(new Set());
+
+  const getBaseEventKey = (
+    ev: Pick<EnrichedCalendarEvent, 'id' | 'calendarId' | 'accountId' | 'start'>,
+  ) => getCalendarEventKey({ ...ev, id: getBaseEventId(ev.id) });
 
   useEffect(() => {
     return () => {
@@ -282,6 +289,7 @@ export default function CalendarApp({
   useEffect(() => {
     if (data?.event && data.event.start) {
       const targetDate = new Date(data.event.start);
+      if (Number.isNaN(targetDate.getTime())) return;
       setCurrentDate(targetDate);
       setMiniCalMonth(targetDate);
       setSelectedEvent(data.event);
@@ -302,6 +310,39 @@ export default function CalendarApp({
     const id = setInterval(() => setNowTick(new Date()), 30000);
     return () => clearInterval(id);
   }, []);
+
+  useEffect(() => {
+    const nowMs = nowTick.getTime();
+    const todayEvents = expandEventsForDay(events, nowTick, [], false);
+    for (const ev of todayEvents) {
+      if (ev.isAllDay || typeof ev.notificationMinutes !== 'number' || ev.notificationMinutes < 0) {
+        continue;
+      }
+      const startMs = new Date(ev.start).getTime();
+      if (Number.isNaN(startMs)) continue;
+      const notifyAtMs = startMs - ev.notificationMinutes * 60_000;
+      if (nowMs < notifyAtMs || nowMs >= startMs + 60_000) continue;
+
+      const reminderKey = `${getCalendarEventKey(ev)}::${ev.start}::${ev.notificationMinutes}`;
+      if (notifiedRemindersRef.current.has(reminderKey)) continue;
+      notifiedRemindersRef.current.add(reminderKey);
+
+      const minsLeft = Math.max(0, Math.round((startMs - nowMs) / 60_000));
+      const msg =
+        minsLeft <= 0
+          ? `Lembrete: "${ev.title}" começa agora.`
+          : `Lembrete: "${ev.title}" em ${minsLeft} min.`;
+      showToast?.(msg);
+
+      if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+        try {
+          new Notification(ev.title || 'Lembrete da Agenda', { body: msg });
+        } catch {
+          /* ignore notification errors */
+        }
+      }
+    }
+  }, [nowTick, events]);
 
   // Scroll time grid to 07:30 on mount
   useEffect(() => {
@@ -640,6 +681,7 @@ export default function CalendarApp({
     const endH = Math.min(23, startH + 1);
 
     setEditingId(null);
+    setEditingEventKey(null);
     setEntryType(type);
     setModalTab('details');
     setEvTitle(
@@ -691,12 +733,13 @@ export default function CalendarApp({
   };
 
   const openEditModal = (ev: EnrichedCalendarEvent) => {
-    const baseId = getBaseEventId(ev.id);
-    const sourceEv = events.find((e) => e.id === baseId) || ev;
+    const targetKey = getBaseEventKey(ev);
+    const sourceEv = events.find((e) => getBaseEventKey(e) === targetKey) || ev;
     const s = new Date(sourceEv.start);
     const e = new Date(sourceEv.end);
 
     setEditingId(sourceEv.id);
+    setEditingEventKey(getBaseEventKey(sourceEv));
     setEntryType(sourceEv.entryType || 'event');
     setModalTab('details');
     setEvTitle(sourceEv.title);
@@ -738,13 +781,26 @@ export default function CalendarApp({
     const [sh, sm] = evStartTime.split(':').map(Number);
     const [eh, em] = evEndTime.split(':').map(Number);
 
-    const startDate = new Date(yyyy, (mm || 1) - 1, dd || 1, evIsAllDay ? 0 : sh || 9, evIsAllDay ? 0 : sm || 0, 0, 0);
+    const safeSh = Number.isFinite(sh) ? sh : 9;
+    const safeSm = Number.isFinite(sm) ? sm : 0;
+    const safeEh = Number.isFinite(eh) ? eh : 10;
+    const safeEm = Number.isFinite(em) ? em : 0;
+
+    const startDate = new Date(
+      yyyy,
+      (Number.isFinite(mm) ? mm : 1) - 1,
+      Number.isFinite(dd) ? dd : 1,
+      evIsAllDay ? 0 : safeSh,
+      evIsAllDay ? 0 : safeSm,
+      0,
+      0,
+    );
     const endDate = new Date(
-      eyyyy || yyyy,
-      (emm || mm || 1) - 1,
-      edd || dd || 1,
-      evIsAllDay ? 23 : eh || 10,
-      evIsAllDay ? 59 : em || 0,
+      Number.isFinite(eyyyy) ? eyyyy : yyyy,
+      (Number.isFinite(emm) ? emm : Number.isFinite(mm) ? mm : 1) - 1,
+      Number.isFinite(edd) ? edd : Number.isFinite(dd) ? dd : 1,
+      evIsAllDay ? 23 : safeEh,
+      evIsAllDay ? 59 : safeEm,
       evIsAllDay ? 59 : 0,
       evIsAllDay ? 999 : 0,
     );
@@ -765,10 +821,11 @@ export default function CalendarApp({
           : evRecurrence === 'biweekly'
           ? 'weekly'
           : (evRecurrence as TaskRecurrence);
-      await bridge.createTask(title, evDesc, 'default', startDate.toISOString(), undefined, {
+      const taskRes = await bridge.createTask(title, evDesc, 'default', startDate.toISOString(), undefined, {
         time: evIsAllDay ? undefined : evStartTime,
         recurrence: taskRecurrence,
       });
+      if (!taskRes.success) return;
       const freshTasks = await bridge.getTasks('all');
       setTasks(freshTasks);
       onUpdateTasks?.(freshTasks);
@@ -812,8 +869,11 @@ export default function CalendarApp({
 
     let nextEvents: EnrichedCalendarEvent[];
     if (editingId) {
-      nextEvents = events.map((e) => (e.id === editingId ? payload : e));
-      await bridge.updateCalendarEvent(payload);
+      const updated = await bridge.updateCalendarEvent(payload);
+      if (!updated.success) return;
+      const persistedEvent = updated.event ? { ...payload, ...updated.event } : payload;
+      const matchKey = editingEventKey || getBaseEventKey(payload);
+      nextEvents = events.map((e) => (getBaseEventKey(e) === matchKey ? persistedEvent : e));
       showToast?.('Evento atualizado na agenda.');
     } else {
       const created = await bridge.createCalendarEvent(payload);
@@ -824,24 +884,31 @@ export default function CalendarApp({
     }
 
     await syncEventsEverywhere(nextEvents);
+    setEditingEventKey(null);
     setShowEventModal(false);
   };
 
   const handleDeleteEvent = async (ev: EnrichedCalendarEvent) => {
     if (ev.entryType === 'task' && ev.linkedTaskId) {
+      const deletedTask = await bridge.deleteTask(ev.linkedTaskId);
+      if (!deletedTask) return;
       const nextTasks = tasks.filter((t) => t.id !== ev.linkedTaskId);
       setTasks(nextTasks);
       onUpdateTasks?.(nextTasks);
-      await bridge.deleteTask(ev.linkedTaskId);
       setSelectedEvent(null);
       showToast?.('Tarefa removida da agenda e do Google Tarefas.');
       return;
     }
 
     const baseId = getBaseEventId(ev.id);
-    const sourceEv = events.find((e) => e.id === baseId) || ev;
-    const nextEvents = events.filter((e) => e.id !== ev.id && e.id !== baseId);
-    await bridge.deleteCalendarEvent(baseId, ev.calendarId);
+    const targetKey = getBaseEventKey(ev);
+    const evKey = getCalendarEventKey(ev);
+    const sourceEv = events.find((e) => getBaseEventKey(e) === targetKey) || ev;
+    const deleted = await bridge.deleteCalendarEvent(baseId, ev.calendarId);
+    if (!deleted) return;
+    const nextEvents = events.filter(
+      (e) => getCalendarEventKey(e) !== evKey && getBaseEventKey(e) !== targetKey,
+    );
     await syncEventsEverywhere(nextEvents);
     setSelectedEvent(null);
 
@@ -855,11 +922,14 @@ export default function CalendarApp({
 
   const handleUndoDeleteEvent = async () => {
     if (!undoDeletedEvent) return;
-    if (undoTimerRef.current) window.clearTimeout(undoTimerRef.current);
     const toRestore = undoDeletedEvent;
+    const created = await bridge.createCalendarEvent(toRestore);
+    if (!created.success) return;
+    if (undoTimerRef.current) window.clearTimeout(undoTimerRef.current);
     setUndoDeletedEvent(null);
-    await bridge.createCalendarEvent(toRestore);
-    await syncEventsEverywhere([toRestore, ...events.filter((e) => e.id !== toRestore.id)]);
+    const restored = created.event ? { ...toRestore, ...created.event } : toRestore;
+    const restoreKey = getBaseEventKey(restored);
+    await syncEventsEverywhere([restored, ...events.filter((e) => getBaseEventKey(e) !== restoreKey)]);
     showToast?.('Evento restaurado na agenda.');
   };
 
@@ -876,32 +946,42 @@ export default function CalendarApp({
   };
 
   const handleDuplicateEvent = async (ev: EnrichedCalendarEvent) => {
-    const baseId = getBaseEventId(ev.id);
-    const sourceEv = events.find((e) => e.id === baseId) || ev;
+    const targetKey = getBaseEventKey(ev);
+    const sourceEv = events.find((e) => getBaseEventKey(e) === targetKey) || ev;
     const copy: EnrichedCalendarEvent = {
       ...sourceEv,
       id: `ev_${Date.now()}`,
       title: `${sourceEv.title} (Cópia)`,
     };
-    const nextEvents = [copy, ...events];
-    await bridge.createCalendarEvent(copy);
+    const created = await bridge.createCalendarEvent(copy);
+    if (!created.success) return;
+    const persistedCopy = created.event ? { ...copy, ...created.event } : copy;
+    const nextEvents = [persistedCopy, ...events];
     await syncEventsEverywhere(nextEvents);
-    setSelectedEvent(copy);
+    setSelectedEvent(persistedCopy);
     showToast?.('Evento duplicado.');
   };
 
   const handleQuickReschedule = async (ev: EnrichedCalendarEvent, mode: 'plus30m' | 'tomorrow') => {
     const baseId = getBaseEventId(ev.id);
+    const targetKey = getBaseEventKey(ev);
     const s = new Date(ev.start);
     const e = new Date(ev.end);
     const delta = mode === 'plus30m' ? 30 * 60000 : 86400000;
     const updatedStart = new Date(s.getTime() + delta).toISOString();
     const updatedEnd = new Date(e.getTime() + delta).toISOString();
 
+    const updated = await bridge.updateCalendarEvent({
+      id: baseId,
+      calendarId: ev.calendarId,
+      accountId: ev.accountId,
+      start: updatedStart,
+      end: updatedEnd,
+    });
+    if (!updated.success) return;
     const nextEvents = events.map((item) =>
-      item.id === baseId ? { ...item, start: updatedStart, end: updatedEnd } : item
+      getBaseEventKey(item) === targetKey ? { ...item, start: updatedStart, end: updatedEnd } : item
     );
-    await bridge.updateCalendarEvent({ id: baseId, start: updatedStart, end: updatedEnd });
     await syncEventsEverywhere(nextEvents);
     setSelectedEvent((prev) => (prev ? { ...prev, start: updatedStart, end: updatedEnd } : null));
     showToast?.(mode === 'plus30m' ? 'Adiado em +30 min.' : 'Reagendado para amanhã.');
@@ -909,11 +989,13 @@ export default function CalendarApp({
 
   const handleRSVP = async (ev: EnrichedCalendarEvent, status: 'accepted' | 'declined' | 'tentative') => {
     const baseId = getBaseEventId(ev.id);
-    const selfEmail = data?.user?.email || '';
+    const targetKey = getBaseEventKey(ev);
+    const selfEmail = ev.accountEmail || data?.user?.email || '';
     const selfName = data?.user?.name || 'Você';
-    await bridge.rsvpEvent(baseId, status);
+    const ok = await bridge.rsvpEvent(baseId, status);
+    if (!ok) return;
     const updatedEvents = events.map((item) => {
-      if (item.id !== baseId) return item;
+      if (getBaseEventKey(item) !== targetKey) return item;
       const existingGuests = item.guests || [];
       const hasSelf = selfEmail
         ? existingGuests.some((g) => g.email === selfEmail)
@@ -926,7 +1008,7 @@ export default function CalendarApp({
       return { ...item, guests };
     });
     await syncEventsEverywhere(updatedEvents);
-    const updatedTarget = updatedEvents.find((item) => item.id === baseId);
+    const updatedTarget = updatedEvents.find((item) => getBaseEventKey(item) === targetKey);
     if (updatedTarget) setSelectedEvent(updatedTarget);
     const statusLabel = status === 'accepted' ? 'Sim' : status === 'declined' ? 'Não' : 'Talvez';
     showToast?.(`Confirmação de presença atualizada: ${statusLabel}`);
@@ -984,10 +1066,10 @@ export default function CalendarApp({
   };
 
   const handleDropEventOnSlot = async (targetDate: Date, targetHour?: number) => {
-    if (!draggedEventId) return;
-    const baseId = getBaseEventId(draggedEventId);
-    const sourceEv = events.find((ev) => ev.id === baseId);
-    setDraggedEventId(null);
+    if (!draggedEventKey) return;
+    const targetKey = draggedEventKey;
+    const sourceEv = events.find((ev) => getBaseEventKey(ev) === targetKey);
+    setDraggedEventKey(null);
     if (!sourceEv) return;
 
     const oldStart = new Date(sourceEv.start);
@@ -1005,12 +1087,39 @@ export default function CalendarApp({
 
     const updatedStart = newStart.toISOString();
     const updatedEnd = newEnd.toISOString();
+    const updated = await bridge.updateCalendarEvent({
+      id: sourceEv.id,
+      calendarId: sourceEv.calendarId,
+      accountId: sourceEv.accountId,
+      start: updatedStart,
+      end: updatedEnd,
+    });
+    if (!updated.success) return;
     const nextEvents = events.map((ev) =>
-      ev.id === baseId ? { ...ev, start: updatedStart, end: updatedEnd } : ev
+      getBaseEventKey(ev) === targetKey ? { ...ev, start: updatedStart, end: updatedEnd } : ev
     );
-    await bridge.updateCalendarEvent({ id: baseId, start: updatedStart, end: updatedEnd });
     await syncEventsEverywhere(nextEvents);
     showToast?.(`"${sourceEv.title}" reagendado para ${newStart.toLocaleDateString('pt-BR')} às ${String(newStart.getHours()).padStart(2, '0')}:${String(newStart.getMinutes()).padStart(2, '0')}.`);
+  };
+
+  const handleCreateMeetSpace = async () => {
+    if (creatingMeetSpace) return;
+    setCreatingMeetSpace(true);
+    try {
+      const space = await bridge.createRealMeetSpace();
+      if (space?.meetingUri) {
+        setEvMeetLink(space.meetingUri);
+        showToast?.('Videoconferência do Google Meet adicionada.');
+      } else if (connectedAccounts.length === 0) {
+        showToast?.('Conecte uma conta Google para criar uma sala real do Google Meet.');
+      } else {
+        showToast?.('Criação da sala do Google Meet cancelada.');
+      }
+    } catch {
+      showToast?.('Não foi possível criar a sala do Google Meet. Verifique sua conexão Google.');
+    } finally {
+      setCreatingMeetSpace(false);
+    }
   };
 
   const cycleWorkingLocation = (dateObj: Date) => {
@@ -1032,7 +1141,11 @@ export default function CalendarApp({
     if (evIsAllDay) return 60;
     const [sh, sm] = evStartTime.split(':').map(Number);
     const [eh, em] = evEndTime.split(':').map(Number);
-    const diff = (eh || 10) * 60 + (em || 0) - ((sh || 9) * 60 + (sm || 0));
+    const safeSh = Number.isFinite(sh) ? sh : 9;
+    const safeSm = Number.isFinite(sm) ? sm : 0;
+    const safeEh = Number.isFinite(eh) ? eh : 10;
+    const safeEm = Number.isFinite(em) ? em : 0;
+    const diff = safeEh * 60 + safeEm - (safeSh * 60 + safeSm);
     return diff >= 15 ? diff : 45;
   }, [evStartTime, evEndTime, evIsAllDay]);
 
@@ -1042,8 +1155,12 @@ export default function CalendarApp({
     if (!yyyy || !mm || !dd) return [];
     const [sh, sm] = evStartTime.split(':').map(Number);
     const [eh, em] = evEndTime.split(':').map(Number);
-    const startDate = new Date(yyyy, mm - 1, dd, evIsAllDay ? 0 : sh || 9, evIsAllDay ? 0 : sm || 0);
-    const endDate = new Date(yyyy, mm - 1, dd, evIsAllDay ? 23 : eh || 10, evIsAllDay ? 59 : em || 0);
+    const safeSh = Number.isFinite(sh) ? sh : 9;
+    const safeSm = Number.isFinite(sm) ? sm : 0;
+    const safeEh = Number.isFinite(eh) ? eh : 10;
+    const safeEm = Number.isFinite(em) ? em : 0;
+    const startDate = new Date(yyyy, mm - 1, dd, evIsAllDay ? 0 : safeSh, evIsAllDay ? 0 : safeSm);
+    const endDate = new Date(yyyy, mm - 1, dd, evIsAllDay ? 23 : safeEh, evIsAllDay ? 59 : safeEm);
     if (endDate <= startDate) endDate.setTime(startDate.getTime() + 45 * 60000);
     return findConflictingEvents(events, startDate, endDate, editingId);
   }, [showEventModal, entryType, evDate, evStartTime, evEndTime, evIsAllDay, events, editingId]);
@@ -1996,7 +2113,7 @@ export default function CalendarApp({
                             <div
                               key={getCalendarEventKey(ev)}
                               draggable={ev.entryType !== 'task'}
-                              onDragStart={() => setDraggedEventId(ev.id)}
+                              onDragStart={() => setDraggedEventKey(getBaseEventKey(ev))}
                               data-testid={`calendar-event-chip-${ev.id}`}
                               onClick={(e) => {
                                 e.stopPropagation();
@@ -2087,7 +2204,7 @@ export default function CalendarApp({
                           <button
                             key={getCalendarEventKey(ev)}
                             draggable={ev.entryType !== 'task'}
-                            onDragStart={() => setDraggedEventId(ev.id)}
+                            onDragStart={() => setDraggedEventKey(getBaseEventKey(ev))}
                             onClick={(e) => {
                               e.stopPropagation();
                               setSelectedEvent(ev);
@@ -2888,21 +3005,18 @@ export default function CalendarApp({
                             <button
                               type="button"
                               data-testid="add-google-meet-btn"
-                              onClick={() =>
-                                setEvMeetLink(
-                                  `https://meet.google.com/${Math.random().toString(36).slice(2, 5)}-${Math.random()
-                                    .toString(36)
-                                    .slice(2, 6)}-${Math.random().toString(36).slice(2, 5)}`
-                                )
-                              }
-                              className={`px-3.5 py-2 rounded-xl font-medium flex items-center gap-2 transition-colors ${
+                              disabled={creatingMeetSpace}
+                              onClick={handleCreateMeetSpace}
+                              className={`px-3.5 py-2 rounded-xl font-medium flex items-center gap-2 transition-colors disabled:opacity-60 ${
                                 isDarkMode
                                   ? 'bg-blue-500/15 text-blue-300 hover:bg-blue-500/25'
                                   : 'bg-blue-50 text-blue-700 hover:bg-blue-100 border border-blue-200'
                               }`}
                             >
                               <Video size={15} />
-                              Adicionar videoconferência do Google Meet
+                              {creatingMeetSpace
+                                ? 'Criando sala no Google Meet...'
+                                : 'Adicionar videoconferência do Google Meet'}
                             </button>
                           )}
                         </div>

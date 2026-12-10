@@ -31,6 +31,7 @@ import {
   filterWorkspacePermissions,
   formatAccessLevelLabel,
   formatResourceTypeLabel,
+  getLocalIsoDate,
   isExternalCollaborator,
   permissionsToCsv,
   validateShareRuleInput,
@@ -151,7 +152,12 @@ export default function PermissionsApp({
 
   const handleCreateShare = async (e: FormEvent) => {
     e.preventDefault();
-    const validation = validateShareRuleInput(collabEmail, currentUserEmail, expiresAt || undefined);
+    const validation = validateShareRuleInput(
+      collabEmail,
+      currentUserEmail,
+      expiresAt || undefined,
+      getLocalIsoDate()
+    );
     if (!validation.valid) {
       setFormError(validation.error || 'Dados inválidos.');
       toast(validation.error || 'Dados inválidos.');
@@ -159,46 +165,74 @@ export default function PermissionsApp({
     }
     setFormError('');
     const email = collabEmail.trim().toLowerCase();
-    await bridge.createPermission(currentUserEmail, email, resource, access, expiresAt || undefined);
-    setCollabEmail('');
-    setExpiresAt('');
-    toast(`Regra de compartilhamento aplicada para ${email}.`);
-    loadPermissions();
+    try {
+      await bridge.createPermission(currentUserEmail, email, resource, access, expiresAt || undefined);
+      setCollabEmail('');
+      setExpiresAt('');
+      toast(`Regra de compartilhamento aplicada para ${email}.`);
+      loadPermissions();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Não foi possível criar a regra de compartilhamento.';
+      setFormError(msg);
+      toast(msg);
+    }
   };
 
   const handleToggleAccess = async (perm: SharedPermission) => {
     const next: AccessLevel = perm.accessLevel === 'read' ? 'write' : 'read';
-    await bridge.updatePermission(perm.id, next);
-    toast(
-      `Acesso de ${perm.collaboratorEmail} alterado para ${
-        next === 'read' ? 'Somente leitura' : 'Leitura e escrita'
-      }.`
-    );
-    loadPermissions();
+    try {
+      await bridge.updatePermission(perm.id, next);
+      toast(
+        `Acesso de ${perm.collaboratorEmail} alterado para ${
+          next === 'read' ? 'Somente leitura' : 'Leitura e escrita'
+        }.`
+      );
+      loadPermissions();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Não foi possível atualizar a regra de acesso.';
+      toast(msg);
+    }
   };
 
   const handleRevoke = async (perm: SharedPermission) => {
-    await bridge.revokePermission(perm.id);
-    setConfirmDeleteId(null);
-    toast(`Acessos de ${perm.collaboratorEmail} revogados.`);
-    loadPermissions();
+    try {
+      await bridge.revokePermission(perm.id);
+      setConfirmDeleteId(null);
+      toast(`Acessos de ${perm.collaboratorEmail} revogados.`);
+      loadPermissions();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Não foi possível revogar o acesso.';
+      toast(msg);
+    }
   };
 
   const handleToggleDriveRole = async (row: DrivePermissionEntry) => {
     const nextRole = row.role === 'editor' ? 'viewer' : 'editor';
-    await bridge.addDrivePermission(row.fileId, row.email, nextRole);
-    toast(
-      `Permissão em "${row.fileName}" para ${row.email} alterada para ${
-        nextRole === 'editor' ? 'Editor' : 'Leitor'
-      }.`
-    );
-    loadPermissions();
+    try {
+      const ok = await bridge.addDrivePermission(row.fileId, row.email, nextRole);
+      if (!ok) return;
+      toast(
+        `Permissão em "${row.fileName}" para ${row.email} alterada para ${
+          nextRole === 'editor' ? 'Editor' : 'Leitor'
+        }.`
+      );
+      loadPermissions();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Não foi possível alterar a permissão no Drive.';
+      toast(msg);
+    }
   };
 
   const handleRevokeDrivePermission = async (row: DrivePermissionEntry) => {
-    await bridge.removeDrivePermission(row.fileId, row.email);
-    toast(`Acesso de ${row.email} ao arquivo "${row.fileName}" removido.`);
-    loadPermissions();
+    try {
+      const ok = await bridge.removeDrivePermission(row.fileId, row.email);
+      if (!ok) return;
+      toast(`Acesso de ${row.email} ao arquivo "${row.fileName}" removido.`);
+      loadPermissions();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Não foi possível remover a permissão no Drive.';
+      toast(msg);
+    }
   };
 
   const handleCopyDriveLink = async (fileId: string, fileName: string) => {
@@ -250,15 +284,16 @@ export default function PermissionsApp({
   };
 
   const handleExportPermissionsCsv = () => {
-    const csv = permissionsToCsv(filteredDriveRows, filteredByMe);
+    const csv = permissionsToCsv(filteredDriveRows, filteredByMe, filteredWithMe);
+    const totalCount = filteredDriveRows.length + filteredByMe.length + filteredWithMe.length;
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `permissoes-workspace-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.download = `permissoes-workspace-${getLocalIsoDate()}.csv`;
     a.click();
     URL.revokeObjectURL(url);
-    toast(`Relatório CSV exportado (${filteredDriveRows.length + filteredByMe.length} registros).`);
+    toast(`Relatório CSV exportado (${totalCount} registros).`);
   };
 
   const filterTabs: Array<{ id: 'ALL' | ResourceType; label: string }> = [
@@ -492,6 +527,7 @@ export default function PermissionsApp({
                   <input
                     id="perm-expiry"
                     type="date"
+                    min={getLocalIsoDate()}
                     value={expiresAt}
                     onChange={(e) => {
                       setExpiresAt(e.target.value);

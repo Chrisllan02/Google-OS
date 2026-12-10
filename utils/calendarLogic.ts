@@ -366,7 +366,9 @@ export function expandEventsForDay(
       } else if (rule === 'biweekly') {
         matches = diffDays % 14 === 0;
       } else if (rule === 'monthly') {
-        matches = targetDay.getDate() === evStart.getDate();
+        const daysInTargetMonth = new Date(targetDay.getFullYear(), targetDay.getMonth() + 1, 0).getDate();
+        const clampedDay = Math.min(evStart.getDate(), daysInTargetMonth);
+        matches = targetDay.getDate() === clampedDay;
       } else if (rule === 'yearly') {
         matches =
           targetDay.getDate() === evStart.getDate() &&
@@ -408,7 +410,7 @@ export function expandEventsForDay(
       const start = new Date(targetDay);
       if (t.time) {
         const [hh, mm] = t.time.split(':').map(Number);
-        start.setHours(hh || 9, mm || 0, 0, 0);
+        start.setHours(Number.isFinite(hh) ? hh : 9, Number.isFinite(mm) ? mm : 0, 0, 0);
       } else {
         start.setHours(9, 0, 0, 0);
       }
@@ -541,22 +543,54 @@ export function findConflictingEvents(
   candidateEnd: Date,
   excludeEventId?: string | null,
 ): EnrichedCalendarEvent[] {
-  const dayEvents = expandEventsForDay(events, candidateStart, [], false);
   const startMs = candidateStart.getTime();
   const endMs = candidateEnd.getTime();
-  const normalizedExclude = excludeEventId ? getBaseCalendarEventId(excludeEventId) : null;
+  if (Number.isNaN(startMs) || Number.isNaN(endMs)) return [];
 
-  return dayEvents.filter((ev) => {
+  const startDay = new Date(
+    candidateStart.getFullYear(),
+    candidateStart.getMonth(),
+    candidateStart.getDate(),
+  );
+  const endDay = new Date(
+    candidateEnd.getFullYear(),
+    candidateEnd.getMonth(),
+    candidateEnd.getDate(),
+  );
+  const effectiveEndDay = endDay.getTime() >= startDay.getTime() ? endDay : startDay;
+
+  const expandedCandidates: EnrichedCalendarEvent[] = [];
+  const cursor = new Date(startDay);
+  let dayGuard = 0;
+  while (cursor.getTime() <= effectiveEndDay.getTime() && dayGuard < 366) {
+    expandedCandidates.push(...expandEventsForDay(events, cursor, [], false));
+    cursor.setDate(cursor.getDate() + 1);
+    dayGuard += 1;
+  }
+
+  const normalizedExclude = excludeEventId ? getBaseCalendarEventId(excludeEventId) : null;
+  const seenKeys = new Set<string>();
+  const conflicts: EnrichedCalendarEvent[] = [];
+
+  for (const ev of expandedCandidates) {
     const baseId = getBaseCalendarEventId(ev.id);
-    if (normalizedExclude && (ev.id === excludeEventId || baseId === normalizedExclude)) return false;
-    if (ev.busyStatus === 'free') return false;
-    if (ev.isAllDay) {
-      return ev.entryType === 'outOfOffice';
-    }
+    if (normalizedExclude && (ev.id === excludeEventId || baseId === normalizedExclude)) continue;
+    if (ev.busyStatus === 'free') continue;
+    if (ev.isAllDay && ev.entryType !== 'outOfOffice') continue;
+
     const s = new Date(ev.start).getTime();
     const e = new Date(ev.end).getTime();
-    return startMs < e && endMs > s;
-  });
+    if (!(startMs < e && endMs > s)) continue;
+
+    const dedupKey = ev.id.includes('_span_')
+      ? getCalendarEventKey({ ...ev, id: baseId })
+      : getCalendarEventKey(ev);
+    if (seenKeys.has(dedupKey)) continue;
+    seenKeys.add(dedupKey);
+    conflicts.push(ev);
+  }
+
+  return conflicts;
 }
 
 export function suggestAvailableSlots(
@@ -673,9 +707,33 @@ export function parseICSContent(icsText: string): EnrichedCalendarEvent[] {
     };
   };
 
+  const unescapeICSText = (val: string): string =>
+    val
+      .replace(/\\\\/g, '\u0000')
+      .replace(/\\n/gi, '\n')
+      .replace(/\\,/g, ',')
+      .replace(/\\;/g, ';')
+      .replace(/\u0000/g, '\\')
+      .trim();
+
+  const splitICSPropertyLine = (line: string): { propName: string; propValue: string } | null => {
+    let inQuotes = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (ch === '"') {
+        inQuotes = !inQuotes;
+      } else if (ch === ':' && !inQuotes) {
+        const propName = line.slice(0, i).split(';')[0].trim().toUpperCase();
+        const propValue = line.slice(i + 1);
+        return propName ? { propName, propValue } : null;
+      }
+    }
+    return null;
+  };
+
   blocks.forEach((blk, idx) => {
     const endIdx = blk.indexOf('END:VEVENT');
-    const body = endIdx >= 0 ? blk.slice(0, endIdx) : blk;
+    const body = (endIdx >= 0 ? blk.slice(0, endIdx) : blk).replace(/\r?\n[ \t]/g, '');
     const lines = body.split(/\r?\n/);
     let summary = 'Evento Importado';
     let description = '';
@@ -689,20 +747,24 @@ export function parseICSContent(icsText: string): EnrichedCalendarEvent[] {
     let recurrenceUntil: string | undefined;
 
     for (const line of lines) {
-      if (line.startsWith('SUMMARY:')) summary = line.slice('SUMMARY:'.length).trim();
-      else if (line.startsWith('DESCRIPTION:')) description = line.slice('DESCRIPTION:'.length).trim();
-      else if (line.startsWith('LOCATION:')) location = line.slice('LOCATION:'.length).trim();
-      else if (line.startsWith('DTSTART')) {
+      const parsedLine = splitICSPropertyLine(line);
+      if (!parsedLine) continue;
+      const { propName, propValue } = parsedLine;
+
+      if (propName === 'SUMMARY') summary = unescapeICSText(propValue);
+      else if (propName === 'DESCRIPTION') description = unescapeICSText(propValue);
+      else if (propName === 'LOCATION') location = unescapeICSText(propValue);
+      else if (propName === 'DTSTART') {
         const res = parseICSDate(line);
         dtStart = res.iso;
         startYmd = res.ymd;
         if (res.isDateOnly) isAllDay = true;
-      } else if (line.startsWith('DTEND')) {
+      } else if (propName === 'DTEND') {
         const res = parseICSDate(line);
         dtEnd = res.iso;
         endYmd = res.ymd;
-      } else if (line.startsWith('RRULE:')) {
-        const parsedRule = parseRRuleToRecurrence([line]);
+      } else if (propName === 'RRULE') {
+        const parsedRule = parseRRuleToRecurrence([propValue]);
         recurrenceRule = parsedRule.rule;
         recurrenceUntil = parsedRule.until;
       }

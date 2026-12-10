@@ -64,10 +64,27 @@ export interface NeonMailPushPayload {
 
 const THREADS_PER_PUSH_CHUNK = 12;
 
+export interface NeonLightweightThreadPayload extends Omit<EmailItem, 'body' | 'messages' | 'attachments'> {
+  bodyLoaded: false;
+  attachments: Array<Omit<NonNullable<EmailItem['attachments']>[number], 'data'>>;
+}
+
+function toLightweightThreadPayload(thread: EmailItem): NeonLightweightThreadPayload {
+  const { body: _body, messages: _messages, attachments, ...rest } = thread;
+  return {
+    ...rest,
+    preview: typeof rest.preview === 'string' ? rest.preview.slice(0, 300) : '',
+    bodyLoaded: false,
+    attachments: Array.isArray(attachments)
+      ? attachments.slice(0, 20).map(({ data: _data, ...att }) => att)
+      : [],
+  };
+}
+
 /**
- * Best-effort background sync of local mail state to Neon PostgreSQL via `/api/db/mail`.
- * Splits larger batches into small chunks so requests never exceed the 512 KB serverless body cap,
- * and silently degrades to local cache whenever offline, unauthenticated, or unconfigured.
+ * Best-effort background sync of local mail metadata to Neon PostgreSQL via `/api/db/mail`.
+ * Strips heavy HTML bodies, full message arrays, and inline attachment blobs so Neon free-tier
+ * storage (0.5 GB) holds only lightweight metadata while full bodies stay in Gmail + local IndexedDB.
  */
 export async function pushMailSnapshotToNeon(
   payload: NeonMailPushPayload,
@@ -78,10 +95,13 @@ export async function pushMailSnapshotToNeon(
   const headers = await buildAuthHeaders();
   if (!headers) return { synced: false, configured: true };
 
-  const cappedThreads = payload.threads.filter((e) => !e.isDemo).slice(0, 40);
-  const chunks: EmailItem[][] = [];
-  for (let i = 0; i < cappedThreads.length; i += THREADS_PER_PUSH_CHUNK) {
-    chunks.push(cappedThreads.slice(i, i + THREADS_PER_PUSH_CHUNK));
+  const lightweightThreads = payload.threads
+    .filter((e) => !e.isDemo)
+    .slice(0, 40)
+    .map(toLightweightThreadPayload);
+  const chunks: NeonLightweightThreadPayload[][] = [];
+  for (let i = 0; i < lightweightThreads.length; i += THREADS_PER_PUSH_CHUNK) {
+    chunks.push(lightweightThreads.slice(i, i + THREADS_PER_PUSH_CHUNK));
   }
   if (chunks.length === 0) {
     chunks.push([]);

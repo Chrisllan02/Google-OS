@@ -156,14 +156,11 @@ export default function TasksHomeWidget({
         const fromIdx = next.findIndex((t) => String(t.id) === String(draggedTaskId));
         const toIdx = next.findIndex((t) => String(t.id) === String(targetTaskId));
         if (fromIdx !== -1 && toIdx !== -1) {
+          const targetTask = next[toIdx];
           const [moved] = next.splice(fromIdx, 1);
-          const targetTask = tasks[toIdx];
-          if (targetListId) {
-            moved.listId = targetListId;
-          } else if (targetTask?.listId) {
-            moved.listId = targetTask.listId;
-          }
-          next.splice(toIdx, 0, moved);
+          const resolvedListId = targetListId || targetTask?.listId;
+          const updatedMoved = resolvedListId ? { ...moved, listId: resolvedListId } : moved;
+          next.splice(toIdx, 0, updatedMoved);
           persistTasks(next);
         }
       } else if (targetListId) {
@@ -369,7 +366,7 @@ export default function TasksHomeWidget({
       d.setDate(d.getDate() + daysOffset);
       if (t.time) {
         const [hh, mm] = t.time.split(':').map(Number);
-        d.setHours(hh || 9, mm || 0, 0, 0);
+        d.setHours(Number.isFinite(hh) ? hh : 9, Number.isFinite(mm) ? mm : 0, 0, 0);
       } else {
         d.setHours(18, 0, 0, 0);
       }
@@ -386,7 +383,7 @@ export default function TasksHomeWidget({
       const baseDate = t.date ? new Date(t.date) : new Date();
       if (timeStr) {
         const [hh, mm] = timeStr.split(':').map(Number);
-        baseDate.setHours(hh || 9, mm || 0, 0, 0);
+        baseDate.setHours(Number.isFinite(hh) ? hh : 9, Number.isFinite(mm) ? mm : 0, 0, 0);
       }
       updatedTaskObj = { ...t, time: timeStr || undefined, date: baseDate.toISOString() };
       return updatedTaskObj;
@@ -486,7 +483,7 @@ export default function TasksHomeWidget({
     if (quickTime && dueIso) {
       const withTime = new Date(dueIso);
       const [hh, mm] = quickTime.split(':').map(Number);
-      withTime.setHours(hh || 9, mm || 0, 0, 0);
+      withTime.setHours(Number.isFinite(hh) ? hh : 9, Number.isFinite(mm) ? mm : 0, 0, 0);
       dueIso = withTime.toISOString();
     }
 
@@ -821,7 +818,7 @@ export default function TasksHomeWidget({
             <div className="flex flex-wrap items-center gap-1 mt-1">
               {dateChip && !task.completed && (
                 <span
-                  className={`inline-flex items-center gap-1 text-[9px] font-semibold px-1.5 py-0.2 rounded-md border ${dateChip.badgeClass}`}
+                  className={`inline-flex items-center gap-1 text-[9px] font-semibold px-1.5 py-0.5 rounded-md border ${dateChip.badgeClass}`}
                 >
                   <Calendar size={9} />
                   <span>{dateChip.label}</span>
@@ -830,7 +827,7 @@ export default function TasksHomeWidget({
 
               {task.completed && task.completedAt && (
                 <span
-                  className={`inline-flex items-center gap-1 text-[9px] font-medium px-1.5 py-0.2 rounded-md ${
+                  className={`inline-flex items-center gap-1 text-[9px] font-medium px-1.5 py-0.5 rounded-md ${
                     darkMode
                       ? 'bg-emerald-500/15 text-emerald-300'
                       : 'bg-emerald-500/15 text-emerald-700'
@@ -893,7 +890,7 @@ export default function TasksHomeWidget({
               )}
 
               {selectedListFilter === 'all' && listObj && !compact && (
-                <span className={`text-[9px] px-1.5 py-0.2 rounded ${subTextColor} bg-black/5 dark:bg-white/5`}>
+                <span className={`text-[9px] px-1.5 py-0.5 rounded ${subTextColor} bg-black/5 dark:bg-white/5`}>
                   {listObj.title}
                 </span>
               )}
@@ -1496,8 +1493,11 @@ export default function TasksHomeWidget({
       {viewMode === 'board' ? (
         /* MODO QUADRO MULTI-LISTAS (Estilo Google Tasks Desktop Web: Listas lado a lado com Reordenação de Colunas + Drag-and-Drop entre listas) */
         <div className="flex-1 min-h-0 flex gap-2 overflow-x-auto custom-scrollbar pb-1">
-          {taskLists.map((list, idx) => {
-            const listTasks = sortTasks(tasks.filter((t) => (t.listId || 'default') === list.id));
+          {(selectedListFilter !== 'all' && selectedListFilter !== 'starred'
+            ? taskLists.filter((l) => l.id === selectedListFilter)
+            : taskLists
+          ).map((list, idx, visibleLists) => {
+            const listTasks = sortTasks(filteredByList.filter((t) => (t.listId || 'default') === list.id));
             const isListDropActive = dragOverListId === list.id || dragOverColumnId === list.id;
             const isColumnBeingDragged = draggedColumnId === list.id;
 
@@ -1543,7 +1543,7 @@ export default function TasksHomeWidget({
                         <ArrowLeft size={10} />
                       </button>
                     )}
-                    {idx < taskLists.length - 1 && (
+                    {idx < visibleLists.length - 1 && (
                       <button
                         type="button"
                         onClick={() => handleMoveListOrder(list.id, 'right')}
@@ -1554,7 +1554,7 @@ export default function TasksHomeWidget({
                         <ArrowRight size={10} />
                       </button>
                     )}
-                    <span className="text-[10px] font-bold px-1.5 py-0.2 rounded-full bg-[#3B82F6]/20 text-[#3B82F6]">
+                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-[#3B82F6]/20 text-[#3B82F6]">
                       {listTasks.filter((t) => !t.completed).length}
                     </span>
                   </div>

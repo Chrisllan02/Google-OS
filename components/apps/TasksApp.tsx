@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   CheckCircle2, X, Plus, Trash2, Calendar, Star, Repeat,
   AlignLeft, Check, ArrowUpDown, Columns, List, Edit3,
@@ -90,6 +90,22 @@ export default function TasksApp({
 
   const toast = (msg: string) => showToast && showToast(msg);
 
+  const isEditingTasksRef = useRef(false);
+  isEditingTasksRef.current = Boolean(editingSubtaskId || draggedTaskId || activeTask);
+
+  const isEditingListsRef = useRef(false);
+  isEditingListsRef.current = Boolean(renamingListId || isCreatingList);
+
+  const formatLocalInputDate = (iso?: string): string => {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    const yyyy = d.getFullYear();
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    return `${yyyy}-${mm}-${dd}`;
+  };
+
   useEffect(() => {
     bridge.getTaskLists().then((lists) => {
       if (lists && lists.length > 0) setTaskLists(lists);
@@ -98,6 +114,16 @@ export default function TasksApp({
       if (all && all.length > 0) setTasks(all);
     });
   }, []);
+
+  useEffect(() => {
+    if (!data?.tasks || isEditingTasksRef.current) return;
+    setTasks(data.tasks);
+  }, [data?.tasks]);
+
+  useEffect(() => {
+    if (!data?.taskLists || data.taskLists.length === 0 || isEditingListsRef.current) return;
+    setTaskLists(data.taskLists);
+  }, [data?.taskLists]);
 
   const syncTasks = (updated: TaskItem[]) => {
     setTasks(updated);
@@ -323,13 +349,18 @@ export default function TasksApp({
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (editingSubtaskId) {
+          setEditingSubtaskId(null);
+          setEditingSubtaskTitle('');
+          return;
+        }
         if (showPrintModal) setShowPrintModal(false);
         else if (activeTask) setActiveTask(null);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [showPrintModal, activeTask]);
+  }, [showPrintModal, activeTask, editingSubtaskId]);
 
   const handleDeleteSubtask = (parentId: string, subId: string) => {
     syncTasks(deleteSubtaskFromTask(tasks, parentId, subId));
@@ -1413,7 +1444,7 @@ export default function TasksApp({
                   <input
                     type="date"
                     aria-label="Data de vencimento"
-                    value={activeTask.date ? new Date(activeTask.date).toISOString().slice(0, 10) : ''}
+                    value={formatLocalInputDate(activeTask.date)}
                     onChange={(e) =>
                       handleUpdateActiveTask({
                         date: e.target.value ? new Date(`${e.target.value}T12:00:00`).toISOString() : undefined,
@@ -1487,6 +1518,8 @@ export default function TasksApp({
                             onKeyDown={(e) => {
                               if (e.key === 'Enter') handleCommitSubtaskEdit(activeTask.id, sub.id);
                               if (e.key === 'Escape') {
+                                e.preventDefault();
+                                e.stopPropagation();
                                 setEditingSubtaskId(null);
                                 setEditingSubtaskTitle('');
                               }

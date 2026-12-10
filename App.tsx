@@ -1,10 +1,8 @@
 import React, { useState, useEffect, useMemo, useRef, lazy, Suspense } from 'react';
 import {
-  Search, LayoutGrid, Loader2, Mail, HardDrive, FileText,
-  FileSpreadsheet, Presentation, Video, Plus, X, ArrowRight,
-  Home, CheckCircle2, Lightbulb, Calendar, LogOut, User, Settings, Info, Bell, Trash2,
-  ExternalLink, Globe, ShieldCheck, Users, Sun, Moon, Clock, Pin, Sparkles, Check, AlertCircle,
-  Volume2, VolumeX, GripVertical, Columns, RotateCcw, ChevronLeft, ChevronRight, Maximize2, Star
+  Search, Plus, X, ArrowRight, Home, Calendar, LogOut, Info, Bell, Trash2,
+  ExternalLink, Globe, MapPin, Sun, Moon, AlertCircle,
+  GripVertical, ChevronLeft, ChevronRight, Maximize2, Star
 } from 'lucide-react';
 import WeatherWidget from './components/WeatherWidget';
 import AppViewer from './components/AppViewer';
@@ -52,7 +50,6 @@ import {
   signInWithGoogle,
   signOutGoogle,
   subscribeAuth,
-  subscribeConnectedAccounts,
   subscribeTokenExpiry,
 } from './utils/firebase';
 import {
@@ -173,6 +170,8 @@ export default function App() {
 
   const [activeTab, setActiveTab] = useState('');
   const [menuSearchActive, setMenuSearchActive] = useState(false);
+  const [homePulse, setHomePulse] = useState(false);
+  const homePulseTimeoutRef = useRef<number | null>(null);
 
   // Home Executive Briefing interactive states
   const [inboxFilter, setInboxFilter] = useState<'all' | 'priority'>('all');
@@ -366,11 +365,12 @@ export default function App() {
         setHasWorkspaceToken(hasWorkspaceAccessToken());
       }
     });
-    const unsubscribeAccounts = subscribeConnectedAccounts(() => {
+    const unsubscribeAccounts = bridge.subscribeConnectedAccounts((googleAccounts) => {
+      setConnectedAccounts(googleAccounts);
       const hasAny = hasWorkspaceAccessToken();
       setHasWorkspaceToken(hasAny);
       if (hasAny) setWorkspaceTokenExpired(false);
-    });
+    }, { provider: 'google' });
     return () => {
       unsubscribe();
       unsubscribeExpiry();
@@ -486,12 +486,18 @@ export default function App() {
   }, [data?.events]);
 
   const toastSeqRef = useRef(0);
+  const toastTimersRef = useRef<Set<number>>(new Set());
 
   useEffect(() => {
     return () => {
       if (themeTransitionTimeoutRef.current) {
         window.clearTimeout(themeTransitionTimeoutRef.current);
       }
+      if (homePulseTimeoutRef.current) {
+        window.clearTimeout(homePulseTimeoutRef.current);
+      }
+      toastTimersRef.current.forEach((timerId) => window.clearTimeout(timerId));
+      toastTimersRef.current.clear();
       if (audioCtxRef.current && audioCtxRef.current.state !== 'closed') {
         void audioCtxRef.current.close();
       }
@@ -502,10 +508,12 @@ export default function App() {
       toastSeqRef.current += 1;
       const id = Date.now() * 1000 + toastSeqRef.current;
       setToasts(prev => [...prev, { id, message }]);
-      setTimeout(() => {
+      const timerId = window.setTimeout(() => {
+          toastTimersRef.current.delete(timerId);
           setToasts(prev => prev.filter(t => t.id !== id));
       }, 4000);
-      setNotifications(prev => [{ id, title: 'Sistema', text: message, time: 'Agora', read: false }, ...prev]);
+      toastTimersRef.current.add(timerId);
+      setNotifications(prev => [{ id, title: 'Sistema', text: message, time: 'Agora', read: false }, ...prev].slice(0, 50));
   };
 
   const updateTasks = (newTasks: TaskItem[]) => {
@@ -529,13 +537,6 @@ export default function App() {
       setData(fresh);
       setConnectedAccounts(bridge.getConnectedAccounts({ provider: 'google' }));
   };
-
-  useEffect(() => {
-      const unsub = bridge.subscribeConnectedAccounts((all) => {
-          setConnectedAccounts(all.filter((acc) => acc.provider === 'google'));
-      });
-      return unsub;
-  }, []);
 
   const handleAddGoogleAccount = async (loginHint?: string) => {
       setAuthBusy(true);
@@ -784,7 +785,7 @@ export default function App() {
                   ...m,
                   dockRight: nextDock,
                   span: (nextDock ? 4 : 6) as ModuleSpan,
-                  height: nextDock ? 680 : 440
+                  height: nextDock ? 760 : 440
               };
           });
           localStorage.setItem(HOME_MODULES_STORAGE_KEY, JSON.stringify(next));
@@ -1241,18 +1242,24 @@ export default function App() {
         </div>
       )}
 
-      <div className={`fixed bottom-3.5 sm:bottom-6 left-0 right-0 z-[60] flex justify-center items-center gap-2 sm:gap-2.5 px-2 sm:px-4 pointer-events-none transition-all duration-500 ${aiMode ? 'opacity-0 translate-y-20' : 'opacity-100 translate-y-0'}`}>
+      <div
+        aria-hidden={aiMode || undefined}
+        inert={aiMode || undefined}
+        className={`fixed bottom-3.5 sm:bottom-6 left-0 right-0 z-[60] flex justify-center items-center gap-2 sm:gap-2.5 px-2 sm:px-4 pointer-events-none transition-all duration-500 ${aiMode ? 'opacity-0 translate-y-20' : 'opacity-100 translate-y-0'}`}
+      >
           <button 
               type="button"
-              onClick={(e) => {
-                  const btn = e.currentTarget;
-                  if (btn.classList.contains('active')) {
-                      btn.classList.remove('active');
-                      void btn.offsetWidth;
-                      btn.classList.add('active');
-                  } else {
-                      btn.classList.add('active');
+              onClick={() => {
+                  if (homePulseTimeoutRef.current) {
+                      window.clearTimeout(homePulseTimeoutRef.current);
                   }
+                  setHomePulse(false);
+                  requestAnimationFrame(() => {
+                      setHomePulse(true);
+                      homePulseTimeoutRef.current = window.setTimeout(() => {
+                          setHomePulse(false);
+                      }, 760);
+                  });
                   if (activeApp) {
                       closeActiveApp();
                   } else {
@@ -1261,7 +1268,7 @@ export default function App() {
                   setAiMode(false); 
                   setMenuSearchActive(false); 
               }}
-              className="glass-btn group shrink-0 pointer-events-auto"
+              className={`glass-btn group shrink-0 ${homePulse ? 'active' : ''} ${aiMode ? 'pointer-events-none' : 'pointer-events-auto'}`}
               title="Home"
               aria-label="Home"
           >
@@ -1270,7 +1277,7 @@ export default function App() {
           </button>
 
           <div 
-              className={`relative flex items-center glass-surface px-2 sm:px-2.5 rounded-full gap-1 sm:gap-1.5 max-w-[calc(100vw-84px)] overflow-x-auto no-scrollbar mask-fade-right sm:[mask-image:none] sm:[-webkit-mask-image:none] pointer-events-auto transition-all duration-300 ${isAppOpen ? 'opacity-95' : 'opacity-100'}`}
+              className={`relative flex items-center glass-surface px-2 sm:px-2.5 rounded-full gap-1 sm:gap-1.5 max-w-[calc(100vw-84px)] overflow-x-auto no-scrollbar mask-fade-right sm:[mask-image:none] sm:[-webkit-mask-image:none] ${aiMode ? 'pointer-events-none' : 'pointer-events-auto'} transition-all duration-300 ${isAppOpen ? 'opacity-95' : 'opacity-100'}`}
               style={{ height: '56px' }}
           >
               {menuSearchActive ? (
@@ -1734,8 +1741,6 @@ export default function App() {
                     .sort((a: NoteItem, b: NoteItem) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0));
                 const postItPalette = darkMode ? postItColorsDark : postItColorsLight;
 
-                const isLayoutCustomized = JSON.stringify(homeModules) !== JSON.stringify(DEFAULT_HOME_MODULES);
-
                 const SPAN_CLASS_MAP: Record<ModuleSpan, string> = {
                     3: 'md:col-span-3',
                     4: 'md:col-span-4',
@@ -1765,7 +1770,6 @@ export default function App() {
                 const month = calendarViewMonth.getMonth();
                 const firstDayOfMonth = new Date(year, month, 1);
                 const startDayOffset = (firstDayOfMonth.getDay() + 6) % 7; // Monday = 0
-                const daysInMonth = new Date(year, month + 1, 0).getDate();
                 const monthTitle = new Intl.DateTimeFormat('pt-BR', { month: 'long', year: 'numeric' })
                     .format(calendarViewMonth)
                     .replace(/^\w/, (c) => c.toUpperCase());
@@ -2203,7 +2207,7 @@ export default function App() {
                                                                         e.stopPropagation();
                                                                         playAgendaSound('action');
                                                                         if (ev.meetLink) {
-                                                                            openApp('meet');
+                                                                            openApp('meet', { event: ev });
                                                                         } else {
                                                                             openApp('calendar', { event: ev });
                                                                         }
@@ -2622,7 +2626,64 @@ export default function App() {
                             </div>
                         )}
                         <div className={`max-w-[80%] p-4 rounded-2xl text-[15px] leading-relaxed ${msg.role === 'user' ? (darkMode ? 'bg-[#4E79F3]/25 text-white rounded-tr-sm border border-white/15 backdrop-blur-xl' : 'bg-[#4E79F3] text-white rounded-tr-sm shadow-md') : `glass-surface ${textColor}`} rounded-tl-sm`}>
-                            {msg.text}
+                            <div className="whitespace-pre-wrap">{msg.text}</div>
+                            {msg.role === 'assistant' && Array.isArray(msg.sources) && msg.sources.length > 0 && (() => {
+                                const safeSources = msg.sources
+                                    .map((source) => {
+                                        const rawUri = source.web?.uri || source.maps?.uri || '';
+                                        const isMaps = Boolean(source.maps && !source.web?.uri);
+                                        const label = source.web?.title || source.maps?.title || '';
+                                        let safeHref = '';
+                                        if (rawUri) {
+                                            try {
+                                                const parsed = new URL(rawUri);
+                                                if (parsed.protocol === 'https:') {
+                                                    safeHref = parsed.href;
+                                                }
+                                            } catch {
+                                                safeHref = '';
+                                            }
+                                        }
+                                        return { safeHref, label, isMaps };
+                                    })
+                                    .filter((s) => Boolean(s.safeHref || (s.isMaps && s.label)));
+                                if (safeSources.length === 0) return null;
+                                return (
+                                    <div className={`mt-3 pt-2.5 border-t ${cardHeaderBorder} flex flex-wrap gap-1.5`}>
+                                        {safeSources.map((src, sIdx) =>
+                                            src.safeHref ? (
+                                                <a
+                                                    key={sIdx}
+                                                    href={src.safeHref}
+                                                    target="_blank"
+                                                    rel="noopener noreferrer"
+                                                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium border transition-colors ${
+                                                        darkMode
+                                                            ? 'bg-white/5 border-white/10 text-blue-300 hover:bg-white/10'
+                                                            : 'bg-black/[0.04] border-black/10 text-blue-700 hover:bg-black/[0.08]'
+                                                    }`}
+                                                >
+                                                    {src.isMaps ? <MapPin size={11} className="shrink-0 text-red-400" /> : <Globe size={11} className="shrink-0" />}
+                                                    <span className="truncate max-w-[200px]">{src.label || src.safeHref}</span>
+                                                    <ExternalLink size={10} className="shrink-0 opacity-70" />
+                                                </a>
+                                            ) : (
+                                                <span
+                                                    key={sIdx}
+                                                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium border ${
+                                                        darkMode
+                                                            ? 'bg-white/5 border-white/10 text-white/80'
+                                                            : 'bg-black/[0.04] border-black/10 text-black/80'
+                                                    }`}
+                                                >
+                                                    <MapPin size={11} className="shrink-0 text-red-500" />
+                                                    <span className="truncate max-w-[200px]">{src.label}</span>
+                                                </span>
+                                            ),
+                                        )}
+                                    </div>
+                                );
+                            })()}
                         </div>
                     </div>
                 ))}

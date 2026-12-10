@@ -347,5 +347,62 @@ test('getCalendarEventKey produces unique React keys when same recurring event I
   assert.equal(new Set(expanded.map((ev) => getCalendarEventKey(ev))).size, 2);
 });
 
+test('findConflictingEvents expands multi-day candidate ranges, monthly recurrence clamps day 31, tasks support 00:xx, and parseICSContent parses parameters and escapes', () => {
+  // Multi-day conflict: candidate spans Nov 10..Nov 12, hitting ev3 on Nov 11
+  const multiDayConflicts = findConflictingEvents(
+    SAMPLE_EVENTS,
+    new Date(2026, 10, 10, 22, 0),
+    new Date(2026, 10, 12, 10, 0),
+  );
+  assert.ok(multiDayConflicts.some((e) => e.id === 'ev3'));
+
+  // Monthly recurrence starting Jan 31 clamps to Feb 28 (2026) and Apr 30 (2026)
+  const monthly31: EnrichedCalendarEvent = {
+    id: 'ev_m31',
+    title: 'Fechamento Mensal',
+    start: new Date(2026, 0, 31, 10, 0).toISOString(),
+    end: new Date(2026, 0, 31, 11, 0).toISOString(),
+    calendarId: 'primary',
+    recurrenceRule: 'monthly',
+  };
+  assert.equal(expandEventsForDay([monthly31], new Date(2026, 1, 28, 12, 0), [], false).length, 1);
+  assert.equal(expandEventsForDay([monthly31], new Date(2026, 1, 27, 12, 0), [], false).length, 0);
+  assert.equal(expandEventsForDay([monthly31], new Date(2026, 3, 30, 12, 0), [], false).length, 1);
+  assert.equal(expandEventsForDay([monthly31], new Date(2026, 2, 31, 12, 0), [], false).length, 1);
+
+  // Task at 00:15 must stay at 00:15, not become 09:15
+  const midnightTaskDay = new Date(2026, 10, 20, 12, 0);
+  const midnightExpanded = expandEventsForDay(
+    [],
+    midnightTaskDay,
+    [{ id: 'tk_mid', title: 'Deploy 00:15', completed: false, date: midnightTaskDay.toISOString(), time: '00:15' }],
+    true,
+  );
+  assert.equal(midnightExpanded.length, 1);
+  const taskStart = new Date(midnightExpanded[0].start);
+  assert.equal(taskStart.getHours(), 0);
+  assert.equal(taskStart.getMinutes(), 15);
+
+  // ICS with property parameters and escaped characters
+  const icsRaw = [
+    'BEGIN:VCALENDAR',
+    'VERSION:2.0',
+    'BEGIN:VEVENT',
+    'DTSTART:20261215T140000Z',
+    'DTEND:20261215T150000Z',
+    'SUMMARY;LANGUAGE=pt-BR:Reunião\\, Q4\\; Produto',
+    'DESCRIPTION;ALTREP="https://example.com":Linha 1\\nLinha 2\\, detalhes\\\\obs',
+    'LOCATION;LANGUAGE=pt-BR:Sala Paulista\\, 4º andar',
+    'END:VEVENT',
+    'END:VCALENDAR',
+  ].join('\r\n');
+  const parsedIcs = parseICSContent(icsRaw);
+  assert.equal(parsedIcs.length, 1);
+  assert.equal(parsedIcs[0].title, 'Reunião, Q4; Produto');
+  assert.equal(parsedIcs[0].description, 'Linha 1\nLinha 2, detalhes\\obs');
+  assert.equal(parsedIcs[0].location, 'Sala Paulista, 4º andar');
+});
+
+
 
 

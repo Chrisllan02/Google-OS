@@ -21,6 +21,7 @@ import {
 import { GoogleIcons, GeminiLogo } from '../GoogleIcons';
 import { bridge, type CalendarEvent, type DriveItem, type NoteItem, type TaskItem } from '../../utils/GASBridge';
 import { askGemini, GeminiUnavailableError } from '../../utils/gemini';
+import { loadAIConfig } from '../../utils/aiConfig';
 import {
   SEARCH_HISTORY_KEY,
   filterWorkspaceSearchResults,
@@ -116,11 +117,43 @@ export default function SearchApp({
   const [groundingSources, setGroundingSources] = useState<GroundingSource[]>([]);
   const [isGenerating, setIsGenerating] = useState(false);
 
+  const [isSummarizingWorkspace, setIsSummarizingWorkspace] = useState(false);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
+  const [responseIsLocal, setResponseIsLocal] = useState<boolean>(() => loadAIConfig().mode === 'local');
+
   const debounceTimeout = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const searchSeqRef = useRef(0);
+  const baseDatasetRef = useRef<{
+    emails: EmailItem[];
+    files: DriveItem[];
+    events: CalendarEvent[];
+    tasks: TaskItem[];
+    notes: NoteItem[];
+  }>({
+    emails: data?.emails || [],
+    files: data?.files || [],
+    events: data?.events || [],
+    tasks: data?.tasks || [],
+    notes: data?.notes || [],
+  });
 
   useEffect(() => {
     localStorage.setItem(SEARCH_HISTORY_KEY, JSON.stringify(recentHistory));
   }, [recentHistory]);
+
+  useEffect(() => {
+    return () => {
+      if (debounceTimeout.current) {
+        clearTimeout(debounceTimeout.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (typeFilter !== 'files' && fileTypeSubfilter !== 'all') {
+      setFileTypeSubfilter('all');
+    }
+  }, [typeFilter, fileTypeSubfilter]);
 
   const refreshLiveDataset = async () => {
     try {
@@ -131,13 +164,9 @@ export default function SearchApp({
         bridge.getTasks(),
         bridge.getNotes(),
       ]);
-      setLiveDataset({
-        emails,
-        files,
-        events,
-        tasks,
-        notes,
-      });
+      const snapshot = { emails, files, events, tasks, notes };
+      baseDatasetRef.current = snapshot;
+      setLiveDataset(snapshot);
     } catch {
       // Keep initial dataset
     }
@@ -159,6 +188,9 @@ export default function SearchApp({
     setRecentHistory((prev) => addSearchHistoryEntry(prev, q));
   };
 
+  const activeFileSubfilter =
+    typeFilter === 'files' && fileTypeSubfilter !== 'all' ? fileTypeSubfilter : undefined;
+
   const filteredResults = useMemo(
     () =>
       filterWorkspaceSearchResults(liveDataset, {
@@ -166,9 +198,9 @@ export default function SearchApp({
         typeFilter,
         dateFilter,
         senderFilter,
-        fileTypeSubfilter: fileTypeSubfilter === 'all' ? undefined : fileTypeSubfilter,
+        fileTypeSubfilter: activeFileSubfilter,
       }),
-    [liveDataset, localQuery, typeFilter, dateFilter, senderFilter, fileTypeSubfilter]
+    [liveDataset, localQuery, typeFilter, dateFilter, senderFilter, activeFileSubfilter]
   );
 
   // Also compute counts without typeFilter so tab counts always stay accurate
@@ -178,7 +210,7 @@ export default function SearchApp({
       typeFilter: 'all',
       dateFilter,
       senderFilter,
-      fileTypeSubfilter: fileTypeSubfilter === 'all' ? undefined : fileTypeSubfilter,
+      fileTypeSubfilter: activeFileSubfilter,
     });
     return {
       all:
@@ -193,9 +225,7 @@ export default function SearchApp({
       tasks: allUnfiltered.tasks.length,
       notes: allUnfiltered.notes.length,
     };
-  }, [liveDataset, localQuery, dateFilter, senderFilter, fileTypeSubfilter]);
-
-  const [isSummarizingWorkspace, setIsSummarizingWorkspace] = useState(false);
+  }, [liveDataset, localQuery, dateFilter, senderFilter, activeFileSubfilter]);
 
   const generateWorkspaceSummary = async (query: string) => {
     const total =
@@ -206,19 +236,41 @@ export default function SearchApp({
       filteredResults.notes.length;
     if (total === 0) return;
 
-    const context = `
-      Query: ${query}
-      Emails found: ${filteredResults.emails.length}
-      Files found: ${filteredResults.files.length}
-      Events found: ${filteredResults.events.length}
-      Tasks found: ${filteredResults.tasks.length}
-      Notes found: ${filteredResults.notes.length}
-    `;
+    const formatCategoryItems = (label: string, titles: string[]) => {
+      if (titles.length === 0) return `${label}: 0`;
+      const sample = titles.slice(0, 8).map((t) => `"${t.trim().slice(0, 100)}"`).join(', ');
+      return `${label} (${titles.length}): ${sample}`;
+    };
+
+    const context = [
+      `Consulta: ${query.trim() || '(filtros aplicados)'}`,
+      formatCategoryItems(
+        'E-mails',
+        filteredResults.emails.map((e) => e.subject || '(sem assunto)')
+      ),
+      formatCategoryItems(
+        'Arquivos',
+        filteredResults.files.map((f) => f.name || '(sem nome)')
+      ),
+      formatCategoryItems(
+        'Agenda',
+        filteredResults.events.map((ev) => ev.title || '(sem título)')
+      ),
+      formatCategoryItems(
+        'Tarefas',
+        filteredResults.tasks.map((t) => t.title || '(sem título)')
+      ),
+      formatCategoryItems(
+        'Notas Keep',
+        filteredResults.notes.map((n) => n.title || 'Nota sem título')
+      ),
+    ].join('\n');
+
     setIsSummarizingWorkspace(true);
     try {
       const response = await askGemini({
         task: 'generate',
-        prompt: `Act as a personal assistant. Based on this search data, give a 1-sentence summary in Portuguese of what was found. Data: ${context}`,
+        prompt: `Atue como assistente pessoal do Google Workspace. Com base exclusivamente nos títulos e assuntos listados abaixo (sem inventar informações), escreva um resumo breve e objetivo em português do Brasil sobre o que foi encontrado:\n\n${context}`,
       });
       setWorkspaceSummary(response.text || null);
     } catch (err) {
@@ -232,18 +284,21 @@ export default function SearchApp({
     }
   };
 
-  const mergeUniqueById = <T extends { id: string }>(prev: T[], next: T[]): T[] => {
+  const mergeUniqueById = <T extends { id: string; accountId?: string }>(prev: T[], next: T[]): T[] => {
     const map = new Map<string, T>();
-    prev.forEach((item) => map.set(item.id, item));
-    next.forEach((item) => map.set(item.id, item));
+    const keyOf = (item: T) => (item.accountId ? `${item.accountId}::${item.id}` : item.id);
+    prev.forEach((item) => map.set(keyOf(item), item));
+    next.forEach((item) => map.set(keyOf(item), item));
     return Array.from(map.values());
   };
 
   const runWorkspaceSearch = async (query: string) => {
     const trimmed = query.trim();
     if (!trimmed) return;
+    const seq = ++searchSeqRef.current;
     setIsSearching(true);
     setWorkspaceSummary(null);
+    setLoadMoreError(null);
     setNextMailPageToken(undefined);
     setNextDrivePageToken(undefined);
     recordSearchQuery(trimmed);
@@ -253,31 +308,40 @@ export default function SearchApp({
         bridge.getTasks(),
         bridge.getNotes(),
       ]);
-      setLiveDataset((prev) => ({
-        emails: mergeUniqueById(prev.emails, remoteRes.emails || []),
-        files: mergeUniqueById(prev.files, remoteRes.files || []),
-        events: mergeUniqueById(prev.events, remoteRes.events || []),
+      if (seq !== searchSeqRef.current) return;
+      const base = baseDatasetRef.current;
+      baseDatasetRef.current = { ...base, tasks, notes };
+      setLiveDataset({
+        emails: mergeUniqueById(base.emails, remoteRes.emails || []),
+        files: mergeUniqueById(base.files, remoteRes.files || []),
+        events: mergeUniqueById(base.events, remoteRes.events || []),
         tasks,
         notes,
-      }));
+      });
       setNextMailPageToken(remoteRes.nextMailPageToken);
       setNextDrivePageToken(remoteRes.nextDrivePageToken);
     } catch {
+      if (seq !== searchSeqRef.current) return;
       await refreshLiveDataset();
     } finally {
-      setIsSearching(false);
+      if (seq === searchSeqRef.current) {
+        setIsSearching(false);
+      }
     }
   };
 
   const handleLoadMoreRemote = async () => {
     const trimmed = localQuery.trim();
     if (!trimmed || (!nextMailPageToken && !nextDrivePageToken)) return;
+    const seq = searchSeqRef.current;
     setIsLoadingMore(true);
+    setLoadMoreError(null);
     try {
       const moreRes = await bridge.searchAll(trimmed, {
         mailPageToken: nextMailPageToken,
         drivePageToken: nextDrivePageToken,
       });
+      if (seq !== searchSeqRef.current) return;
       setLiveDataset((prev) => ({
         ...prev,
         emails: mergeUniqueById(prev.emails, moreRes.emails || []),
@@ -286,8 +350,14 @@ export default function SearchApp({
       }));
       setNextMailPageToken(moreRes.nextMailPageToken);
       setNextDrivePageToken(moreRes.nextDrivePageToken);
+    } catch {
+      if (seq === searchSeqRef.current) {
+        setLoadMoreError('Não foi possível carregar mais resultados da nuvem. Tente novamente.');
+      }
     } finally {
-      setIsLoadingMore(false);
+      if (seq === searchSeqRef.current) {
+        setIsLoadingMore(false);
+      }
     }
   };
 
@@ -300,8 +370,11 @@ export default function SearchApp({
         if (val.trim().length >= 2) {
           void runWorkspaceSearch(val);
         } else {
+          searchSeqRef.current += 1;
           setNextMailPageToken(undefined);
           setNextDrivePageToken(undefined);
+          setLoadMoreError(null);
+          setLiveDataset(baseDatasetRef.current);
         }
       }, 650);
     }
@@ -311,6 +384,8 @@ export default function SearchApp({
     const target = (overrideQuery ?? localQuery).trim();
     if (!target) return;
     recordSearchQuery(target);
+    const localMode = loadAIConfig().mode === 'local';
+    setResponseIsLocal(localMode);
     setIsGenerating(true);
     setAiResponse(null);
     setGroundingSources([]);
@@ -327,7 +402,7 @@ export default function SearchApp({
     } catch (error) {
       setAiResponse(
         error instanceof GeminiUnavailableError
-          ? 'Configure a variável GEMINI_API_KEY para habilitar a busca inteligente com IA.'
+          ? error.message || 'Configure a IA local ou a variável GEMINI_API_KEY para habilitar a busca inteligente com IA.'
           : 'Erro ao conectar com a Busca Google.'
       );
     } finally {
@@ -335,12 +410,30 @@ export default function SearchApp({
     }
   };
 
+  const clearSearchQuery = () => {
+    if (debounceTimeout.current) {
+      clearTimeout(debounceTimeout.current);
+      debounceTimeout.current = null;
+    }
+    searchSeqRef.current += 1;
+    setLocalQuery('');
+    setWorkspaceSummary(null);
+    setNextMailPageToken(undefined);
+    setNextDrivePageToken(undefined);
+    setLoadMoreError(null);
+    setIsSearching(false);
+    setIsLoadingMore(false);
+    setAiResponse(null);
+    setGroundingSources([]);
+    setLiveDataset(baseDatasetRef.current);
+  };
+
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Enter') {
       if (mode === 'web') handleWebSearch();
       else runWorkspaceSearch(localQuery);
     } else if (e.key === 'Escape') {
-      if (localQuery) setLocalQuery('');
+      if (localQuery) clearSearchQuery();
       else onClose();
     }
   };
@@ -361,7 +454,7 @@ export default function SearchApp({
     fileTypeSubfilter !== 'all';
 
   const resetAllFilters = () => {
-    setLocalQuery('');
+    clearSearchQuery();
     setTypeFilter('all');
     setDateFilter('any');
     setSenderFilter('');
@@ -434,7 +527,7 @@ export default function SearchApp({
                 <button
                   type="button"
                   aria-label="Limpar pesquisa"
-                  onClick={() => setLocalQuery('')}
+                  onClick={clearSearchQuery}
                   className="p-1 rounded-full hover:bg-black/10 mr-1.5 shrink-0"
                 >
                   <X size={14} />
@@ -547,7 +640,7 @@ export default function SearchApp({
               <button
                 type="button"
                 aria-label="Limpar pesquisa"
-                onClick={() => setLocalQuery('')}
+                onClick={clearSearchQuery}
                 className="p-1 rounded-full hover:bg-black/10 shrink-0"
               >
                 <X size={13} />
@@ -571,7 +664,12 @@ export default function SearchApp({
                 <button
                   key={tab.id}
                   type="button"
-                  onClick={() => setTypeFilter(tab.id)}
+                  onClick={() => {
+                    setTypeFilter(tab.id);
+                    if (tab.id !== 'files') {
+                      setFileTypeSubfilter('all');
+                    }
+                  }}
                   className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors tabular-nums ${
                     active
                       ? isDarkMode
@@ -930,7 +1028,7 @@ export default function SearchApp({
               )}
 
               {(nextMailPageToken || nextDrivePageToken) && (
-                <div className="flex justify-center pt-2">
+                <div className="flex flex-col items-center gap-2 pt-2">
                   <button
                     type="button"
                     disabled={isLoadingMore}
@@ -944,6 +1042,11 @@ export default function SearchApp({
                     {isLoadingMore && <Loader2 size={13} className="animate-spin" />}
                     <span>{isLoadingMore ? 'Carregando mais da nuvem...' : 'Carregar mais resultados da nuvem'}</span>
                   </button>
+                  {loadMoreError && (
+                    <p role="alert" className="text-xs text-red-500">
+                      {loadMoreError}
+                    </p>
+                  )}
                 </div>
               )}
 
@@ -980,7 +1083,9 @@ export default function SearchApp({
                 >
                   <div className="flex items-center gap-2 mb-3">
                     <GeminiLogo className="w-5 h-5" />
-                    <span className="text-sm font-semibold">Resposta Gerada · Gemini Grounding</span>
+                    <span className="text-sm font-semibold">
+                      {responseIsLocal ? 'Resposta Gerada · IA Local' : 'Resposta Gerada · Gemini Grounding'}
+                    </span>
                   </div>
                   <div className="leading-relaxed text-sm whitespace-pre-wrap">{aiResponse}</div>
                 </div>

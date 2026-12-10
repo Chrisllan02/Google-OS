@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Calendar as CalendarIcon,
@@ -49,11 +49,12 @@ import {
   parseNamespacedCalendarId,
 } from '../../utils/multiAccountLogic';
 import { getCalendarEventKey } from '../../utils/calendarLogic';
-import { buildOfficialMeetUrl } from '../../utils/meetLogic';
-import { emailBelongsToFolder } from '../../utils/mailLogic';
+import { buildOfficialMeetUrl, formatLocalDateInput } from '../../utils/meetLogic';
+import { emailBelongsToFolder, type EmailThreadMessage } from '../../utils/mailLogic';
 import { formatChatTimeShort } from '../../utils/chatLogic';
 import { GOOGLE_CHAT_CONSOLE_CONFIG_URL } from '../../utils/googleWorkspaceApi';
 import { isPhotoUrl, makeInitialsAvatar } from '../../utils/avatars';
+import { EmailHtmlFrame } from '../EmailHtmlFrame';
 import OrganizationSelectorDropdown from '../OrganizationSelectorDropdown';
 
 interface UnifiedHubAppProps {
@@ -129,6 +130,9 @@ export default function UnifiedHubApp({
   const [chatMeta, setChatMeta] = useState<ChatSyncMeta>(() => bridge.getChatSyncMeta());
 
   const [selectedEmailId, setSelectedEmailId] = useState<string | null>(null);
+  const [selectedEmailMessages, setSelectedEmailMessages] = useState<EmailThreadMessage[]>([]);
+  const [loadingEmailBody, setLoadingEmailBody] = useState(false);
+  const emailThreadReqSeqRef = useRef(0);
   const [emailReplyText, setEmailReplyText] = useState('');
   const [sendingEmailReply, setSendingEmailReply] = useState(false);
 
@@ -138,7 +142,7 @@ export default function UnifiedHubApp({
 
   const [showNewEventForm, setShowNewEventForm] = useState(false);
   const [newEventTitle, setNewEventTitle] = useState('');
-  const [newEventDate, setNewEventDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [newEventDate, setNewEventDate] = useState(() => formatLocalDateInput());
   const [newEventStart, setNewEventStart] = useState('10:00');
   const [newEventEnd, setNewEventEnd] = useState('11:00');
   const [newEventCalendarId, setNewEventCalendarId] = useState('');
@@ -452,12 +456,50 @@ export default function UnifiedHubApp({
   };
 
   const handleSelectEmail = async (email: EmailItem) => {
+    const reqSeq = ++emailThreadReqSeqRef.current;
     setSelectedEmailId(email.id);
     setEmailReplyText('');
+
+    if (email.messages && email.messages.length > 0) {
+      setSelectedEmailMessages(email.messages);
+    } else if (email.body) {
+      setSelectedEmailMessages([
+        {
+          id: String(email.id),
+          threadId: email.threadId || String(email.id),
+          from: email.sender,
+          fromEmail: email.senderEmail,
+          to: email.to || email.accountEmail || '',
+          date: email.time,
+          body: email.body,
+          plainBody: email.preview,
+        },
+      ]);
+    } else {
+      setSelectedEmailMessages([]);
+    }
+
+    const needsBodyLoad = email.bodyLoaded !== true && !email.body;
+    setLoadingEmailBody(needsBodyLoad);
+
     if (!email.read) {
       const updated = await bridge.markEmailReadSilent(email);
       setEmails(updated);
       onUpdateEmails?.(updated);
+    }
+
+    try {
+      const details = await bridge.getThreadDetails(email.threadId || email.id, email.accountId);
+      if (reqSeq !== emailThreadReqSeqRef.current) return;
+      if (details.success && details.messages && details.messages.length > 0) {
+        setSelectedEmailMessages(details.messages);
+      }
+    } catch {
+      // keep preview fallback when offline
+    } finally {
+      if (reqSeq === emailThreadReqSeqRef.current) {
+        setLoadingEmailBody(false);
+      }
     }
   };
 
@@ -1004,7 +1046,12 @@ export default function UnifiedHubApp({
                     <div className="flex items-center justify-between gap-2">
                       <button
                         type="button"
-                        onClick={() => setSelectedEmailId(null)}
+                        onClick={() => {
+                          emailThreadReqSeqRef.current += 1;
+                          setSelectedEmailId(null);
+                          setSelectedEmailMessages([]);
+                          setLoadingEmailBody(false);
+                        }}
                         className="text-xs font-medium text-[#1a73e8] dark:text-[#8ab4f8] hover:underline min-h-[32px] cursor-pointer"
                       >
                         ← Voltar para lista
@@ -1031,9 +1078,40 @@ export default function UnifiedHubApp({
                         {selectedEmail.senderEmail ? ` (${selectedEmail.senderEmail})` : ''} · {selectedEmail.time}
                       </p>
                     </div>
-                    <p className="text-sm leading-relaxed whitespace-pre-wrap break-words">
-                      {selectedEmail.preview || 'Sem prévia disponível.'}
-                    </p>
+                    {loadingEmailBody && (
+                      <p className={`text-xs ${mutedText}`}>Carregando conteúdo completo...</p>
+                    )}
+                    {selectedEmailMessages.length > 0 ? (
+                      <div className="space-y-3">
+                        {selectedEmailMessages.map((msg, idx) => (
+                          <div
+                            key={`${msg.id}_${idx}`}
+                            className={selectedEmailMessages.length > 1 && idx > 0 ? 'pt-3 border-t border-inherit' : ''}
+                          >
+                            {selectedEmailMessages.length > 1 && (
+                              <p className={`text-[11px] mb-1.5 ${mutedText}`}>
+                                <strong className="font-medium">{msg.from}</strong> · {msg.date}
+                              </p>
+                            )}
+                            <EmailHtmlFrame
+                              html={msg.body || msg.plainBody || selectedEmail.preview || ''}
+                              isDarkMode={isDarkMode}
+                              title={selectedEmail.subject}
+                            />
+                          </div>
+                        ))}
+                      </div>
+                    ) : selectedEmail.body ? (
+                      <EmailHtmlFrame
+                        html={selectedEmail.body}
+                        isDarkMode={isDarkMode}
+                        title={selectedEmail.subject}
+                      />
+                    ) : (
+                      <p className="text-sm leading-relaxed whitespace-pre-wrap break-words">
+                        {selectedEmail.preview || 'Sem prévia disponível.'}
+                      </p>
+                    )}
                     <form onSubmit={handleQuickReplyEmail} className="space-y-2 pt-2 border-t border-inherit">
                       <textarea
                         rows={2}

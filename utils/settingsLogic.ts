@@ -162,14 +162,28 @@ export function computeWorkspaceStorageStats(
   };
 }
 
+export const PRESERVED_WORKSPACE_KEYS: readonly string[] = [
+  WORKSPACE_SETTINGS_KEY,
+  'workspace_nickname',
+  'workspace_theme',
+  'workspace_security',
+  'workspace_audit_logs',
+  'workspace_permissions',
+  'workspace_active_sessions_v2',
+  'workspace_connected_accounts_v1',
+  'workspace_default_account_id_v1',
+  'workspace_ai_provider_config_v1',
+];
+
 export function clearTransientWorkspaceCache(
   storage: { length: number; key: (index: number) => string | null; removeItem: (key: string) => void },
-  preserveKeys: string[] = [WORKSPACE_SETTINGS_KEY, 'workspace_nickname', 'workspace_theme']
+  preserveKeys: readonly string[] = PRESERVED_WORKSPACE_KEYS
 ): number {
+  const preserveSet = new Set(preserveKeys);
   const toRemove: string[] = [];
   for (let i = 0; i < storage.length; i += 1) {
     const k = storage.key(i);
-    if (k && k.startsWith('workspace_') && !preserveKeys.includes(k)) {
+    if (k && k.startsWith('workspace_') && !preserveSet.has(k)) {
       toRemove.push(k);
     }
   }

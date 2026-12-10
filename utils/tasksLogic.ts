@@ -14,12 +14,29 @@ export function computeNextRecurrenceDate(
   currentIso: string | undefined,
   recurrence: TaskRecurrence
 ): string {
-  const base = currentIso ? new Date(currentIso) : new Date();
+  const parsed = currentIso ? new Date(currentIso) : new Date();
+  const base = Number.isNaN(parsed.getTime()) ? new Date() : parsed;
   const next = new Date(base);
-  if (recurrence === 'daily') next.setDate(next.getDate() + 1);
-  else if (recurrence === 'weekly') next.setDate(next.getDate() + 7);
-  else if (recurrence === 'monthly') next.setMonth(next.getMonth() + 1);
-  else if (recurrence === 'yearly') next.setFullYear(next.getFullYear() + 1);
+  if (recurrence === 'daily') {
+    next.setDate(next.getDate() + 1);
+  } else if (recurrence === 'weekly') {
+    next.setDate(next.getDate() + 7);
+  } else if (recurrence === 'monthly') {
+    const originalDay = base.getDate();
+    const targetYear = base.getFullYear();
+    const targetMonth = base.getMonth() + 1;
+    const daysInTargetMonth = new Date(targetYear, targetMonth + 1, 0).getDate();
+    next.setDate(1);
+    next.setMonth(targetMonth);
+    next.setDate(Math.min(originalDay, daysInTargetMonth));
+  } else if (recurrence === 'yearly') {
+    const originalDay = base.getDate();
+    const originalMonth = base.getMonth();
+    const targetYear = base.getFullYear() + 1;
+    const daysInTargetMonth = new Date(targetYear, originalMonth + 1, 0).getDate();
+    next.setDate(1);
+    next.setFullYear(targetYear, originalMonth, Math.min(originalDay, daysInTargetMonth));
+  }
   return next.toISOString();
 }
 
@@ -63,11 +80,9 @@ export function indentTaskIntoPrevious(
     return { updatedTasks: allTasks, parentTask: null };
   }
 
+  const { subtasks: _droppedSubtasks, ...restTarget } = targetTask;
   const asSubtask: TaskItem = {
-    id: targetTask.id,
-    title: targetTask.title,
-    completed: targetTask.completed,
-    completedAt: targetTask.completedAt,
+    ...restTarget,
     parent: parentCandidate.id,
     listId: parentCandidate.listId || 'default',
   };

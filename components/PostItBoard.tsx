@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import {
-  Plus, Pin, Trash2, Layers, LayoutGrid, ChevronRight, GripHorizontal
+  Plus, Pin, Trash2, Layers, LayoutGrid, ChevronRight, GripHorizontal, ExternalLink
 } from 'lucide-react';
 import { NoteItem } from '../utils/GASBridge';
 
@@ -83,7 +83,9 @@ export default function PostItBoard({
   onUpdateNote,
   onDeleteNote,
   onTogglePin,
+  onOpenKeep,
   playSound,
+  moduleDragHandle,
 }: PostItBoardProps) {
   const boardRef = useRef<HTMLDivElement>(null);
   const [layouts, setLayouts] = useState<LayoutMap>(() => {
@@ -140,8 +142,30 @@ export default function PostItBoard({
   );
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [dropTargetStackId, setDropTargetStackId] = useState<string | null>(null);
+  const dropTargetStackIdRef = useRef<string | null>(null);
+  const [boardWidth, setBoardWidth] = useState<number>(1080);
   const [controlsExpanded, setControlsExpanded] = useState<boolean>(false);
   const [quickLineInputs, setQuickLineInputs] = useState<Record<string, string>>({});
+
+  const activeNoteIdsRef = useRef<Set<string>>(new Set(notes.map((n) => String(n.id))));
+  useEffect(() => {
+    activeNoteIdsRef.current = new Set(notes.map((n) => String(n.id)));
+  }, [notes]);
+
+  useEffect(() => {
+    const el = boardRef.current;
+    if (!el) return;
+    const updateWidth = () => {
+      if (el.clientWidth > 0) {
+        setBoardWidth(el.clientWidth);
+      }
+    };
+    updateWidth();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(updateWidth);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
 
   const dragInfoRef = useRef<{
     noteId: string;
@@ -212,11 +236,21 @@ export default function PostItBoard({
     return nextMap;
   }, []);
 
-  // Ensure every note has a valid layout entry
+  // Ensure every active note has a valid layout entry and prune deleted note keys
   useEffect(() => {
+    const activeIds = new Set(notes.map((n) => String(n.id)));
+    activeNoteIdsRef.current = activeIds;
+
     setLayouts((prev) => {
       let changed = false;
-      const next = { ...prev };
+      const next: LayoutMap = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (activeIds.has(k)) {
+          next[k] = v;
+        } else {
+          changed = true;
+        }
+      }
       const existingKeys = Object.keys(next);
 
       if (existingKeys.length === 0 && notes.length > 0) {
@@ -268,13 +302,20 @@ export default function PostItBoard({
 
   const saveLayouts = useCallback((updater: (prev: LayoutMap) => LayoutMap) => {
     setLayouts((prev) => {
-      const next = updater(prev);
+      const updated = updater(prev);
+      const activeIds = activeNoteIdsRef.current;
+      const cleaned: LayoutMap = {};
+      for (const [k, v] of Object.entries(updated)) {
+        if (activeIds.has(k)) {
+          cleaned[k] = v;
+        }
+      }
       try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(cleaned));
       } catch {
         // Ignore storage quota errors
       }
-      return next;
+      return cleaned;
     });
   }, []);
 
@@ -319,9 +360,8 @@ export default function PostItBoard({
       const info = dragInfoRef.current;
       if (!info) return;
 
-      const zoomFactor = 0.9;
-      const dx = (e.clientX - info.startX) / zoomFactor;
-      const dy = (e.clientY - info.startY) / zoomFactor;
+      const dx = e.clientX - info.startX;
+      const dy = e.clientY - info.startY;
 
       if (!info.hasMoved && Math.hypot(dx, dy) > 4) {
         info.hasMoved = true;
@@ -330,13 +370,13 @@ export default function PostItBoard({
       if (!info.hasMoved) return;
 
       const boardRect = boardRef.current?.getBoundingClientRect();
-      const viewportW = typeof window !== 'undefined' ? window.innerWidth / zoomFactor : 1600;
-      const viewportH = typeof window !== 'undefined' ? window.innerHeight / zoomFactor : 900;
-      const minX = boardRect ? -boardRect.left / zoomFactor + 8 : -200;
-      const maxW = boardRect ? viewportW - boardRect.left / zoomFactor - CARD_WIDTH - 12 : 1200;
-      const minY = boardRect ? -boardRect.top / zoomFactor + 48 : -300;
+      const viewportW = typeof window !== 'undefined' ? window.innerWidth : 1600;
+      const viewportH = typeof window !== 'undefined' ? window.innerHeight : 900;
+      const minX = boardRect ? -boardRect.left + 8 : -200;
+      const maxW = boardRect ? viewportW - boardRect.left - CARD_WIDTH - 12 : 1200;
+      const minY = boardRect ? -boardRect.top + 48 : -300;
       const maxH = boardRect
-        ? Math.max(boardRect.height / zoomFactor - CARD_HEIGHT + 120, viewportH - boardRect.top / zoomFactor - CARD_HEIGHT - 24)
+        ? Math.max(boardRect.height - CARD_HEIGHT + 120, viewportH - boardRect.top - CARD_HEIGHT - 24)
         : 600;
 
       const newX = Math.round(Math.min(Math.max(minX, info.origX + dx), maxW));
@@ -358,6 +398,7 @@ export default function PostItBoard({
           }
         }
       }
+      dropTargetStackIdRef.current = foundTargetStack;
       setDropTargetStackId(foundTargetStack);
 
       const soloStackId = `stack_${info.noteId}`;
@@ -387,47 +428,48 @@ export default function PostItBoard({
 
     const handleWindowPointerUp = () => {
       const info = dragInfoRef.current;
+      const currentDropTarget = dropTargetStackIdRef.current;
+      dropTargetStackIdRef.current = null;
+      setDropTargetStackId(null);
+
       if (!info) {
         setDraggingId(null);
         return;
       }
 
-      setDropTargetStackId((currentDropTarget) => {
-        if (currentDropTarget && info.hasMoved) {
-          playSound('action');
-          saveLayouts((prev) => {
-            const next = { ...prev };
-            const currentHighestZ = getHighestZ(next, 40);
-            const targetMembers = Object.keys(next)
-              .filter((k) => next[k].stackId === currentDropTarget && k !== info.noteId)
-              .sort((a, b) => (next[a].stackOrder ?? 0) - (next[b].stackOrder ?? 0));
-            const anchor = targetMembers.length > 0 ? next[targetMembers[0]] : next[info.noteId];
+      if (currentDropTarget && info.hasMoved) {
+        playSound('action');
+        saveLayouts((prev) => {
+          const next = { ...prev };
+          const currentHighestZ = getHighestZ(next, 40);
+          const targetMembers = Object.keys(next)
+            .filter((k) => next[k].stackId === currentDropTarget && k !== info.noteId)
+            .sort((a, b) => (next[a].stackOrder ?? 0) - (next[b].stackOrder ?? 0));
+          const anchor = targetMembers.length > 0 ? next[targetMembers[0]] : next[info.noteId];
 
-            targetMembers.forEach((k, idx) => {
-              next[k] = {
-                ...next[k],
-                stackOrder: idx + 1,
-                z: currentHighestZ + (targetMembers.length - idx) * 2,
-              };
-            });
-
-            if (next[info.noteId] && anchor) {
-              next[info.noteId] = {
-                ...next[info.noteId],
-                x: anchor.x,
-                y: anchor.y,
-                stackId: currentDropTarget,
-                stackOrder: 0,
-                z: currentHighestZ + targetMembers.length * 2 + 6,
-              };
-            }
-            return next;
+          targetMembers.forEach((k, idx) => {
+            next[k] = {
+              ...next[k],
+              stackOrder: idx + 1,
+              z: currentHighestZ + (targetMembers.length - idx) * 2,
+            };
           });
-        } else if (info.hasMoved) {
-          saveLayouts((prev) => ({ ...prev }));
-        }
-        return null;
-      });
+
+          if (next[info.noteId] && anchor) {
+            next[info.noteId] = {
+              ...next[info.noteId],
+              x: anchor.x,
+              y: anchor.y,
+              stackId: currentDropTarget,
+              stackOrder: 0,
+              z: currentHighestZ + targetMembers.length * 2 + 6,
+            };
+          }
+          return next;
+        });
+      } else if (info.hasMoved) {
+        saveLayouts((prev) => ({ ...prev }));
+      }
 
       setDraggingId(null);
       dragInfoRef.current = null;
@@ -444,9 +486,9 @@ export default function PostItBoard({
   // Align all Post-its neatly in a grid (unstacking all)
   const handleAlignGrid = () => {
     playSound('select');
-    const boardWidth = boardRef.current?.clientWidth || 1080;
+    const currentWidth = boardRef.current?.clientWidth || boardWidth;
     const sorted = [...notes].sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0));
-    const fresh = computeGridPositions(sorted, boardWidth);
+    const fresh = computeGridPositions(sorted, currentWidth);
     saveLayouts(() => fresh);
   };
 
@@ -505,7 +547,7 @@ export default function PostItBoard({
   const handleUnstackGroup = (stackId: string, e: React.MouseEvent) => {
     e.stopPropagation();
     playSound('action');
-    const boardWidth = boardRef.current?.clientWidth || 1080;
+    const currentWidth = boardRef.current?.clientWidth || boardWidth;
     saveLayouts((prev) => {
       const next = { ...prev };
       const currentHighestZ = getHighestZ(next, maxZ);
@@ -516,7 +558,7 @@ export default function PostItBoard({
 
       if (stackMemberIds.length <= 1) return prev;
       const base = next[stackMemberIds[0]];
-      const usableW = Math.max(boardWidth - 24, 300);
+      const usableW = Math.max(currentWidth - 24, 300);
       const cols = Math.max(1, Math.min(3, Math.floor(usableW / (CARD_WIDTH + 16))));
 
       stackMemberIds.forEach((id, idx) => {
@@ -524,7 +566,7 @@ export default function PostItBoard({
         const row = Math.floor(idx / cols);
         const clampedX = Math.min(
           Math.max(16, base.x + col * (CARD_WIDTH + 18)),
-          Math.max(20, boardWidth - CARD_WIDTH - 16)
+          Math.max(20, currentWidth - CARD_WIDTH - 16)
         );
         next[id] = {
           ...next[id],
@@ -612,7 +654,6 @@ export default function PostItBoard({
     });
   }
 
-  const boardWidth = boardRef.current?.clientWidth || 1080;
   const hasNotes = notes.length > 0;
   const placeOnLeft = companionAnchor.x + CARD_WIDTH + 280 > boardWidth;
   const companionX = !hasNotes
@@ -631,6 +672,29 @@ export default function PostItBoard({
 
   return (
     <div className="w-full h-full flex-1 flex flex-col justify-between transition-all duration-300">
+      <div className="flex items-center justify-between gap-2 px-1 mb-1.5 shrink-0">
+        <div className="flex items-center gap-1.5 min-w-0">
+          {moduleDragHandle}
+          <span className={`text-xs font-semibold tracking-tight truncate ${textColor}`}>
+            Mural de Post-its
+          </span>
+          <span className={`text-[11px] shrink-0 ${subTextColor}`}>
+            ({notes.length})
+          </span>
+        </div>
+        <button
+          type="button"
+          onClick={() => {
+            playSound('select');
+            onOpenKeep();
+          }}
+          className={`min-h-[28px] px-2.5 py-1 rounded-full text-[11px] font-medium inline-flex items-center gap-1 glass-control transition-all hover:scale-105 active:scale-95 shrink-0 ${textColor}`}
+          title="Abrir Google Keep"
+        >
+          <span>Abrir Keep</span>
+          <ExternalLink size={11} className={subTextColor} />
+        </button>
+      </div>
       <div
         ref={boardRef}
         className="relative w-full h-full flex-1 overflow-visible transition-all duration-300 select-none"

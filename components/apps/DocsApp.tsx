@@ -66,7 +66,14 @@ import {
 import { GoogleIcons } from '../GoogleIcons';
 import { AppOpenPayload, bridge, DashboardData, Permission, TaskItem } from '../../utils/GASBridge';
 import type { EnrichedDriveItem } from '../../utils/driveLogic';
-import { sanitizeHtml, escapeHtml, encodeBase64Utf8, decodeBase64Utf8 } from '../../utils/sanitize';
+import {
+  sanitizeHtml,
+  escapeHtml,
+  encodeBase64Utf8,
+  decodeBase64Utf8,
+  sanitizeSafeUrl,
+  isSafeRasterImageMime,
+} from '../../utils/sanitize';
 import { askGemini, GeminiUnavailableError } from '../../utils/gemini';
 import {
   DEFAULT_PAGE_SETUP,
@@ -135,6 +142,25 @@ interface PersistedDocBundle {
   pageSetup: PageSetupConfig;
   showLiveWordCount?: boolean;
   lineSpacing?: string;
+  updatedAt?: string;
+  dirtyLocal?: boolean;
+}
+
+function parseDocPayloadToHtml(rawData: string): string {
+  const trimmed = (rawData || '').trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('<')) {
+    return sanitizeHtml(trimmed);
+  }
+  try {
+    const decoded = decodeBase64Utf8(trimmed);
+    if (decoded.trim()) {
+      return sanitizeHtml(decoded);
+    }
+  } catch {
+    return sanitizeHtml(`<p>${escapeHtml(trimmed)}</p>`);
+  }
+  return '';
 }
 
 const getInitialDocSeed = (): PersistedDocBundle => ({
@@ -255,6 +281,10 @@ export default function DocsApp({
   const isDrawingRef = useRef<boolean>(false);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const speechRecRef = useRef<{ stop: () => void } | null>(null);
+  const activeDocIdRef = useRef<string>(activeDocId);
+  activeDocIdRef.current = activeDocId;
+  const tabsRef = useRef<DocTabSection[]>(tabs);
+  tabsRef.current = tabs;
 
   useEffect(() => {
     return () => {
@@ -281,7 +311,10 @@ export default function DocsApp({
       saveTimerRef.current = null;
     }
 
+    activeDocIdRef.current = docId;
+
     const allItems = await bridge.getAllDriveItems();
+    if (activeDocIdRef.current !== docId) return;
     const docItems = allItems.filter((i: EnrichedDriveItem) => i.type === 'doc' && !i.trashed);
     setDriveDocs(docItems);
 
@@ -295,6 +328,7 @@ export default function DocsApp({
     setSaveState('saved');
 
     const perms = await bridge.getFilePermissions(docId);
+    if (activeDocIdRef.current !== docId) return;
     setPermissions(perms);
 
     // Check localStorage for persisted bundle v2
@@ -303,6 +337,7 @@ export default function DocsApp({
       try {
         const parsed: PersistedDocBundle = JSON.parse(rawSaved);
         if (parsed.tabs && parsed.tabs.length > 0) {
+          tabsRef.current = parsed.tabs;
           setTabs(parsed.tabs);
           setActiveTabId(parsed.tabs[0].id);
           setComments(parsed.comments || []);
@@ -313,34 +348,67 @@ export default function DocsApp({
           if (editorRef.current) {
             editorRef.current.innerHTML = sanitizeHtml(parsed.tabs[0].html);
           }
+
+          if (bridge.isRemoteDriveFile(docId)) {
+            const localUpdatedMs = parsed.updatedAt ? Date.parse(parsed.updatedAt) : 0;
+            const remoteModifiedMs = matchedDriveItem?.modifiedIso ? Date.parse(matchedDriveItem.modifiedIso) : 0;
+            const hasNewerLocalEdit = Boolean(
+              parsed.dirtyLocal && (!remoteModifiedMs || localUpdatedMs >= remoteModifiedMs)
+            );
+            if (!hasNewerLocalEdit) {
+              try {
+                const remoteRes = await bridge.getFileContent(docId);
+                if (activeDocIdRef.current !== docId) return;
+                if (remoteRes.success && remoteRes.data) {
+                  const loadedRemoteHtml = parseDocPayloadToHtml(remoteRes.data);
+                  if (loadedRemoteHtml && loadedRemoteHtml !== parsed.tabs[0].html) {
+                    const updatedTabs = parsed.tabs.map((tab, idx) =>
+                      idx === 0 ? { ...tab, html: loadedRemoteHtml } : tab
+                    );
+                    tabsRef.current = updatedTabs;
+                    setTabs(updatedTabs);
+                    if (editorRef.current) {
+                      editorRef.current.innerHTML = loadedRemoteHtml;
+                    }
+                    try {
+                      localStorage.setItem(
+                        `workspace_docs_bundle_v2_${docId}`,
+                        JSON.stringify({
+                          ...parsed,
+                          tabs: updatedTabs,
+                          updatedAt: matchedDriveItem?.modifiedIso || new Date().toISOString(),
+                          dirtyLocal: false,
+                        })
+                      );
+                    } catch {
+                      // Ignore storage quota errors
+                    }
+                  }
+                }
+              } catch {
+                // Keep cached local bundle when offline or remote fetch fails
+              }
+            }
+          }
           return;
         }
       } catch {
-        // Fallback to seed
+        // Fallback to remote/seed
       }
     }
 
-    // Check legacy GASBridge content if saved by Calendar/Keep/Meet
-    const legacy = await bridge.getFileContent(docId);
-    const seed = getInitialDocSeed();
+    // Check remote Google Docs / legacy GASBridge content if saved by Calendar/Keep/Meet
     let loadedLegacyHtml = '';
-    if (legacy.success && legacy.data) {
-      const trimmedLegacy = legacy.data.trim();
-      if (trimmedLegacy.startsWith('<')) {
-        loadedLegacyHtml = sanitizeHtml(trimmedLegacy);
-      } else {
-        try {
-          const decoded = decodeBase64Utf8(trimmedLegacy);
-          if (decoded.trim()) {
-            loadedLegacyHtml = sanitizeHtml(decoded);
-          }
-        } catch {
-          if (trimmedLegacy) {
-            loadedLegacyHtml = sanitizeHtml(`<p>${escapeHtml(trimmedLegacy)}</p>`);
-          }
-        }
+    try {
+      const legacy = await bridge.getFileContent(docId);
+      if (activeDocIdRef.current !== docId) return;
+      if (legacy.success && legacy.data) {
+        loadedLegacyHtml = parseDocPayloadToHtml(legacy.data);
       }
+    } catch {
+      // Offline fallback to seed
     }
+    const seed = getInitialDocSeed();
 
     if (loadedLegacyHtml) {
       const singleTab: DocTabSection = {
@@ -349,6 +417,7 @@ export default function DocsApp({
         icon: '📄',
         html: loadedLegacyHtml,
       };
+      tabsRef.current = [singleTab];
       setTabs([singleTab]);
       setActiveTabId(singleTab.id);
       setComments([]);
@@ -370,6 +439,7 @@ export default function DocsApp({
       return;
     }
 
+    tabsRef.current = seed.tabs;
     setTabs(seed.tabs);
     setActiveTabId(seed.tabs[0].id);
     setComments(seed.comments);
@@ -436,6 +506,8 @@ export default function DocsApp({
         pageSetup: nextSetup,
         showLiveWordCount: nextLiveCount,
         lineSpacing: nextLineSpacing,
+        updatedAt: new Date().toISOString(),
+        dirtyLocal: true,
       };
       pendingPersistRef.current = { docId: targetDocId, bundle };
 
@@ -459,11 +531,10 @@ export default function DocsApp({
   const syncEditorToActiveTab = useCallback(() => {
     if (!editorRef.current) return;
     const currentHtml = editorRef.current.innerHTML;
-    setTabs((prev) => {
-      const updated = prev.map((t) => (t.id === activeTabId ? { ...t, html: currentHtml } : t));
-      persistBundle(updated, comments, versions, pageSetup);
-      return updated;
-    });
+    const nextTabs = tabsRef.current.map((t) => (t.id === activeTabId ? { ...t, html: currentHtml } : t));
+    tabsRef.current = nextTabs;
+    setTabs(nextTabs);
+    persistBundle(nextTabs, comments, versions, pageSetup);
   }, [activeTabId, comments, versions, pageSetup, persistBundle]);
 
   const handleSyncDocToGoogle = useCallback(async () => {
@@ -473,6 +544,18 @@ export default function DocsApp({
       const currentHtml = editorRef.current?.innerHTML ?? tabs[0]?.html ?? '';
       const ok = await bridge.syncDocToGoogle(activeDocId, currentHtml, title);
       if (ok) {
+        try {
+          const rawSaved = localStorage.getItem(`workspace_docs_bundle_v2_${activeDocId}`);
+          if (rawSaved) {
+            const parsed = JSON.parse(rawSaved) as PersistedDocBundle;
+            localStorage.setItem(
+              `workspace_docs_bundle_v2_${activeDocId}`,
+              JSON.stringify({ ...parsed, dirtyLocal: false, updatedAt: new Date().toISOString() })
+            );
+          }
+        } catch {
+          // Ignore storage quota errors
+        }
         showToast?.('Documento salvo diretamente no Google Docs');
       }
     } catch {
@@ -1129,15 +1212,47 @@ export default function DocsApp({
   };
 
   const handleChangeGeneralAccess = async (nextAccess: 'restricted' | 'anyone') => {
-    setGeneralAccess(nextAccess);
-    await bridge.updateDriveItemMeta(activeDocId, {
-      generalAccess: nextAccess === 'anyone' ? 'anyone_with_link' : 'restricted',
-    });
-    toast(
-      nextAccess === 'anyone'
-        ? 'Acesso geral: qualquer pessoa com o link pode visualizar'
-        : 'Acesso geral: restrito às pessoas adicionadas'
-    );
+    const mappedAccess = nextAccess === 'anyone' ? 'anyone_with_link' : 'restricted';
+    try {
+      const ok = await bridge.setDriveGeneralAccess(activeDocId, mappedAccess, 'viewer');
+      if (!ok) return;
+      setGeneralAccess(nextAccess);
+      toast(
+        nextAccess === 'anyone'
+          ? 'Acesso geral: qualquer pessoa com o link pode visualizar'
+          : 'Acesso geral: restrito às pessoas adicionadas'
+      );
+    } catch {
+      toast('Não foi possível atualizar o acesso geral no Google Drive.');
+    }
+  };
+
+  const handleImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!isSafeRasterImageMime(file.type)) {
+      toast('Formato de imagem inválido. Use PNG, JPG, GIF ou WebP.');
+      return;
+    }
+    if (file.size > 2 * 1024 * 1024) {
+      toast('A imagem deve ter no máximo 2 MB.');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const rawDataUrl = typeof reader.result === 'string' ? reader.result : '';
+      const safeDataUrl = sanitizeSafeUrl(rawDataUrl, { allowDataImage: true });
+      if (!safeDataUrl) {
+        toast('Não foi possível processar a imagem selecionada.');
+        return;
+      }
+      insertHtmlAtCursor(
+        `<div style="margin:12px 0;"><img src="${safeDataUrl}" alt="${escapeHtml(file.name)}" style="max-width:100%;max-height:360px;border-radius:8px;" /></div><p><br/></p>`
+      );
+      toast(`Imagem "${file.name}" inserida`);
+    };
+    reader.readAsDataURL(file);
   };
 
   // Scroll to Heading in Editor
@@ -1247,20 +1362,9 @@ export default function DocsApp({
       <input
         ref={imageUploadRef}
         type="file"
-        accept="image/*"
+        accept="image/png,image/jpeg,image/gif,image/webp"
         className="hidden"
-        onChange={(e) => {
-          const file = e.target.files?.[0];
-          if (!file) return;
-          const reader = new FileReader();
-          reader.onload = () => {
-            insertHtmlAtCursor(
-              `<div style="margin:12px 0;"><img src="${reader.result}" alt="${escapeHtml(file.name)}" style="max-width:100%;max-height:360px;border-radius:8px;" /></div><p><br/></p>`
-            );
-            toast(`Imagem "${file.name}" inserida`);
-          };
-          reader.readAsDataURL(file);
-        }}
+        onChange={handleImageUpload}
       />
 
       {/* TOP HEADER BAR: Row 1 (Icon + Title + Right Collaboration Actions), Row 2 (Full-Width Classic Menu Bar) */}
@@ -1608,7 +1712,9 @@ export default function DocsApp({
                           <button
                             onClick={() => {
                               setOpenMenu(null);
-                              setPageSetup((p) => ({ ...p, pageless: !p.pageless }));
+                              const nextSetup = { ...pageSetup, pageless: !pageSetup.pageless };
+                              setPageSetup(nextSetup);
+                              persistBundle(tabs, comments, versions, nextSetup);
                             }}
                             className={`w-full flex items-center justify-between px-3.5 py-2 ${hoverBtn}`}
                           >
@@ -1795,7 +1901,12 @@ export default function DocsApp({
                             type="button"
                             onClick={() => {
                               setOpenMenu(null);
-                              setPageSetup((p) => ({ ...p, columns: p.columns === 1 ? 2 : 1 }));
+                              const nextSetup: PageSetupConfig = {
+                                ...pageSetup,
+                                columns: pageSetup.columns === 1 ? 2 : 1,
+                              };
+                              setPageSetup(nextSetup);
+                              persistBundle(tabs, comments, versions, nextSetup);
                             }}
                             className={`w-full flex items-center justify-between px-3.5 py-2 ${hoverBtn}`}
                           >
@@ -3358,9 +3469,9 @@ export default function DocsApp({
               <button
                 type="button"
                 onClick={() => {
-                  const safeUrl = /^(https?:|mailto:)/i.test(linkUrlInput.trim()) ? linkUrlInput.trim() : '';
+                  const safeUrl = sanitizeSafeUrl(linkUrlInput, { allowMailto: true });
                   if (!safeUrl) {
-                    toast('Informe um endereço http://, https:// ou mailto:');
+                    toast('Informe um endereço http://, https:// ou mailto: válido');
                     return;
                   }
                   const label = escapeHtml(linkTextInput.trim() || safeUrl);

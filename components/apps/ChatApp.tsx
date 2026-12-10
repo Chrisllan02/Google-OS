@@ -64,12 +64,20 @@ export default function ChatApp({
   const [mobileShowThread, setMobileShowThread] = useState(false);
   const [spaceTab, setSpaceTab] = useState<SpaceTab>('all');
   const [searchQuery, setSearchQuery] = useState('');
-  const [draftText, setDraftText] = useState('');
+  const [draftBySpaceId, setDraftBySpaceId] = useState<Record<string, string>>({});
   const [isSyncing, setIsSyncing] = useState(false);
   const [isSending, setIsSending] = useState(false);
   const [isAddingAccount, setIsAddingAccount] = useState(false);
   const [loadingMessages, setLoadingMessages] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const initialSpacesFetchedRef = useRef(false);
+  const pollInFlightRef = useRef(false);
+  const activeSpaceIdRef = useRef<string | null>(activeSpaceId);
+  activeSpaceIdRef.current = activeSpaceId;
+  const selectedAccountRef = useRef<'all' | string>(selectedAccountId);
+  selectedAccountRef.current = selectedAccountId;
+  const onUpdateChatSpacesRef = useRef(onUpdateChatSpaces);
+  onUpdateChatSpacesRef.current = onUpdateChatSpaces;
 
   useEffect(() => {
     const unsubscribe = bridge.subscribeConnectedAccounts((all) => {
@@ -79,6 +87,18 @@ export default function ChatApp({
   }, []);
 
   useEffect(() => {
+    const incoming = data.chatSpaces || [];
+    if (incoming.length > 0) {
+      setSpaces(incoming);
+      setSyncMeta(bridge.getChatSyncMeta());
+      setActiveSpaceId((prev) => {
+        if (prev && incoming.some((s) => s.id === prev)) return prev;
+        return incoming[0]?.id ?? null;
+      });
+      return;
+    }
+    if (initialSpacesFetchedRef.current) return;
+    initialSpacesFetchedRef.current = true;
     let mounted = true;
     bridge.getChatSpaces().then((loaded) => {
       if (!mounted) return;
@@ -93,6 +113,47 @@ export default function ChatApp({
       mounted = false;
     };
   }, [data.chatSpaces]);
+
+  const hasConnectedChatAccount = useMemo(
+    () => accounts.some((a) => a.provider !== 'local' && a.status === 'connected'),
+    [accounts],
+  );
+
+  useEffect(() => {
+    if (!hasConnectedChatAccount) return;
+    let cancelled = false;
+    const runPoll = async () => {
+      if (cancelled || pollInFlightRef.current) return;
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      pollInFlightRef.current = true;
+      try {
+        const result = await bridge.syncChatNow(selectedAccountRef.current);
+        if (cancelled) return;
+        setSpaces(result.spaces);
+        setMessagesBySpace((prev) => ({ ...prev, ...result.messagesBySpace }));
+        setSyncMeta(result.meta);
+        onUpdateChatSpacesRef.current?.(result.spaces);
+        const currentActiveId = activeSpaceIdRef.current;
+        if (currentActiveId && !result.messagesBySpace[currentActiveId]) {
+          const activeMsgs = await bridge.getChatMessages(currentActiveId);
+          if (!cancelled) {
+            setMessagesBySpace((prev) => ({ ...prev, [currentActiveId]: activeMsgs }));
+          }
+        }
+      } catch {
+        // silent background poll
+      } finally {
+        pollInFlightRef.current = false;
+      }
+    };
+    const interval = setInterval(() => {
+      void runPoll();
+    }, 25_000);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [hasConnectedChatAccount]);
 
   useEffect(() => {
     if (!activeSpaceId) return;
@@ -166,6 +227,7 @@ export default function ChatApp({
   );
 
   const activeMessages = activeSpace ? messagesBySpace[activeSpace.id] || [] : [];
+  const activeDraftText = activeSpace ? draftBySpaceId[activeSpace.id] || '' : '';
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
@@ -237,14 +299,20 @@ export default function ChatApp({
 
   const handleSendMessage = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (!activeSpace || !draftText.trim() || isSending) return;
+    if (!activeSpace || !activeDraftText.trim() || isSending) return;
+    const targetSpaceId = activeSpace.id;
+    const textToSend = activeDraftText;
     setIsSending(true);
     try {
-      const result = await bridge.sendChatMessage(activeSpace.id, draftText);
+      const result = await bridge.sendChatMessage(targetSpaceId, textToSend);
       if (result.success) {
-        setDraftText('');
+        setDraftBySpaceId((prev) => {
+          const next = { ...prev };
+          delete next[targetSpaceId];
+          return next;
+        });
         setSpaces(result.spaces);
-        setMessagesBySpace((prev) => ({ ...prev, [activeSpace.id]: result.messages }));
+        setMessagesBySpace((prev) => ({ ...prev, [targetSpaceId]: result.messages }));
         onUpdateChatSpaces?.(result.spaces);
       }
     } catch (err) {
@@ -690,8 +758,12 @@ export default function ChatApp({
                 <div className="flex items-center gap-2">
                   <input
                     type="text"
-                    value={draftText}
-                    onChange={(e) => setDraftText(e.target.value)}
+                    value={activeDraftText}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      const targetId = activeSpace.id;
+                      setDraftBySpaceId((prev) => ({ ...prev, [targetId]: val }));
+                    }}
                     placeholder={`Responder em ${activeSpace.displayName}...`}
                     aria-label="Escrever mensagem no Google Chat"
                     data-testid="chat-message-input"
@@ -703,7 +775,7 @@ export default function ChatApp({
                   />
                   <button
                     type="submit"
-                    disabled={!draftText.trim() || isSending}
+                    disabled={!activeDraftText.trim() || isSending}
                     data-testid="chat-send-button"
                     className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 min-h-[44px] rounded-xl bg-[#00ac47] hover:bg-[#00943d] text-white text-sm font-medium transition-colors cursor-pointer disabled:opacity-45 shrink-0"
                   >

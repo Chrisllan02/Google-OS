@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   User,
   Moon,
@@ -201,7 +201,13 @@ export default function SettingsApp({
     }
   };
 
+  const didMountSettingsRef = useRef(false);
+
   useEffect(() => {
+    if (!didMountSettingsRef.current) {
+      didMountSettingsRef.current = true;
+      return;
+    }
     localStorage.setItem(WORKSPACE_SETTINGS_KEY, JSON.stringify(settings));
     bridge.persistCloudPreference(WORKSPACE_SETTINGS_KEY, settings);
   }, [settings]);
@@ -990,6 +996,7 @@ export default function SettingsApp({
                   <div className="space-y-3">
                     {storageStats.categories.map((cat) => {
                       const pct = Math.min(100, Math.round((cat.usedGb / storageStats.planGb) * 100));
+                      const barWidth = cat.usedGb <= 0 ? 0 : Math.max(4, pct);
                       return (
                         <div key={cat.id} className="space-y-1">
                           <div className="flex items-center justify-between text-xs">
@@ -997,7 +1004,7 @@ export default function SettingsApp({
                             <span className={`${mutedText} font-mono tabular-nums`}>{cat.usedGb} GB</span>
                           </div>
                           <div className={`h-2 rounded-full overflow-hidden ${isDarkMode ? 'bg-white/10' : 'bg-gray-100'}`}>
-                            <div className="h-full rounded-full" style={{ width: `${Math.max(4, pct)}%`, backgroundColor: cat.color }} />
+                            <div className="h-full rounded-full transition-all duration-300" style={{ width: `${barWidth}%`, backgroundColor: cat.color }} />
                           </div>
                         </div>
                       );
@@ -1407,10 +1414,27 @@ export default function SettingsApp({
                             aria-label="Compatibilidade do servidor local"
                             value={aiConfig.engine}
                             onChange={(e) => {
-                              setAiConfig((prev) => ({
-                                ...prev,
-                                engine: e.target.value as LocalAIEngine,
-                              }));
+                              const nextEngine = e.target.value as LocalAIEngine;
+                              setAiConfig((prev) => {
+                                const prevPreset = LOCAL_AI_PRESETS.find((p) => p.engine === prev.engine);
+                                const nextPreset = LOCAL_AI_PRESETS.find((p) => p.engine === nextEngine);
+                                const normalizedPrevEndpoint = prev.endpoint.trim().replace(/\/+$/, '');
+                                const shouldResetEndpoint =
+                                  !normalizedPrevEndpoint ||
+                                  (prevPreset ? normalizedPrevEndpoint === prevPreset.endpoint : false);
+                                const trimmedPrevModel = prev.model.trim();
+                                const shouldResetModel =
+                                  !trimmedPrevModel ||
+                                  (prevPreset ? trimmedPrevModel === prevPreset.model : false);
+                                return {
+                                  ...prev,
+                                  engine: nextEngine,
+                                  endpoint:
+                                    shouldResetEndpoint && nextPreset ? nextPreset.endpoint : prev.endpoint,
+                                  model: shouldResetModel && nextPreset ? nextPreset.model : prev.model,
+                                };
+                              });
+                              setAiEndpointError('');
                               setAiTestResult(null);
                             }}
                             className={`w-full px-3 py-2 rounded-lg border text-xs outline-none ${
@@ -1548,7 +1572,7 @@ export default function SettingsApp({
               </div>
               <div className="flex justify-between gap-2 py-2 border-b border-current/10">
                 <span className={mutedText}>Plano ativo</span>
-                <span className="font-medium tabular-nums">Workspace {settings.storagePlanGb} GB</span>
+                <span className="font-medium tabular-nums">Workspace {storageStats.planGb} GB</span>
               </div>
               <div className="flex justify-between gap-2 py-2">
                 <span className={mutedText}>Proteção Zero-Trust</span>

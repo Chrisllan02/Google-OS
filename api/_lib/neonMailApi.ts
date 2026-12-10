@@ -188,7 +188,7 @@ function sanitizePostPayload(body: unknown): {
       provider: asTrimmedString(rec.provider, 64) || 'google',
       threadHistoryId: asTrimmedString(rec.threadHistoryId, 128) || undefined,
       subject: asTrimmedString(rec.subject, 512) || '(Sem assunto)',
-      preview: asTrimmedString(rec.preview, 1000),
+      preview: asTrimmedString(rec.preview, 300),
       sender: asTrimmedString(rec.sender, 256),
       senderEmail: asTrimmedString(rec.senderEmail, 256) || undefined,
       to: asTrimmedString(rec.to, 512) || undefined,
@@ -220,9 +220,11 @@ function sanitizePostPayload(body: unknown): {
       scheduledFor: asTrimmedString(rec.scheduledFor, 128) || undefined,
       draftId: asTrimmedString(rec.draftId, 256) || undefined,
       payload: {
-        ...(typeof rec.time === 'string' ? { time: rec.time.slice(0, 64) } : {}),
-        ...(typeof rec.dateIso === 'string' ? { dateIso: rec.dateIso.slice(0, 64) } : {}),
-        ...(typeof rec.body === 'string' && rec.body.length > 0 ? { body: rec.body.slice(0, 60_000) } : {}),
+        ...(typeof rec.time === 'string' && rec.time.trim().length > 0 ? { time: rec.time.trim().slice(0, 64) } : {}),
+        ...(typeof rec.dateIso === 'string' && rec.dateIso.trim().length > 0 ? { dateIso: rec.dateIso.trim().slice(0, 64) } : {}),
+        ...(typeof rec.body === 'string' && rec.body.trim().length > 0
+          ? { body: rec.body.trim().slice(0, 300) }
+          : {}),
       },
       messages: Array.isArray(rec.messages)
         ? rec.messages
@@ -237,8 +239,11 @@ function sanitizePostPayload(body: unknown): {
               to: asTrimmedString(m.to, 512) || undefined,
               cc: asTrimmedString(m.cc, 512) || undefined,
               timestampMs: typeof m.timestampMs === 'number' && Number.isFinite(m.timestampMs) ? m.timestampMs : undefined,
-              body: typeof m.body === 'string' ? m.body.slice(0, 120_000) : undefined,
-              plainBody: typeof m.plainBody === 'string' ? m.plainBody.slice(0, 40_000) : undefined,
+              body: typeof m.body === 'string' && m.body.trim().length > 0 ? m.body.trim().slice(0, 500) : undefined,
+              plainBody:
+                typeof m.plainBody === 'string' && m.plainBody.trim().length > 0
+                  ? m.plainBody.trim().slice(0, 500)
+                  : undefined,
               labelIds: Array.isArray(m.labelIds)
                 ? m.labelIds.filter((l): l is string => typeof l === 'string').slice(0, 40)
                 : [],

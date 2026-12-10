@@ -107,8 +107,10 @@ test('element creation, alignment, z-index layering, findAndReplaceInDeck, stats
   assert.ok(md.includes('# Deck Export'));
   assert.ok(md.includes('Notas do apresentador'));
 
-  const html = exportDeckToHtml('Deck Export', replaced.slides);
+  const html = exportDeckToHtml("Deck 'Export'", replaced.slides);
   assert.ok(html.includes('Card KPI Q2'));
+  assert.ok(html.includes('Deck &#39;Export&#39;'));
+  assert.ok(html.includes('display:flex;align-items:center;justify-content:center;'));
 });
 
 test('isSafeSlideImageUrl validates URLs and exportDeckToHtml strips unsafe image protocols', () => {

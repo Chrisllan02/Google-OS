@@ -153,3 +153,49 @@ test('deleteSubtaskFromTask, updateSubtaskTitle, and moveTaskToTopOfList mutate 
   const moved = moveTaskToTopOfList(deleted, 't2');
   assert.deepEqual(moved.map((t) => t.id), ['t2', 't1']);
 });
+
+test('computeNextRecurrenceDate clamps month-end dates and indentTaskIntoPrevious preserves rich metadata', () => {
+  const jan31 = '2026-01-31T12:00:00.000Z';
+  const febNext = new Date(computeNextRecurrenceDate(jan31, 'monthly'));
+  assert.equal(febNext.getFullYear(), 2026);
+  assert.equal(febNext.getMonth(), 1); // February
+  assert.equal(febNext.getDate(), 28);
+
+  const mar31 = '2026-03-31T12:00:00.000Z';
+  const aprNext = new Date(computeNextRecurrenceDate(mar31, 'monthly'));
+  assert.equal(aprNext.getMonth(), 3); // April
+  assert.equal(aprNext.getDate(), 30);
+
+  const leapFeb29 = '2024-02-29T12:00:00.000Z';
+  const nextYear = new Date(computeNextRecurrenceDate(leapFeb29, 'yearly'));
+  assert.equal(nextYear.getFullYear(), 2025);
+  assert.equal(nextYear.getMonth(), 1);
+  assert.equal(nextYear.getDate(), 28);
+
+  const richTasks: TaskItem[] = [
+    { id: 'p1', title: 'Pai', completed: false, listId: 'default', subtasks: [] },
+    {
+      id: 'c1',
+      title: 'Filha com metadados',
+      completed: false,
+      listId: 'default',
+      details: 'Revisar cláusula 4',
+      date: '2026-12-15T12:00:00.000Z',
+      time: '14:30',
+      starred: true,
+      recurrence: 'weekly',
+      linkedSource: { type: 'doc', id: 'doc_1', label: 'Contrato.gdoc' },
+      subtasks: [],
+    },
+  ];
+  const { parentTask } = indentTaskIntoPrevious(richTasks, richTasks, 'c1');
+  const sub = parentTask?.subtasks?.[0];
+  assert.ok(sub);
+  assert.equal(sub.details, 'Revisar cláusula 4');
+  assert.equal(sub.date, '2026-12-15T12:00:00.000Z');
+  assert.equal(sub.time, '14:30');
+  assert.equal(sub.starred, true);
+  assert.equal(sub.recurrence, 'weekly');
+  assert.deepEqual(sub.linkedSource, { type: 'doc', id: 'doc_1', label: 'Contrato.gdoc' });
+});
+

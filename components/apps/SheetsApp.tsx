@@ -9,7 +9,8 @@ import {
   User, Link2, ExternalLink, WrapText, Grid, EyeOff, Eye, ArrowLeftRight, Globe, Send, RotateCcw, CloudUpload
 } from 'lucide-react';
 import { GoogleIcons } from '../GoogleIcons';
-import { bridge, DriveItem, Permission } from '../../utils/GASBridge';
+import { bridge, Permission } from '../../utils/GASBridge';
+import type { EnrichedDriveItem } from '../../utils/driveLogic';
 import { encodeBase64Utf8, escapeHtml, sanitizeSafeUrl } from '../../utils/sanitize';
 import { fastClone } from '../../utils/perfUtils';
 import {
@@ -179,6 +180,49 @@ function createBlankSpreadsheet(id: string, title = 'Planilha sem título'): Spr
   };
 }
 
+function parseRemoteSpreadsheetDoc(
+  id: string,
+  title: string,
+  rawData: string,
+  starred = false
+): SpreadsheetDocument | null {
+  try {
+    const parsedRemote = JSON.parse(rawData) as {
+      sheetName?: string;
+      grid?: Record<string, string>;
+      tabs?: Array<{ sheetId?: number; name: string; grid: Record<string, string> }>;
+    };
+    if (
+      !parsedRemote ||
+      (!Array.isArray(parsedRemote.tabs) && !(parsedRemote.grid && typeof parsedRemote.grid === 'object'))
+    ) {
+      return null;
+    }
+    const nextDoc = createBlankSpreadsheet(id, title || 'Planilha Google');
+    nextDoc.starred = Boolean(starred);
+    const baseTemplate = nextDoc.sheets[0];
+    const remoteTabs =
+      Array.isArray(parsedRemote.tabs) && parsedRemote.tabs.length > 0
+        ? parsedRemote.tabs
+        : [{ sheetId: 0, name: parsedRemote.sheetName || baseTemplate.name, grid: parsedRemote.grid || {} }];
+    nextDoc.sheets = remoteTabs.map((t, idx) => {
+      const cells: Record<string, SheetCell> = {};
+      for (const [cellId, rawVal] of Object.entries(t.grid || {})) {
+        cells[cellId] = { raw: String(rawVal) };
+      }
+      return {
+        ...baseTemplate,
+        id: `sheet_remote_${t.sheetId ?? idx}`,
+        name: t.name || `Página${idx + 1}`,
+        cells,
+      };
+    });
+    return nextDoc;
+  } catch {
+    return null;
+  }
+}
+
 export default function SheetsApp({
   onClose,
   data,
@@ -216,7 +260,7 @@ export default function SheetsApp({
   });
 
   const [activeSheetId, setActiveSheetId] = useState<string>(() => doc.sheets[0]?.id || 'tab_1');
-  const [driveSheets, setDriveSheets] = useState<DriveItem[]>([]);
+  const [driveSheets, setDriveSheets] = useState<EnrichedDriveItem[]>([]);
   const [saveState, setSaveState] = useState<'saved' | 'saving'>('saved');
   const [syncingCloud, setSyncingCloud] = useState<boolean>(false);
 
@@ -318,6 +362,7 @@ export default function SheetsApp({
   const csvInputRef = useRef<HTMLInputElement>(null);
   const topBarRef = useRef<HTMLDivElement>(null);
   const gridContainerRef = useRef<HTMLDivElement>(null);
+  const switchReqIdRef = useRef<number>(0);
 
   const activeSheet = useMemo(
     () => doc.sheets.find((s) => s.id === activeSheetId) || doc.sheets[0],
@@ -347,30 +392,12 @@ export default function SheetsApp({
         try {
           const remoteRes = await bridge.getFileContent(data.id);
           if (!cancelled && remoteRes.success && remoteRes.data) {
-            const parsedRemote = JSON.parse(remoteRes.data) as {
-              sheetName?: string;
-              grid?: Record<string, string>;
-              tabs?: Array<{ sheetId?: number; name: string; grid: Record<string, string> }>;
-            };
-            if (parsedRemote && (Array.isArray(parsedRemote.tabs) || (parsedRemote.grid && typeof parsedRemote.grid === 'object'))) {
-              const nextDoc = createBlankSpreadsheet(data.id, data.name || 'Planilha Google');
-              const baseTemplate = nextDoc.sheets[0];
-              const remoteTabs =
-                Array.isArray(parsedRemote.tabs) && parsedRemote.tabs.length > 0
-                  ? parsedRemote.tabs
-                  : [{ sheetId: 0, name: parsedRemote.sheetName || baseTemplate.name, grid: parsedRemote.grid || {} }];
-              nextDoc.sheets = remoteTabs.map((t, idx) => {
-                const cells: Record<string, SheetCell> = {};
-                for (const [cellId, rawVal] of Object.entries(t.grid || {})) {
-                  cells[cellId] = { raw: String(rawVal) };
-                }
-                return {
-                  ...baseTemplate,
-                  id: `sheet_remote_${t.sheetId ?? idx}`,
-                  name: t.name || `Página${idx + 1}`,
-                  cells,
-                };
-              });
+            const nextDoc = parseRemoteSpreadsheetDoc(
+              data.id,
+              data.name || 'Planilha Google',
+              remoteRes.data
+            );
+            if (nextDoc) {
               setDoc(nextDoc);
               setActiveSheetId(nextDoc.sheets[0].id);
               setUndoStack([]);
@@ -1135,7 +1162,8 @@ export default function SheetsApp({
     notify(`${count} célula(s) atualizada(s).`);
   };
 
-  const handleSwitchSpreadsheet = (item: DriveItem) => {
+  const handleSwitchSpreadsheet = async (item: EnrichedDriveItem) => {
+    const reqId = ++switchReqIdRef.current;
     if (saveTimerRef.current) {
       clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
@@ -1145,7 +1173,56 @@ export default function SheetsApp({
     setEditingCellId(null);
     setContextMenu(null);
     setTabMenuId(null);
+    setGeneralAccess(item.generalAccess === 'anyone_with_link' ? 'anyone_with_link' : 'restricted');
+    setGeneralAccessRole(item.generalRole || 'viewer');
+
     const saved = localStorage.getItem(`workspace_sheet_doc_v2_${item.id}`);
+    if (bridge.isRemoteDriveFile(item.id) && !saved) {
+      try {
+        const remoteRes = await bridge.getFileContent(item.id);
+        if (switchReqIdRef.current !== reqId) return;
+        if (remoteRes.success && remoteRes.data) {
+          const remoteDoc = parseRemoteSpreadsheetDoc(
+            item.id,
+            item.name,
+            remoteRes.data,
+            Boolean(item.isStarred)
+          );
+          if (remoteDoc) {
+            setDoc(remoteDoc);
+            setActiveSheetId(remoteDoc.sheets[0].id);
+            return;
+          }
+        }
+      } catch {
+        // Fallback to blank/local cache when offline
+      }
+    }
+
+    if (bridge.isRemoteDriveFile(item.id) && saved) {
+      // Refresh remote content in case there is no newer local cache or remote has real tabs
+      try {
+        const remoteRes = await bridge.getFileContent(item.id);
+        if (switchReqIdRef.current !== reqId) return;
+        if (remoteRes.success && remoteRes.data) {
+          const remoteDoc = parseRemoteSpreadsheetDoc(
+            item.id,
+            item.name,
+            remoteRes.data,
+            Boolean(item.isStarred)
+          );
+          if (remoteDoc) {
+            setDoc(remoteDoc);
+            setActiveSheetId(remoteDoc.sheets[0].id);
+            return;
+          }
+        }
+      } catch {
+        // Fallback to local cache below when offline
+      }
+    }
+
+    if (switchReqIdRef.current !== reqId) return;
     if (saved) {
       try {
         const parsed = JSON.parse(saved);
@@ -1159,8 +1236,38 @@ export default function SheetsApp({
       }
     }
     const nextDoc = createBlankSpreadsheet(item.id, item.name);
+    nextDoc.starred = Boolean(item.isStarred);
     setDoc(nextDoc);
     setActiveSheetId(nextDoc.sheets[0].id);
+  };
+
+  const handleCommitSheetTitle = async () => {
+    const clean = doc.title.trim() || 'Planilha sem título';
+    if (clean !== doc.title) {
+      setDoc((prev) => ({ ...prev, title: clean }));
+    }
+    try {
+      const ok = await bridge.renameDriveItem(doc.id, clean);
+      if (ok) {
+        await loadDriveSheets();
+        notify(`Planilha renomeada para "${clean}"`);
+      }
+    } catch {
+      notify('Não foi possível renomear a planilha no Drive.');
+    }
+  };
+
+  const handleToggleSheetStar = async () => {
+    const next = !doc.starred;
+    try {
+      const ok = await bridge.setStarredDriveItem(doc.id, next);
+      if (!ok) return;
+      setDoc((prev) => ({ ...prev, starred: next }));
+      await loadDriveSheets();
+      notify(next ? 'Adicionado aos favoritos no Drive' : 'Removido dos favoritos');
+    } catch {
+      notify('Não foi possível atualizar favorito no Drive.');
+    }
   };
 
   const handleCreateNewSpreadsheet = async () => {
@@ -1540,6 +1647,13 @@ export default function SheetsApp({
                 type="text"
                 value={doc.title}
                 onChange={(e) => setDoc((prev) => ({ ...prev, title: e.target.value }))}
+                onBlur={() => void handleCommitSheetTitle()}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    (e.target as HTMLInputElement).blur();
+                  }
+                }}
                 className={`font-semibold text-sm sm:text-base px-1.5 py-0.5 rounded border border-transparent focus:border-[#0F9D58] outline-none bg-transparent truncate min-w-0 flex-1 max-w-[230px] ${
                   isDarkMode ? 'text-white hover:border-white/20' : 'text-gray-900 hover:border-gray-300'
                 }`}
@@ -1547,7 +1661,7 @@ export default function SheetsApp({
               />
 
               <button
-                onClick={() => setDoc((prev) => ({ ...prev, starred: !prev.starred }))}
+                onClick={() => void handleToggleSheetStar()}
                 title={doc.starred ? 'Com estrela' : 'Adicionar estrela'}
                 aria-label={doc.starred ? 'Remover estrela' : 'Adicionar estrela'}
                 className={`p-1.5 rounded hover:bg-black/5 shrink-0 ${
@@ -2996,7 +3110,8 @@ export default function SheetsApp({
                           setSelectionEnd({ r, c: 8 });
                           setContextMenu({ x: e.clientX, y: e.clientY, r, c: 0 });
                         }}
-                        className={`sticky left-0 z-20 border text-center font-medium text-[11px] cursor-pointer ${
+                        style={isFrozenRow ? { top: (r + 1) * 28 } : undefined}
+                        className={`sticky left-0 ${isFrozenRow ? 'top-0 z-30' : 'z-20'} border text-center font-medium text-[11px] cursor-pointer ${
                           isRowSelected
                             ? isDarkMode
                               ? 'bg-[#0F9D58]/30 text-emerald-300 border-white/20'
@@ -3103,8 +3218,9 @@ export default function SheetsApp({
                               setEditingCellId(cellId);
                             }}
                             style={{
+                              top: isFrozenRow ? (r + 1) * 28 : undefined,
                               backgroundColor:
-                                isInSelection && !isPrimaryActive && !style.fillColor && !condStyle?.fillColor
+                                isInSelection && !isPrimaryActive && !style.fillColor && !condStyle?.fillColor && !isFrozenRow
                                   ? isDarkMode
                                     ? 'rgba(15, 157, 88, 0.16)'
                                     : 'rgba(15, 157, 88, 0.10)'
@@ -3132,7 +3248,7 @@ export default function SheetsApp({
                                   ? 'border border-white/10'
                                   : 'border border-gray-200'
                                 : ''
-                            } ${isFrozenRow ? 'border-b-2 border-b-[#0F9D58]/50' : ''} ${
+                            } ${isFrozenRow ? 'sticky top-0 z-10 border-b-2 border-b-[#0F9D58]/50' : ''} ${
                               isPrimaryActive
                                 ? 'outline outline-2 outline-[#0F9D58] z-10'
                                 : isInSelection
@@ -5134,16 +5250,18 @@ export default function SheetsApp({
                     value={generalAccess}
                     onChange={async (e) => {
                       const next = e.target.value as 'restricted' | 'anyone_with_link';
-                      setGeneralAccess(next);
-                      await bridge.updateDriveItemMeta(doc.id, {
-                        generalAccess: next,
-                        generalRole: generalAccessRole,
-                      });
-                      notify(
-                        next === 'anyone_with_link'
-                          ? 'Qualquer pessoa com o link pode acessar.'
-                          : 'Acesso alterado para Restrito.'
-                      );
+                      try {
+                        const ok = await bridge.setDriveGeneralAccess(doc.id, next, generalAccessRole);
+                        if (!ok) return;
+                        setGeneralAccess(next);
+                        notify(
+                          next === 'anyone_with_link'
+                            ? 'Qualquer pessoa com o link pode acessar.'
+                            : 'Acesso alterado para Restrito.'
+                        );
+                      } catch {
+                        notify('Não foi possível atualizar o acesso geral no Drive.');
+                      }
                     }}
                     aria-label="Nível de acesso geral"
                     className={`px-2 py-1 rounded-lg border font-semibold outline-none ${
@@ -5160,14 +5278,16 @@ export default function SheetsApp({
                     value={generalAccessRole}
                     onChange={async (e) => {
                       const nextRole = e.target.value as 'viewer' | 'commenter' | 'editor';
-                      setGeneralAccessRole(nextRole);
-                      await bridge.updateDriveItemMeta(doc.id, {
-                        generalAccess: 'anyone_with_link',
-                        generalRole: nextRole,
-                      });
-                      const roleLabel =
-                        nextRole === 'editor' ? 'Editor' : nextRole === 'commenter' ? 'Comentador' : 'Leitor';
-                      notify(`Link público atualizado para ${roleLabel}.`);
+                      try {
+                        const ok = await bridge.setDriveGeneralAccess(doc.id, 'anyone_with_link', nextRole);
+                        if (!ok) return;
+                        setGeneralAccessRole(nextRole);
+                        const roleLabel =
+                          nextRole === 'editor' ? 'Editor' : nextRole === 'commenter' ? 'Comentador' : 'Leitor';
+                        notify(`Link público atualizado para ${roleLabel}.`);
+                      } catch {
+                        notify('Não foi possível atualizar a permissão no Drive.');
+                      }
                     }}
                     aria-label="Permissão do acesso geral"
                     className={`px-2 py-1 rounded-lg border outline-none ${
