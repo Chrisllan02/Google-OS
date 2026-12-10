@@ -50,6 +50,12 @@ import {
   fetchPersistentGoogleTokens,
   startServerGoogleOAuthPopup,
 } from './serverOAuth';
+import { hasActiveByokGoogleClientId, loadByokGoogleOAuthConfig } from './byokConfig';
+import { requestByokGoogleAccessToken, revokeByokGoogleToken } from './googleGisOAuth';
+
+export type GoogleSignInUserLike = Pick<User, 'uid' | 'email' | 'displayName' | 'photoURL'> & {
+  providerData?: User['providerData'];
+};
 
 const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
@@ -526,11 +532,83 @@ export function hasWorkspaceAccessToken(accountId?: string): boolean {
   return Boolean(getWorkspaceAccessToken(accountId));
 }
 
+async function connectWithByokGoogleClientId(options?: {
+  loginHint?: string;
+  forceAccountPicker?: boolean;
+  forceConsent?: boolean;
+}): Promise<{ user: GoogleSignInUserLike; accessToken: string | null; account: ConnectedAccountRecord | null }> {
+  const byokCfg = loadByokGoogleOAuthConfig();
+  const prompt: '' | 'select_account' | 'consent' | 'select_account consent' =
+    options?.forceAccountPicker && options?.forceConsent
+      ? 'select_account consent'
+      : options?.forceConsent
+        ? 'consent'
+        : options?.forceAccountPicker
+          ? 'select_account'
+          : options?.loginHint
+            ? ''
+            : 'select_account';
+
+  const authRes = await requestByokGoogleAccessToken({
+    clientId: byokCfg.clientId,
+    scopes: WORKSPACE_SCOPES,
+    loginHint: options?.loginHint,
+    prompt,
+  });
+
+  const accountId = normalizeAccountId(authRes.email);
+  const now = Date.now();
+  const ttlMs = Math.max(5 * 60_000, Math.min(WORKSPACE_TOKEN_TTL_MS, (authRes.expiresIn || 3300) * 1000 - 60_000));
+  accountTokenMap.set(accountId, {
+    token: authRes.accessToken,
+    issuedAt: now,
+    expiresAt: now + ttlMs,
+  });
+  if (!primaryAccountId) primaryAccountId = accountId;
+  notifyTokenExpiry(false);
+  scheduleNextSilentRefresh();
+
+  const updated = upsertAccountRecord(loadStoredAccounts(), {
+    provider: 'google',
+    identifier: authRes.email,
+    email: authRes.email,
+    name: authRes.name || authRes.email.split('@')[0] || 'Usuário',
+    avatar: authRes.avatar,
+    externalId: `byok:${accountId}`,
+    capabilities: [...DEFAULT_GOOGLE_CAPABILITIES],
+    status: 'connected',
+  });
+  saveStoredAccounts(updated);
+  const savedAccount = updated.find((a) => a.id === accountId) || null;
+  notifyAccountsChanged();
+
+  const userLike: GoogleSignInUserLike = {
+    uid: auth.currentUser?.uid || `byok:${accountId}`,
+    email: authRes.email,
+    displayName: authRes.name,
+    photoURL: authRes.avatar ?? null,
+    providerData: auth.currentUser?.providerData ?? [],
+  };
+
+  return { user: userLike, accessToken: authRes.accessToken, account: savedAccount };
+}
+
 export async function signInWithGoogle(options?: {
   loginHint?: string;
   forceAccountPicker?: boolean;
   forceConsent?: boolean;
-}): Promise<{ user: User; accessToken: string | null; account: ConnectedAccountRecord | null }> {
+}): Promise<{ user: GoogleSignInUserLike; accessToken: string | null; account: ConnectedAccountRecord | null }> {
+  if (hasActiveByokGoogleClientId()) {
+    try {
+      isSigningIn = true;
+      return await connectWithByokGoogleClientId({
+        ...options,
+        forceAccountPicker: options?.forceAccountPicker ?? true,
+      });
+    } finally {
+      isSigningIn = false;
+    }
+  }
   try {
     isSigningIn = true;
     const provider = buildGoogleProvider(options);
@@ -591,10 +669,23 @@ export async function addGoogleAccountWithPopup(
   loginHint?: string,
   options?: { forceConsent?: boolean },
 ): Promise<{
-  user: User;
+  user: GoogleSignInUserLike;
   accessToken: string | null;
   account: ConnectedAccountRecord | null;
 }> {
+  if (hasActiveByokGoogleClientId()) {
+    try {
+      isSigningIn = true;
+      return await connectWithByokGoogleClientId({
+        loginHint,
+        forceAccountPicker: !loginHint,
+        forceConsent: options?.forceConsent,
+      });
+    } finally {
+      isSigningIn = false;
+    }
+  }
+
   // If no primary Firebase user is signed in yet, establish the primary session directly.
   if (!auth.currentUser) {
     return signInWithGoogle({
@@ -723,6 +814,10 @@ export async function addGoogleAccountWithPopup(
 
 export function removeConnectedAccountSession(accountId: string): ConnectedAccountRecord[] {
   const norm = normalizeAccountId(accountId);
+  const existingToken = accountTokenMap.get(norm)?.token;
+  if (existingToken && hasActiveByokGoogleClientId()) {
+    revokeByokGoogleToken(existingToken);
+  }
   accountTokenMap.delete(norm);
   if (primaryAccountId === norm) {
     primaryAccountId = accountTokenMap.keys().next().value ?? null;
@@ -774,11 +869,18 @@ export async function signOutGoogle(): Promise<void> {
     clearTimeout(silentRefreshTimer);
     silentRefreshTimer = null;
   }
+  if (hasActiveByokGoogleClientId()) {
+    for (const entry of accountTokenMap.values()) {
+      revokeByokGoogleToken(entry.token);
+    }
+  }
   accountTokenMap.clear();
   primaryAccountId = null;
   notifyTokenExpiry(false);
   notifyAccountsChanged();
-  await signOut(auth);
+  if (auth.currentUser) {
+    await signOut(auth);
+  }
 }
 
 export function subscribeAuth(cb: (user: User | null, accessToken: string | null) => void): () => void {

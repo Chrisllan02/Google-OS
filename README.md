@@ -58,11 +58,11 @@ O comando `npm run dev` dentro de `desktop/` abre o app apontando para `http://l
 |--------|-----------|-----------|
 | Frontend | React 19 + TypeScript + Vite | Interface modular, widgets redimensionáveis e PWA (`vite-plugin-pwa`) |
 | Estilo | Tailwind CSS v4 (`@tailwindcss/vite`) | Glassmorfismo e alternância entre tema claro e escuro |
-| Multi-conta Google | Google Identity Services + OAuth + REST APIs | Central unificada de Gmail, Agenda, Chat, Drive, Docs, Sheets, Slides, Forms e Tarefas |
+| Multi-conta Google | Google Identity Services + OAuth + REST APIs | Central unificada de Gmail, Agenda, Chat, Drive, Docs, Sheets, Slides, Forms e Tarefas (suporta Chave Própria BYOK em Configurações > Chaves, IA e Offline) |
 | Auth & Sync Cloud | Firebase Spark (plano gratuito) | Autenticação Google e preferências isoladas por usuário |
 | Cache Local | IndexedDB + `localStorage` | Corpos de e-mail completos e arquivos offline sem custo de armazenamento remoto |
 | Banco Remoto (opcional) | Neon PostgreSQL Free (0,5 GB) + Drizzle ORM | Armazena apenas metadados leves de e-mail (preview até 300 chars, `bodyLoaded: false`) e tokens OAuth criptografados (AES-256-GCM) |
-| IA | Gemini via `/api/gemini` ou Ollama / LM Studio local | Chat, busca e redação na nuvem (chave no servidor) ou 100% offline em loopback (`localhost`) |
+| IA | Sua Chave Gemini (AI Studio BYOK), Ollama / LM Studio local ou `/api/gemini` | Chamadas diretas com a chave própria do cliente (zero custo de servidor), IA 100% local em `localhost` ou nuvem via servidor |
 | Background | OGL (WebGL) | Aurora animada |
 | Vídeo | PeerJS + Electron Desktop (`desktop/`) | Chamadas Google Meet P2P e janela desktop dedicada |
 

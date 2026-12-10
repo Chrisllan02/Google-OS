@@ -421,10 +421,13 @@ export default function App() {
       setShowProfileMenu(false);
     } catch (err) {
       const code = (err as { code?: string })?.code || '';
+      const message = err instanceof Error ? err.message : '';
       if (code === 'auth/popup-blocked') {
         addToast('O navegador bloqueou a janela de login do Google. Libere pop-ups e clique em Conectar novamente.');
       } else if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
         addToast('Login do Google cancelado. Clique em Conectar quando quiser sincronizar o Gmail ao vivo.');
+      } else if (message) {
+        addToast(message);
       } else {
         addToast('Não foi possível conectar sua conta Google agora. Tente novamente.');
       }
@@ -542,10 +545,22 @@ export default function App() {
       setAuthBusy(true);
       try {
           const res = await bridge.addGoogleAccount(loginHint);
+          if (!cloudUser && res.account?.email) {
+              const displayName = res.account.name || res.account.email.split('@')[0] || 'Usuário';
+              setCloudUser({
+                  uid: res.account.externalId || `byok:${res.account.id}`,
+                  name: displayName,
+                  email: res.account.email,
+                  avatar: resolvePreferredAvatar([res.account.avatar], displayName),
+              });
+              setProfileAvatarFailed(false);
+          }
           const fresh = await bridge.syncAllConnectedChannels();
           setData(fresh);
           setConnectedAccounts(bridge.getConnectedAccounts({ provider: 'google' }));
-          setHasWorkspaceToken(hasWorkspaceAccessToken());
+          const tokenNow = hasWorkspaceAccessToken();
+          setHasWorkspaceToken(tokenNow);
+          if (tokenNow) setWorkspaceTokenExpired(false);
           addToast(
               res.account?.email
                   ? `Conta ${res.account.email} adicionada e sincronizada.`

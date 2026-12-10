@@ -61,3 +61,26 @@ test('buildLocalAIRequest builds Ollama and OpenAI-compatible payloads and extra
     'Tudo certo!',
   );
 });
+
+test('parseAIConfig supports BYOK mode with validated model and persistence preference', () => {
+  const parsed = parseAIConfig(
+    JSON.stringify({
+      mode: 'byok',
+      byokModel: 'gemini-2.5-pro',
+      byokPersistKey: false,
+    }),
+  );
+  assert.equal(parsed.mode, 'byok');
+  assert.equal(parsed.byokModel, 'gemini-2.5-pro');
+  assert.equal(parsed.byokPersistKey, false);
+
+  const invalidModel = parseAIConfig(
+    JSON.stringify({
+      mode: 'byok',
+      byokModel: '../evil/path?x=1',
+    }),
+  );
+  assert.equal(invalidModel.mode, 'byok');
+  assert.equal(invalidModel.byokModel, DEFAULT_AI_CONFIG.byokModel);
+  assert.equal(invalidModel.byokPersistKey, true);
+});

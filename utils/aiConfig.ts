@@ -1,4 +1,4 @@
-export type AIProviderMode = 'cloud' | 'local';
+export type AIProviderMode = 'byok' | 'cloud' | 'local';
 export type LocalAIEngine = 'ollama' | 'openai-compatible';
 
 export interface LocalAIConfig {
@@ -6,15 +6,26 @@ export interface LocalAIConfig {
   engine: LocalAIEngine;
   endpoint: string;
   model: string;
+  byokModel?: string;
+  byokPersistKey?: boolean;
 }
 
 export const AI_CONFIG_STORAGE_KEY = 'workspace_ai_provider_config_v1';
+export const DEFAULT_BYOK_GEMINI_MODEL = 'gemini-2.5-flash';
+
+export const BYOK_GEMINI_MODELS: Array<{ id: string; label: string; hint: string }> = [
+  { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash', hint: 'Rápido e gratuito na cota do AI Studio' },
+  { id: 'gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash Lite', hint: 'Mais leve e maior limite diário' },
+  { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro', hint: 'Raciocínio avançado para análises longas' },
+];
 
 export const DEFAULT_AI_CONFIG: LocalAIConfig = {
   mode: 'cloud',
   engine: 'ollama',
   endpoint: 'http://localhost:11434',
   model: 'llama3.2',
+  byokModel: DEFAULT_BYOK_GEMINI_MODEL,
+  byokPersistKey: true,
 };
 
 export const LOCAL_AI_PRESETS: Array<{
@@ -69,11 +80,20 @@ export function validateLocalEndpoint(rawUrl: string): { valid: boolean; normali
   }
 }
 
+const SAFE_BYOK_MODEL_REGEX = /^[a-zA-Z0-9._-]{3,64}$/;
+
+export function normalizeByokModel(raw: unknown): string {
+  if (typeof raw !== 'string') return DEFAULT_BYOK_GEMINI_MODEL;
+  const trimmed = raw.trim();
+  return SAFE_BYOK_MODEL_REGEX.test(trimmed) ? trimmed : DEFAULT_BYOK_GEMINI_MODEL;
+}
+
 export function parseAIConfig(raw: string | null): LocalAIConfig {
   if (!raw) return { ...DEFAULT_AI_CONFIG };
   try {
     const parsed = JSON.parse(raw) as Partial<LocalAIConfig>;
-    const mode: AIProviderMode = parsed.mode === 'local' ? 'local' : 'cloud';
+    const mode: AIProviderMode =
+      parsed.mode === 'local' ? 'local' : parsed.mode === 'byok' ? 'byok' : 'cloud';
     const engine: LocalAIEngine = parsed.engine === 'openai-compatible' ? 'openai-compatible' : 'ollama';
     const endpointCheck = validateLocalEndpoint(parsed.endpoint || DEFAULT_AI_CONFIG.endpoint);
     const model =
@@ -85,6 +105,8 @@ export function parseAIConfig(raw: string | null): LocalAIConfig {
       engine,
       endpoint: endpointCheck.valid ? endpointCheck.normalized : DEFAULT_AI_CONFIG.endpoint,
       model,
+      byokModel: normalizeByokModel(parsed.byokModel),
+      byokPersistKey: parsed.byokPersistKey !== false,
     };
   } catch {
     return { ...DEFAULT_AI_CONFIG };
@@ -103,10 +125,12 @@ export function loadAIConfig(): LocalAIConfig {
 export function saveAIConfig(config: LocalAIConfig): LocalAIConfig {
   const endpointCheck = validateLocalEndpoint(config.endpoint);
   const sanitized: LocalAIConfig = {
-    mode: config.mode === 'local' ? 'local' : 'cloud',
+    mode: config.mode === 'local' ? 'local' : config.mode === 'byok' ? 'byok' : 'cloud',
     engine: config.engine === 'openai-compatible' ? 'openai-compatible' : 'ollama',
     endpoint: endpointCheck.valid ? endpointCheck.normalized : DEFAULT_AI_CONFIG.endpoint,
     model: (config.model || DEFAULT_AI_CONFIG.model).trim().slice(0, 80) || DEFAULT_AI_CONFIG.model,
+    byokModel: normalizeByokModel(config.byokModel),
+    byokPersistKey: config.byokPersistKey !== false,
   };
   if (typeof window !== 'undefined') {
     try {

@@ -21,7 +21,7 @@ import {
 import { GoogleIcons, GeminiLogo } from '../GoogleIcons';
 import { bridge, type CalendarEvent, type DriveItem, type NoteItem, type TaskItem } from '../../utils/GASBridge';
 import { askGemini, GeminiUnavailableError } from '../../utils/gemini';
-import { loadAIConfig } from '../../utils/aiConfig';
+import { loadAIConfig, type AIProviderMode } from '../../utils/aiConfig';
 import {
   SEARCH_HISTORY_KEY,
   filterWorkspaceSearchResults,
@@ -119,7 +119,7 @@ export default function SearchApp({
 
   const [isSummarizingWorkspace, setIsSummarizingWorkspace] = useState(false);
   const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
-  const [responseIsLocal, setResponseIsLocal] = useState<boolean>(() => loadAIConfig().mode === 'local');
+  const [responseAiMode, setResponseAiMode] = useState<AIProviderMode>(() => loadAIConfig().mode);
 
   const debounceTimeout = useRef<ReturnType<typeof setTimeout> | null>(null);
   const searchSeqRef = useRef(0);
@@ -384,8 +384,8 @@ export default function SearchApp({
     const target = (overrideQuery ?? localQuery).trim();
     if (!target) return;
     recordSearchQuery(target);
-    const localMode = loadAIConfig().mode === 'local';
-    setResponseIsLocal(localMode);
+    const activeAiMode = loadAIConfig().mode;
+    setResponseAiMode(activeAiMode);
     setIsGenerating(true);
     setAiResponse(null);
     setGroundingSources([]);
@@ -1084,7 +1084,11 @@ export default function SearchApp({
                   <div className="flex items-center gap-2 mb-3">
                     <GeminiLogo className="w-5 h-5" />
                     <span className="text-sm font-semibold">
-                      {responseIsLocal ? 'Resposta Gerada · IA Local' : 'Resposta Gerada · Gemini Grounding'}
+                      {responseAiMode === 'local'
+                        ? 'Resposta Gerada · IA Local'
+                        : responseAiMode === 'byok'
+                          ? 'Resposta Gerada · Sua Chave Gemini'
+                          : 'Resposta Gerada · Gemini Grounding'}
                     </span>
                   </div>
                   <div className="leading-relaxed text-sm whitespace-pre-wrap">{aiResponse}</div>

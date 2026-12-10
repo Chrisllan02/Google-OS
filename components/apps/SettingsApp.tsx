@@ -36,6 +36,10 @@ import {
   Server,
   CheckCircle2,
   AlertCircle,
+  Copy,
+  Upload,
+  Eye,
+  Sparkles,
 } from 'lucide-react';
 import {
   AppOpenPayload,
@@ -64,10 +68,24 @@ import {
   saveAIConfig,
   validateLocalEndpoint,
   LOCAL_AI_PRESETS,
+  BYOK_GEMINI_MODELS,
+  DEFAULT_BYOK_GEMINI_MODEL,
   type LocalAIConfig,
   type LocalAIEngine,
 } from '../../utils/aiConfig';
-import { testLocalAIConnection } from '../../utils/gemini';
+import { testByokGeminiKey, testLocalAIConnection } from '../../utils/gemini';
+import {
+  clearByokGeminiKey,
+  clearByokGoogleOAuthConfig,
+  loadByokGeminiKey,
+  loadByokGoogleOAuthConfig,
+  maskApiKey,
+  parseGoogleOAuthCredentialsJson,
+  saveByokGeminiKey,
+  saveByokGoogleOAuthConfig,
+  validateGeminiApiKey,
+  type ByokGoogleOAuthConfig,
+} from '../../utils/byokConfig';
 import { GoogleSignInButton } from '../GoogleSignInButton';
 import { PWAInstallButton } from '../PWAStatusBar';
 import { useOnlineStatus } from '../../hooks/usePWAInstall';
@@ -117,6 +135,27 @@ export default function SettingsApp({
   const [aiTestBusy, setAiTestBusy] = useState<boolean>(false);
   const [aiTestResult, setAiTestResult] = useState<{ ok: boolean; message: string } | null>(null);
 
+  // BYOK (Chave Própria do Cliente: Google OAuth + Gemini AI Studio)
+  const [byokOAuth, setByokOAuth] = useState<ByokGoogleOAuthConfig>(() => loadByokGoogleOAuthConfig());
+  const [byokOAuthInput, setByokOAuthInput] = useState<string>(() => loadByokGoogleOAuthConfig().clientId || '');
+  const [byokOAuthError, setByokOAuthError] = useState<string>('');
+  const [byokOAuthWarnings, setByokOAuthWarnings] = useState<string[]>([]);
+  const [byokOAuthDragOver, setByokOAuthDragOver] = useState<boolean>(false);
+  const [showByokGuide, setShowByokGuide] = useState<boolean>(() => !loadByokGoogleOAuthConfig().enabled);
+  const oauthFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const initialByokGemini = useMemo(() => loadByokGeminiKey(), []);
+  const [byokGeminiKeyInput, setByokGeminiKeyInput] = useState<string>('');
+  const [savedByokGeminiMask, setSavedByokGeminiMask] = useState<string>(() =>
+    initialByokGemini.key ? maskApiKey(initialByokGemini.key) : '',
+  );
+  const [showByokGeminiKey, setShowByokGeminiKey] = useState<boolean>(false);
+  const [byokGeminiKeyError, setByokGeminiKeyError] = useState<string>('');
+  const [byokTestBusy, setByokTestBusy] = useState<boolean>(false);
+  const [byokTestResult, setByokTestResult] = useState<{ ok: boolean; message: string } | null>(null);
+
+  const currentOrigin = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:5173';
+
   const [settings, setSettings] = useState<WorkspaceUserSettings>(() => {
     const base = parseUserSettings(localStorage.getItem(WORKSPACE_SETTINGS_KEY));
     if (data?.user?.name && (base.displayName === 'Usuário' || !base.displayName)) {
@@ -157,8 +196,107 @@ export default function SettingsApp({
     if (showToast) showToast(msg);
   };
 
+  const handleCopyOrigin = async () => {
+    try {
+      await navigator.clipboard.writeText(currentOrigin);
+      toast(`Origem copiada: ${currentOrigin}`);
+    } catch {
+      toast(`Copie manualmente: ${currentOrigin}`);
+    }
+  };
+
+  const applyParsedOAuthCredential = (rawText: string, autoSave = false) => {
+    const parsed = parseGoogleOAuthCredentialsJson(rawText, currentOrigin);
+    if (!parsed.valid || !parsed.clientId) {
+      setByokOAuthError(parsed.error || 'Credencial OAuth do Google inválida.');
+      setByokOAuthWarnings([]);
+      return;
+    }
+    setByokOAuthError('');
+    setByokOAuthWarnings(parsed.warnings);
+    setByokOAuthInput(parsed.clientId);
+    if (autoSave) {
+      const saved = saveByokGoogleOAuthConfig({
+        enabled: true,
+        clientId: parsed.clientId,
+        projectId: parsed.projectId,
+        credentialType: parsed.credentialType || 'manual',
+        javascriptOrigins: parsed.javascriptOrigins,
+      });
+      setByokOAuth(saved);
+      setShowByokGuide(false);
+      toast('Sua chave própria do Google foi ativada neste navegador.');
+    }
+  };
+
+  const handleImportOAuthJsonFile = async (file: File | null | undefined) => {
+    if (!file) return;
+    if (file.size > 64 * 1024) {
+      setByokOAuthError('O arquivo JSON é muito grande (limite de 64 KB). Selecione o client_secret_*.json do Google Cloud.');
+      return;
+    }
+    try {
+      const text = await file.text();
+      applyParsedOAuthCredential(text, true);
+    } catch {
+      setByokOAuthError('Não foi possível ler o arquivo selecionado.');
+    } finally {
+      if (oauthFileInputRef.current) oauthFileInputRef.current.value = '';
+    }
+  };
+
+  const handleSaveByokOAuth = (e?: React.FormEvent) => {
+    e?.preventDefault();
+    applyParsedOAuthCredential(byokOAuthInput, true);
+  };
+
+  const handleClearByokOAuth = () => {
+    clearByokGoogleOAuthConfig();
+    setByokOAuth({ enabled: false, clientId: '', credentialType: 'manual' });
+    setByokOAuthInput('');
+    setByokOAuthError('');
+    setByokOAuthWarnings([]);
+    setShowByokGuide(true);
+    toast('Chave própria do Google removida. Login voltou ao modo padrão.');
+  };
+
   const handleSaveAIConfig = (e?: React.FormEvent) => {
     e?.preventDefault();
+    if (aiConfig.mode === 'byok') {
+      const persistOnDevice = aiConfig.byokPersistKey !== false;
+      const typedKey = byokGeminiKeyInput.trim();
+      const existingKey = loadByokGeminiKey().key;
+      const keyToStore = typedKey || existingKey;
+      if (!keyToStore) {
+        setByokGeminiKeyError('Cole sua chave do Google AI Studio (começa com AIza) para ativar este modo.');
+        setByokTestResult(null);
+        return;
+      }
+      const check = validateGeminiApiKey(keyToStore);
+      if (!check.valid) {
+        setByokGeminiKeyError(check.error || 'Chave Gemini inválida.');
+        setByokTestResult(null);
+        return;
+      }
+      saveByokGeminiKey(check.normalized, persistOnDevice);
+      setSavedByokGeminiMask(maskApiKey(check.normalized));
+      setByokGeminiKeyInput('');
+      setByokGeminiKeyError('');
+      setAiEndpointError('');
+      const saved = saveAIConfig({
+        ...aiConfig,
+        mode: 'byok',
+        byokModel: aiConfig.byokModel || DEFAULT_BYOK_GEMINI_MODEL,
+        byokPersistKey: persistOnDevice,
+      });
+      setAiConfig(saved);
+      toast(
+        persistOnDevice
+          ? `Sua chave Gemini foi salva neste dispositivo (${saved.byokModel}).`
+          : `Sua chave Gemini foi ativada apenas para esta aba (${saved.byokModel}).`,
+      );
+      return;
+    }
     if (aiConfig.mode === 'local') {
       const check = validateLocalEndpoint(aiConfig.endpoint);
       if (!check.valid) {
@@ -181,6 +319,34 @@ export default function SettingsApp({
     const saved = saveAIConfig({ ...aiConfig, mode: 'cloud' });
     setAiConfig(saved);
     toast('Modo de IA ajustado para Nuvem (Servidor)');
+  };
+
+  const handleTestByokGemini = async () => {
+    const candidateKey = byokGeminiKeyInput.trim() || loadByokGeminiKey().key;
+    const check = validateGeminiApiKey(candidateKey);
+    if (!check.valid) {
+      setByokGeminiKeyError(check.error || 'Cole sua chave Gemini antes de testar.');
+      setByokTestResult(null);
+      return;
+    }
+    setByokGeminiKeyError('');
+    setByokTestBusy(true);
+    setByokTestResult(null);
+    try {
+      const result = await testByokGeminiKey(check.normalized, aiConfig.byokModel || DEFAULT_BYOK_GEMINI_MODEL);
+      setByokTestResult(result);
+    } finally {
+      setByokTestBusy(false);
+    }
+  };
+
+  const handleClearByokGeminiKey = () => {
+    clearByokGeminiKey();
+    setByokGeminiKeyInput('');
+    setSavedByokGeminiMask('');
+    setByokGeminiKeyError('');
+    setByokTestResult(null);
+    toast('Sua chave Gemini foi removida deste navegador.');
   };
 
   const handleTestLocalAI = async () => {
@@ -420,7 +586,7 @@ export default function SettingsApp({
     { id: 'notifications', label: 'Notificações', icon: Bell },
     { id: 'storage', label: 'Armazenamento', icon: HardDrive },
     { id: 'privacy', label: 'Privacidade', icon: Shield },
-    { id: 'ai-offline', label: 'IA e Offline', icon: Cpu },
+    { id: 'ai-offline', label: 'Chaves, IA e Offline', icon: Cpu },
   ];
 
   const notificationRows: Array<{
@@ -1271,6 +1437,230 @@ export default function SettingsApp({
                   </div>
                 </div>
 
+                {/* 1B. Assistente de Chave Própria do Google (OAuth BYOK, custo zero) */}
+                <form
+                  onSubmit={handleSaveByokOAuth}
+                  noValidate
+                  className={`rounded-2xl border p-5 space-y-4 ${cardSurface}`}
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <KeyRound size={16} className="text-[#1A73E8] shrink-0" />
+                        <h3 className="text-sm font-semibold">Chave Própria do Google (OAuth BYOK)</h3>
+                      </div>
+                      <p className={`text-xs ${mutedText} mt-1 leading-relaxed`}>
+                        Conecte suas contas Gmail, Agenda, Drive, Chat e Tarefas usando a sua própria credencial do Google Cloud. Seus dados vão direto do navegador para o Google, sem intermediários e sem custo de servidor.
+                      </p>
+                    </div>
+                    <span
+                      className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-semibold shrink-0 ${
+                        byokOAuth.enabled && byokOAuth.clientId
+                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                          : isDarkMode
+                            ? 'bg-white/10 text-white/75'
+                            : 'bg-gray-100 text-gray-700'
+                      }`}
+                    >
+                      {byokOAuth.enabled && byokOAuth.clientId ? (
+                        <>
+                          <CheckCircle2 size={13} /> Chave própria ativa
+                        </>
+                      ) : (
+                        <>Padrão do aplicativo</>
+                      )}
+                    </span>
+                  </div>
+
+                  {/* Passo a passo guiado de 3 minutos */}
+                  <div
+                    className={`rounded-xl border p-3.5 space-y-2.5 ${
+                      isDarkMode ? 'border-white/10 bg-white/[0.02]' : 'border-gray-200 bg-gray-50/70'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold">Passo a passo rápido (faz 1 única vez, ~3 min)</span>
+                      <button
+                        type="button"
+                        onClick={() => setShowByokGuide((v) => !v)}
+                        className="text-[11px] font-medium text-[#1A73E8] hover:underline cursor-pointer"
+                      >
+                        {showByokGuide ? 'Ocultar guia' : 'Ver guia'}
+                      </button>
+                    </div>
+
+                    {showByokGuide && (
+                      <ol className={`space-y-2 text-xs ${mutedText} list-decimal list-inside`}>
+                        <li>
+                          Abra o{' '}
+                          <a
+                            href="https://console.cloud.google.com/apis/credentials"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="text-[#1A73E8] font-medium hover:underline inline-flex items-center gap-0.5"
+                          >
+                            Google Cloud Console <ExternalLink size={11} />
+                          </a>
+                          , crie um projeto gratuito e ative as APIs do Workspace (Gmail, Drive, Calendar, Tasks, Docs, Sheets e Slides).
+                        </li>
+                        <li className="space-y-1.5">
+                          <span>
+                            Em Credenciais, clique em Criar credenciais &gt; ID do cliente OAuth &gt; Aplicativo da Web e adicione esta origem em Origens JavaScript autorizadas:
+                          </span>
+                          <div className="flex flex-wrap items-center gap-2 pl-4 pt-1">
+                            <code
+                              className={`px-2.5 py-1 rounded-md text-[11px] font-mono border ${
+                                isDarkMode
+                                  ? 'border-white/15 bg-black/30 text-white/90'
+                                  : 'border-gray-300 bg-white text-gray-800'
+                              }`}
+                            >
+                              {currentOrigin}
+                            </code>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void handleCopyOrigin();
+                              }}
+                              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md border text-[11px] font-medium transition-colors cursor-pointer ${
+                                isDarkMode
+                                  ? 'border-white/15 hover:bg-white/10 text-white'
+                                  : 'border-gray-300 hover:bg-gray-100 text-gray-800'
+                              }`}
+                            >
+                              <Copy size={11} /> Copiar origem
+                            </button>
+                          </div>
+                        </li>
+                        <li>
+                          Baixe o arquivo JSON (<code className="font-mono text-[11px]">client_secret_*.json</code>) e arraste abaixo, ou cole o Client ID direto no campo.
+                        </li>
+                      </ol>
+                    )}
+                  </div>
+
+                  {/* Dropzone para client_secret_*.json */}
+                  <div
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setByokOAuthDragOver(true);
+                    }}
+                    onDragLeave={() => setByokOAuthDragOver(false)}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      setByokOAuthDragOver(false);
+                      const file = e.dataTransfer.files?.[0];
+                      void handleImportOAuthJsonFile(file);
+                    }}
+                    className={`rounded-xl border-2 border-dashed p-4 text-center transition-colors ${
+                      byokOAuthDragOver
+                        ? 'border-[#1A73E8] bg-[#1A73E8]/10'
+                        : isDarkMode
+                          ? 'border-white/15 hover:border-white/30 bg-white/[0.02]'
+                          : 'border-gray-300 hover:border-[#1A73E8]/50 bg-gray-50/50'
+                    }`}
+                  >
+                    <input
+                      ref={oauthFileInputRef}
+                      type="file"
+                      accept=".json,application/json"
+                      aria-label="Importar arquivo JSON de credencial Google OAuth"
+                      className="hidden"
+                      onChange={(e) => {
+                        void handleImportOAuthJsonFile(e.target.files?.[0]);
+                      }}
+                    />
+                    <div className="flex flex-col sm:flex-row items-center justify-center gap-2.5 text-xs">
+                      <Upload size={16} className="text-[#1A73E8] shrink-0" />
+                      <span className={mutedText}>
+                        Arraste o arquivo <code className="font-mono">client_secret_*.json</code> aqui ou
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => oauthFileInputRef.current?.click()}
+                        className="px-3 py-1.5 rounded-lg bg-[#1A73E8]/10 text-[#1A73E8] hover:bg-[#1A73E8]/20 font-semibold transition-colors cursor-pointer"
+                      >
+                        Selecionar JSON
+                      </button>
+                    </div>
+                  </div>
+
+                  <label className="block space-y-1">
+                    <span className="text-xs font-medium block">
+                      Google OAuth Client ID (ou cole o conteúdo completo do JSON)
+                    </span>
+                    <input
+                      type="text"
+                      aria-label="Google OAuth Client ID"
+                      value={byokOAuthInput}
+                      onChange={(e) => {
+                        setByokOAuthInput(e.target.value);
+                        if (byokOAuthError) setByokOAuthError('');
+                      }}
+                      placeholder="123456789012-abc123def456.apps.googleusercontent.com"
+                      className={`w-full px-3 py-2 rounded-lg border text-xs font-mono outline-none ${
+                        isDarkMode
+                          ? 'bg-white/5 border-white/15 text-white placeholder:text-white/35 focus:border-[#8AB4F8]'
+                          : 'bg-gray-50 border-gray-300 text-[#202124] placeholder:text-gray-400 focus:border-[#1A73E8]'
+                      }`}
+                    />
+                  </label>
+
+                  {byokOAuth.enabled && byokOAuth.projectId && (
+                    <p className={`text-[11px] ${mutedText}`}>
+                      Projeto detectado: <span className="font-mono font-medium">{byokOAuth.projectId}</span>
+                    </p>
+                  )}
+
+                  {byokOAuthError && (
+                    <p role="alert" className="flex items-start gap-1.5 text-xs font-medium text-red-600 dark:text-red-400">
+                      <AlertCircle size={14} className="shrink-0 mt-0.5" />
+                      <span>{byokOAuthError}</span>
+                    </p>
+                  )}
+
+                  {byokOAuthWarnings.length > 0 && (
+                    <div
+                      role="status"
+                      className={`rounded-xl border p-3 space-y-1.5 text-xs ${
+                        isDarkMode
+                          ? 'border-amber-500/30 bg-amber-500/10 text-amber-200'
+                          : 'border-amber-200 bg-amber-50 text-amber-800'
+                      }`}
+                    >
+                      {byokOAuthWarnings.map((warn, idx) => (
+                        <p key={idx} className="flex items-start gap-1.5">
+                          <AlertCircle size={13} className="shrink-0 mt-0.5" />
+                          <span>{warn}</span>
+                        </p>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className={`pt-3 border-t ${rowDivider} flex flex-wrap items-center justify-between gap-2.5`}>
+                    <span className={`text-[11px] ${mutedText}`}>
+                      Fica salvo só neste navegador. O segredo do JSON nunca é gravado.
+                    </span>
+                    <div className="flex items-center gap-2">
+                      {byokOAuth.enabled && (
+                        <button
+                          type="button"
+                          onClick={handleClearByokOAuth}
+                          className="px-3.5 py-2 rounded-lg border border-red-500/30 text-red-600 dark:text-red-400 hover:bg-red-500/10 text-xs font-semibold transition-colors cursor-pointer"
+                        >
+                          Voltar ao padrão
+                        </button>
+                      )}
+                      <button
+                        type="submit"
+                        className="px-4 py-2 rounded-lg bg-[#1A73E8] hover:bg-[#1557B0] text-white text-xs font-semibold transition-colors cursor-pointer"
+                      >
+                        Salvar credencial Google
+                      </button>
+                    </div>
+                  </div>
+                </form>
+
                 {/* 2. Instalação Local e Modo Offline (PWA) */}
                 <div className={`rounded-2xl border p-5 ${cardSurface}`}>
                   <div className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-3">
@@ -1290,8 +1680,8 @@ export default function SettingsApp({
                         <div className="text-sm font-semibold">Execução Local e Offline (PWA)</div>
                         <div className={`text-xs ${mutedText}`}>
                           {isOnline
-                            ? 'Online — aplicativo pronto para instalação isolada e uso sem internet'
-                            : 'Offline — operando com seus dados locais preservados nesta máquina'}
+                            ? 'Online: aplicativo pronto para instalação isolada e uso sem internet'
+                            : 'Offline: operando com seus dados locais preservados nesta máquina'}
                         </div>
                       </div>
                     </div>
@@ -1301,7 +1691,7 @@ export default function SettingsApp({
                   </div>
                 </div>
 
-                {/* 3. Motor de IA (Nuvem vs IA Local na máquina do usuário) */}
+                {/* 3. Motor de IA (Sua Chave Gemini BYOK vs IA Local vs Nuvem) */}
                 <form
                   onSubmit={handleSaveAIConfig}
                   noValidate
@@ -1310,11 +1700,67 @@ export default function SettingsApp({
                   <div>
                     <h3 className="text-sm font-semibold">Motor de Inteligência Artificial</h3>
                     <p className={`text-xs ${mutedText} mt-0.5`}>
-                      Escolha entre o Gemini em nuvem (configurado via ambiente do servidor) ou uma IA local rodando na sua própria máquina.
+                      Use sua própria chave gratuita do Google AI Studio, uma IA rodando na sua máquina ou o servidor configurado no ambiente.
                     </p>
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3" role="radiogroup" aria-label="Modo de Inteligência Artificial">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3" role="radiogroup" aria-label="Modo de Inteligência Artificial">
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={aiConfig.mode === 'byok'}
+                      onClick={() => {
+                        setAiConfig((prev) => ({
+                          ...prev,
+                          mode: 'byok',
+                          byokModel: prev.byokModel || DEFAULT_BYOK_GEMINI_MODEL,
+                        }));
+                        setAiEndpointError('');
+                        setAiTestResult(null);
+                      }}
+                      className={`p-3.5 rounded-xl border text-left transition-colors cursor-pointer ${
+                        aiConfig.mode === 'byok'
+                          ? 'border-[#1A73E8] bg-[#1A73E8]/10'
+                          : isDarkMode
+                            ? 'border-white/15 hover:bg-white/5'
+                            : 'border-gray-200 hover:bg-gray-50'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2 text-xs font-semibold">
+                        <Sparkles size={15} className="text-[#1A73E8]" />
+                        <span>Sua Chave Gemini</span>
+                      </div>
+                      <p className={`text-[11px] ${mutedText} mt-1`}>
+                        Chave própria do AI Studio (cota gratuita do usuário, custo zero de servidor).
+                      </p>
+                    </button>
+
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={aiConfig.mode === 'local'}
+                      onClick={() => {
+                        setAiConfig((prev) => ({ ...prev, mode: 'local' }));
+                        setByokGeminiKeyError('');
+                        setByokTestResult(null);
+                      }}
+                      className={`p-3.5 rounded-xl border text-left transition-colors cursor-pointer ${
+                        aiConfig.mode === 'local'
+                          ? 'border-[#1A73E8] bg-[#1A73E8]/10'
+                          : isDarkMode
+                            ? 'border-white/15 hover:bg-white/5'
+                            : 'border-gray-200 hover:bg-gray-50'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2 text-xs font-semibold">
+                        <Server size={15} className="text-[#1A73E8]" />
+                        <span>IA Local</span>
+                      </div>
+                      <p className={`text-[11px] ${mutedText} mt-1`}>
+                        Conecta direto ao Ollama ou LM Studio em localhost, 100% privado.
+                      </p>
+                    </button>
+
                     <button
                       type="button"
                       role="radio"
@@ -1323,13 +1769,15 @@ export default function SettingsApp({
                         setAiConfig((prev) => ({ ...prev, mode: 'cloud' }));
                         setAiEndpointError('');
                         setAiTestResult(null);
+                        setByokGeminiKeyError('');
+                        setByokTestResult(null);
                       }}
                       className={`p-3.5 rounded-xl border text-left transition-colors cursor-pointer ${
                         aiConfig.mode === 'cloud'
                           ? 'border-[#1A73E8] bg-[#1A73E8]/10'
                           : isDarkMode
-                          ? 'border-white/15 hover:bg-white/5'
-                          : 'border-gray-200 hover:bg-gray-50'
+                            ? 'border-white/15 hover:bg-white/5'
+                            : 'border-gray-200 hover:bg-gray-50'
                       }`}
                     >
                       <div className="flex items-center gap-2 text-xs font-semibold">
@@ -1340,34 +1788,128 @@ export default function SettingsApp({
                         Usa o Gemini via rota protegida do servidor (variável de ambiente).
                       </p>
                     </button>
-
-                    <button
-                      type="button"
-                      role="radio"
-                      aria-checked={aiConfig.mode === 'local'}
-                      onClick={() => {
-                        setAiConfig((prev) => ({ ...prev, mode: 'local' }));
-                        setAiEndpointError('');
-                      }}
-                      className={`p-3.5 rounded-xl border text-left transition-colors cursor-pointer ${
-                        aiConfig.mode === 'local'
-                          ? 'border-[#1A73E8] bg-[#1A73E8]/10'
-                          : isDarkMode
-                          ? 'border-white/15 hover:bg-white/5'
-                          : 'border-gray-200 hover:bg-gray-50'
-                      }`}
-                    >
-                      <div className="flex items-center gap-2 text-xs font-semibold">
-                        <Server size={15} className="text-[#1A73E8]" />
-                        <span>IA Local (Sua Máquina)</span>
-                      </div>
-                      <p className={`text-[11px] ${mutedText} mt-1`}>
-                        Conecta direto ao Ollama ou LM Studio em localhost, 100% privado.
-                      </p>
-                    </button>
                   </div>
 
-                  {aiConfig.mode === 'cloud' ? (
+                  {aiConfig.mode === 'byok' ? (
+                    <div className="space-y-3.5 pt-1">
+                      <div
+                        className={`rounded-xl border p-3.5 text-xs leading-relaxed flex flex-wrap items-center justify-between gap-2 ${
+                          isDarkMode
+                            ? 'border-white/10 bg-white/[0.03] text-white/80'
+                            : 'border-blue-100 bg-blue-50/60 text-[#174EA6]'
+                        }`}
+                      >
+                        <span>
+                          Gere sua chave grátis em 10 segundos no Google AI Studio e cole abaixo. Ela vai direto do seu navegador ao Google e nunca passa por servidores externos.
+                        </span>
+                        <a
+                          href="https://aistudio.google.com/apikey"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#1A73E8] hover:bg-[#1557B0] text-white text-[11px] font-semibold shrink-0 transition-colors"
+                        >
+                          Gerar chave no AI Studio <ExternalLink size={11} />
+                        </a>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <label className="block space-y-1">
+                          <span className="text-xs font-medium block">
+                            Chave da API Gemini {savedByokGeminiMask ? `(salva: ${savedByokGeminiMask})` : ''}
+                          </span>
+                          <div className="relative">
+                            <input
+                              type={showByokGeminiKey ? 'text' : 'password'}
+                              aria-label="Chave da API Gemini"
+                              autoComplete="off"
+                              value={byokGeminiKeyInput}
+                              onChange={(e) => {
+                                setByokGeminiKeyInput(e.target.value);
+                                if (byokGeminiKeyError) setByokGeminiKeyError('');
+                                if (byokTestResult) setByokTestResult(null);
+                              }}
+                              placeholder={savedByokGeminiMask ? 'Digite nova chave para substituir' : 'AIzaSy...'}
+                              className={`w-full pl-3 pr-9 py-2 rounded-lg border text-xs font-mono outline-none ${
+                                isDarkMode
+                                  ? 'bg-white/5 border-white/15 text-white placeholder:text-white/35 focus:border-[#8AB4F8]'
+                                  : 'bg-gray-50 border-gray-300 text-[#202124] placeholder:text-gray-400 focus:border-[#1A73E8]'
+                              }`}
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setShowByokGeminiKey((v) => !v)}
+                              aria-label={showByokGeminiKey ? 'Ocultar chave Gemini' : 'Mostrar chave Gemini'}
+                              className={`absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded ${mutedText} hover:opacity-100 cursor-pointer`}
+                            >
+                              {showByokGeminiKey ? <EyeOff size={14} /> : <Eye size={14} />}
+                            </button>
+                          </div>
+                        </label>
+
+                        <label className="block space-y-1">
+                          <span className="text-xs font-medium block">Modelo Gemini</span>
+                          <select
+                            aria-label="Modelo Gemini BYOK"
+                            value={aiConfig.byokModel || DEFAULT_BYOK_GEMINI_MODEL}
+                            onChange={(e) => {
+                              setAiConfig((prev) => ({ ...prev, byokModel: e.target.value }));
+                              if (byokTestResult) setByokTestResult(null);
+                            }}
+                            className={`w-full px-3 py-2 rounded-lg border text-xs outline-none ${
+                              isDarkMode
+                                ? 'bg-[#25262B] border-white/15 text-white'
+                                : 'bg-white border-gray-300 text-gray-800'
+                            }`}
+                          >
+                            {BYOK_GEMINI_MODELS.map((m) => (
+                              <option key={m.id} value={m.id}>
+                                {m.label} ({m.hint})
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      </div>
+
+                      <label className="inline-flex items-center gap-2 text-xs cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={aiConfig.byokPersistKey !== false}
+                          onChange={(e) =>
+                            setAiConfig((prev) => ({ ...prev, byokPersistKey: e.target.checked }))
+                          }
+                          className="rounded border-gray-300 text-[#1A73E8] focus:ring-[#1A73E8]"
+                        />
+                        <span className={mutedText}>
+                          Lembrar chave neste dispositivo (se desmarcar, apaga automaticamente ao fechar a aba)
+                        </span>
+                      </label>
+
+                      {byokGeminiKeyError && (
+                        <p role="alert" className="flex items-start gap-1.5 text-xs font-medium text-red-600 dark:text-red-400">
+                          <AlertCircle size={14} className="shrink-0 mt-0.5" />
+                          <span>{byokGeminiKeyError}</span>
+                        </p>
+                      )}
+
+                      {byokTestResult && (
+                        <p
+                          role="status"
+                          className={`flex items-start gap-1.5 text-xs font-medium ${
+                            byokTestResult.ok
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'text-amber-700 dark:text-amber-300'
+                          }`}
+                        >
+                          {byokTestResult.ok ? (
+                            <CheckCircle2 size={14} className="shrink-0 mt-0.5" />
+                          ) : (
+                            <AlertCircle size={14} className="shrink-0 mt-0.5" />
+                          )}
+                          <span>{byokTestResult.message}</span>
+                        </p>
+                      )}
+                    </div>
+                  ) : aiConfig.mode === 'cloud' ? (
                     <div
                       className={`rounded-xl border p-3.5 text-xs leading-relaxed ${
                         isDarkMode
@@ -1517,6 +2059,29 @@ export default function SettingsApp({
                   )}
 
                   <div className={`pt-3 border-t ${rowDivider} flex flex-wrap items-center justify-end gap-2.5`}>
+                    {aiConfig.mode === 'byok' && savedByokGeminiMask && (
+                      <button
+                        type="button"
+                        onClick={handleClearByokGeminiKey}
+                        className="px-3.5 py-2 rounded-lg border border-red-500/30 text-red-600 dark:text-red-400 hover:bg-red-500/10 text-xs font-medium transition-colors cursor-pointer mr-auto"
+                      >
+                        Remover chave
+                      </button>
+                    )}
+                    {aiConfig.mode === 'byok' && (
+                      <button
+                        type="button"
+                        onClick={() => { void handleTestByokGemini(); }}
+                        disabled={byokTestBusy}
+                        className={`px-3.5 py-2 rounded-lg border text-xs font-medium transition-colors disabled:opacity-60 cursor-pointer ${
+                          isDarkMode
+                            ? 'border-white/15 hover:bg-white/10 text-white'
+                            : 'border-gray-300 hover:bg-gray-100 text-gray-800'
+                        }`}
+                      >
+                        {byokTestBusy ? 'Testando...' : 'Testar chave'}
+                      </button>
+                    )}
                     {aiConfig.mode === 'local' && (
                       <button
                         type="button"
