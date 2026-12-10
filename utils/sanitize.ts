@@ -80,12 +80,12 @@ const BLOCKED_TAG_BLOCKS =
   /<(script|style|iframe|object|embed|applet|meta|link|base|form|input|button|textarea|select|svg|math|template|noscript|audio|video|source|details)\b[^>]*>[\s\S]*?<\/\1\s*>/gi;
 const BLOCKED_STANDALONE_TAGS =
   /<\/?(script|style|iframe|object|embed|applet|meta|link|base|form|input|button|textarea|select|svg|math|template|noscript|audio|video|source|details)\b[^>]*\/?>/gi;
-const EVENT_HANDLER_ATTR = /(?:[\s/]+)on[a-z0-9_-]+\s*=\s*(?:"[^"]*"|'[^']*'|`[^`]*`|[^\s>]+)/gi;
-const SRCDOC_ATTR = /(?:[\s/]+)srcdoc\s*=\s*(?:"[^"]*"|'[^']*'|`[^`]*`|[^\s>]+)/gi;
-const CLASS_ATTR = /(?:[\s/]+)class\s*=\s*(?:"[^"]*"|'[^']*'|`[^`]*`|[^\s>]+)/gi;
+const EVENT_HANDLER_ATTR = /(?:[\s/]+|(?<=["']))on[a-z0-9_-]+\s*=\s*(?:"[^"]*"|'[^']*'|`[^`]*`|[^\s>]+)/gi;
+const SRCDOC_ATTR = /(?:[\s/]+|(?<=["']))srcdoc\s*=\s*(?:"[^"]*"|'[^']*'|`[^`]*`|[^\s>]+)/gi;
+const CLASS_ATTR = /(?:[\s/]+|(?<=["']))class\s*=\s*(?:"[^"]*"|'[^']*'|`[^`]*`|[^\s>]+)/gi;
 const URL_ATTR_REGEX =
-  /((?:[\s/]+)(?:href|src|xlink:href|formaction|action)\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
-const STYLE_ATTR_REGEX = /((?:[\s/]+)style\s*=\s*)(?:"([^"]*)"|'([^']*)')/gi;
+  /((?:[\s/]+|(?<=["']))(?:href|src|xlink:href|formaction|action)\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
+const STYLE_ATTR_REGEX = /((?:[\s/]+|(?<=["']))style\s*=\s*)(?:"([^"]*)"|'([^']*)')/gi;
 
 function decodeHtmlEntities(raw: string): string {
   return raw
@@ -299,6 +299,9 @@ function sanitizeHtmlFallback(dirty: string): string {
         const safeStyle = sanitizeInlineStyle(rawVal);
         if (!safeStyle) return '';
         return `${prefix}"${escapeHtml(safeStyle)}"`;
+      })
+      .replace(/<\/?([a-z][a-z0-9-]*)\b[^>]*>/gi, (full, tagName: string) => {
+        return ALLOWED_TAGS.has(tagName.toLowerCase()) ? full : '';
       });
     if (cleaned === prev) break;
   }
@@ -412,20 +415,26 @@ function sanitizeEmailInlineStyle(rawStyle: string): string {
 
 export function sanitizeEmailCssBlock(rawCss: string): string {
   if (!rawCss || typeof rawCss !== 'string') return '';
-  let css = rawCss
-    .replace(/\/\*[\s\S]*?\*\//g, '')
-    .replace(/@import[^;]*;?/gi, '')
-    .replace(/@charset[^;]*;?/gi, '')
-    .replace(/expression\s*\([^)]*\)/gi, '')
-    .replace(/behavior\s*:[^;}\n]+;?/gi, '')
-    .replace(/-moz-binding\s*:[^;}\n]+;?/gi, '')
-    .replace(/javascript\s*:/gi, '')
-    .replace(/vbscript\s*:/gi, '')
-    .replace(/position\s*:\s*(fixed|sticky|absolute)\b[^;}\n]*;?/gi, '')
-    .replace(/z-index\s*:[^;}\n]*;?/gi, '')
-    .replace(/url\s*\(\s*(['"]?)\s*(?!https?:\/\/)[^)]*\)/gi, 'none');
-  // Strip any stray closing style tags to prevent breakout
-  css = css.replace(/<\/?style/gi, '');
+  let css = rawCss;
+  for (let pass = 0; pass < 6; pass += 1) {
+    const prev = css;
+    css = css
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/@import[^;]*;?/gi, '')
+      .replace(/@charset[^;]*;?/gi, '')
+      .replace(/expression\s*\([^)]*\)/gi, '')
+      .replace(/behavior\s*:[^;}\n]+;?/gi, '')
+      .replace(/-moz-binding\s*:[^;}\n]+;?/gi, '')
+      .replace(/javascript\s*:/gi, '')
+      .replace(/vbscript\s*:/gi, '')
+      .replace(/position\s*:\s*(fixed|sticky|absolute)\b[^;}\n]*;?/gi, '')
+      .replace(/z-index\s*:[^;}\n]*;?/gi, '')
+      .replace(/url\s*\(\s*(['"]?)\s*(?!https?:\/\/)[^)]*\)/gi, 'none')
+      .replace(/<\/?style[^>]*>?/gi, '');
+    if (css === prev) break;
+  }
+  // Neutralize any remaining angle brackets so nested `</sty</stylele>` can never break out of <style>
+  css = css.replace(/[<>]/g, '');
   return css.trim();
 }
 

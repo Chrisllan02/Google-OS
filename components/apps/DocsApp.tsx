@@ -336,7 +336,7 @@ export default function DocsApp({
           }
         } catch {
           if (trimmedLegacy) {
-            loadedLegacyHtml = sanitizeHtml(`<p>${trimmedLegacy}</p>`);
+            loadedLegacyHtml = sanitizeHtml(`<p>${escapeHtml(trimmedLegacy)}</p>`);
           }
         }
       }
@@ -603,12 +603,12 @@ export default function DocsApp({
     if (kind === 'person') {
       const name = payload || selfName;
       insertHtmlAtCursor(
-        `&nbsp;<span data-smart-chip="person" contenteditable="false" style="background:#E8F0FE;color:#1967D2;padding:2px 8px;border-radius:12px;font-weight:600;font-size:0.9em;display:inline-block;">@${name}</span>&nbsp;`
+        `&nbsp;<span data-smart-chip="person" contenteditable="false" style="background:#E8F0FE;color:#1967D2;padding:2px 8px;border-radius:12px;font-weight:600;font-size:0.9em;display:inline-block;">@${escapeHtml(name)}</span>&nbsp;`
       );
     } else if (kind === 'date') {
       const dateStr = payload || new Date().toLocaleDateString('pt-BR', { day: '2-digit', month: 'short', year: 'numeric' });
       insertHtmlAtCursor(
-        `&nbsp;<span data-smart-chip="date" contenteditable="false" style="background:#F1F3F4;color:#3C4043;padding:2px 8px;border-radius:12px;font-weight:600;font-size:0.9em;display:inline-block;">📅 ${dateStr}</span>&nbsp;`
+        `&nbsp;<span data-smart-chip="date" contenteditable="false" style="background:#F1F3F4;color:#3C4043;padding:2px 8px;border-radius:12px;font-weight:600;font-size:0.9em;display:inline-block;">📅 ${escapeHtml(dateStr)}</span>&nbsp;`
       );
     } else if (kind === 'status') {
       const label = payload || 'Em andamento';
@@ -620,12 +620,12 @@ export default function DocsApp({
       };
       const c = colors[label] || colors['Em andamento'];
       insertHtmlAtCursor(
-        `&nbsp;<span data-smart-chip="status" contenteditable="false" style="background:${c.bg};color:${c.fg};padding:2px 8px;border-radius:12px;font-weight:600;font-size:0.9em;display:inline-block;">● ${label}</span>&nbsp;`
+        `&nbsp;<span data-smart-chip="status" contenteditable="false" style="background:${c.bg};color:${c.fg};padding:2px 8px;border-radius:12px;font-weight:600;font-size:0.9em;display:inline-block;">● ${escapeHtml(label)}</span>&nbsp;`
       );
     } else if (kind === 'drive') {
       const docName = payload || title || 'Documento do Drive';
       insertHtmlAtCursor(
-        `&nbsp;<span data-smart-chip="drive" contenteditable="false" style="background:#E6F4EA;color:#137333;padding:2px 8px;border-radius:12px;font-weight:600;font-size:0.9em;display:inline-block;">📄 ${docName}</span>&nbsp;`
+        `&nbsp;<span data-smart-chip="drive" contenteditable="false" style="background:#E6F4EA;color:#137333;padding:2px 8px;border-radius:12px;font-weight:600;font-size:0.9em;display:inline-block;">📄 ${escapeHtml(docName)}</span>&nbsp;`
       );
     } else if (kind === 'code') {
       insertHtmlAtCursor(

@@ -184,3 +184,26 @@ test('enforces strict tenant isolation: always uses verified JWT uid and ignores
   assert.equal(calls[2].args[0], 'user-verified-123');
   assert.equal(calls[2].args[1], 'real@example.com');
 });
+
+test('sanitizes unexpected repository errors and never leaks raw internal DB messages', async () => {
+  const failingRepo: NeonMailRepositoryAdapter = {
+    async loadSnapshot() {
+      throw new Error('FATAL: password authentication failed for user neondb_owner at ep-xyz.neon.tech');
+    },
+    async upsertSnapshot() {
+      throw new Error('internal');
+    },
+    async deleteAccount() {
+      throw new Error('internal');
+    },
+  };
+
+  const res = await handleNeonMailApiRequest(
+    { method: 'GET', headers: VALID_HEADERS, ip: '10.0.0.99' },
+    { verifyToken: mockVerifyOk, repo: failingRepo },
+  );
+  assert.equal(res.status, 500);
+  const serialized = JSON.stringify(res.body);
+  assert.equal(serialized.includes('neondb_owner'), false);
+  assert.equal(serialized.includes('ep-xyz'), false);
+});

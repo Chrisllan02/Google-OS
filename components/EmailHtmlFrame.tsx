@@ -39,6 +39,7 @@ export const EmailHtmlFrame: React.FC<EmailHtmlFrameProps> = ({
 <html>
 <head>
 <meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src https: data: cid:; style-src 'unsafe-inline'; font-src https: data:;" />
 <base target="_blank" />
 <style>
   *, *::before, *::after { box-sizing: border-box; }
@@ -171,7 +172,7 @@ ${styles ? `<style>${styles}</style>` : ''}
         ref={iframeRef}
         title={title}
         srcDoc={srcDoc}
-        sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox"
+        sandbox="allow-same-origin allow-popups"
         scrolling="auto"
         className="w-full block border-0"
         style={{ height: `${frameHeight}px`, minHeight: `${MIN_FRAME_HEIGHT}px` }}

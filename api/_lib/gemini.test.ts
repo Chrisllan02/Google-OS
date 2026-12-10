@@ -170,4 +170,30 @@ test('verifySignedJwtWithKey accepts valid RS256 Firebase JWT and rejects tamper
 
   const tampered = `${validToken.slice(0, -4)}AAAA`;
   assert.equal(verifySignedJwtWithKey(tampered, publicPem, projectId, nowSec), null);
+
+  const unverifiedEmail = signJwt({
+    aud: projectId,
+    iss: `https://securetoken.google.com/${projectId}`,
+    sub: 'firebase-uid-777',
+    email: 'nao-verificado@example.com',
+    email_verified: false,
+    iat: nowSec - 60,
+    exp: nowSec + 3600,
+  });
+  assert.equal(verifySignedJwtWithKey(unverifiedEmail, publicPem, projectId, nowSec), null);
+
+  const verifiedEmail = signJwt({
+    aud: projectId,
+    iss: `https://securetoken.google.com/${projectId}`,
+    sub: 'firebase-uid-777',
+    email: 'chris@example.com',
+    email_verified: true,
+    iat: nowSec - 60,
+    exp: nowSec + 3600,
+  });
+  assert.deepEqual(verifySignedJwtWithKey(verifiedEmail, publicPem, projectId, nowSec), {
+    uid: 'firebase-uid-777',
+    email: 'chris@example.com',
+    emailVerified: true,
+  });
 });

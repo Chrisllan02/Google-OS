@@ -1,4 +1,5 @@
 import {
+  extractBearerToken,
   isSameOriginRequest,
   verifyFirebaseIdToken,
   type IdTokenVerifier,
@@ -67,25 +68,6 @@ const MAX_SYNC_STATES_PER_BATCH = 20;
 
 const userRateLimiter = createSlidingWindowRateLimiter(30, 60_000, 1000);
 const ipRateLimiter = createSlidingWindowRateLimiter(60, 60_000, 1000);
-
-function readHeader(headers: RequestHeaders | undefined, name: string): string {
-  if (!headers) return '';
-  const target = name.toLowerCase();
-  for (const [key, value] of Object.entries(headers)) {
-    if (key.toLowerCase() === target) {
-      if (Array.isArray(value)) return (value[0] ?? '').trim();
-      return typeof value === 'string' ? value.trim() : '';
-    }
-  }
-  return '';
-}
-
-function extractBearerToken(headers: RequestHeaders | undefined): string | null {
-  const authHeader = readHeader(headers, 'authorization');
-  if (!authHeader.toLowerCase().startsWith('bearer ')) return null;
-  const token = authHeader.slice(7).trim();
-  return token.length > 0 && token.length <= 4096 ? token : null;
-}
 
 function parseQueryParams(rawUrl?: string): URLSearchParams {
   if (!rawUrl) return new URLSearchParams();
@@ -162,6 +144,14 @@ function sanitizePostPayload(body: unknown): {
       capabilities: Array.isArray(rec.capabilities)
         ? rec.capabilities.filter((c): c is string => typeof c === 'string').slice(0, 16)
         : undefined,
+      metadata:
+        rec.metadata && typeof rec.metadata === 'object' && !Array.isArray(rec.metadata)
+          ? Object.fromEntries(
+              Object.entries(rec.metadata as Record<string, unknown>)
+                .slice(0, 16)
+                .filter(([, v]) => typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean'),
+            )
+          : undefined,
       lastSyncAt: typeof rec.lastSyncAt === 'number' && Number.isFinite(rec.lastSyncAt) ? rec.lastSyncAt : undefined,
     });
   }
@@ -229,6 +219,11 @@ function sanitizePostPayload(body: unknown): {
           : undefined,
       scheduledFor: asTrimmedString(rec.scheduledFor, 128) || undefined,
       draftId: asTrimmedString(rec.draftId, 256) || undefined,
+      payload: {
+        ...(typeof rec.time === 'string' ? { time: rec.time.slice(0, 64) } : {}),
+        ...(typeof rec.dateIso === 'string' ? { dateIso: rec.dateIso.slice(0, 64) } : {}),
+        ...(typeof rec.body === 'string' && rec.body.length > 0 ? { body: rec.body.slice(0, 60_000) } : {}),
+      },
       messages: Array.isArray(rec.messages)
         ? rec.messages
             .filter((m): m is Record<string, unknown> => Boolean(m && typeof m === 'object'))
@@ -407,10 +402,10 @@ export async function handleNeonMailApiRequest(
       body: { configured: true, deleted },
     };
   } catch (err) {
-    const message =
-      err instanceof Error
-        ? err.message
-        : 'Não foi possível concluir a operação no banco de dados agora.';
-    return { status: 500, body: { error: message } };
+    console.error('[api/db/mail] Unexpected error:', err instanceof Error ? err.name : 'unknown');
+    return {
+      status: 500,
+      body: { error: 'Não foi possível concluir a operação no banco de dados agora. O modo local continua ativo.' },
+    };
   }
 }

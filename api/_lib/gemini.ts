@@ -13,10 +13,10 @@ type HistoryItem = { role: 'user' | 'assistant'; text: string };
 type GeminiInput = { task: Task; prompt: string; history: HistoryItem[]; tool: Tool };
 type GeminiResult = { status: number; body: object };
 export type RequestHeaders = Record<string, string | string[] | undefined>;
-export type VerifiedUser = { uid: string };
+export type VerifiedUser = { uid: string; email?: string; emailVerified?: boolean };
 export type IdTokenVerifier = (token: string) => Promise<VerifiedUser | null>;
 
-const MODEL = 'gemini-4-hydrogen';
+const DEFAULT_MODEL = 'gemini-4-hydrogen';
 const MAX_TEXT = 4000;
 const MAX_HISTORY = 20;
 const RATE_LIMIT = 20;
@@ -42,7 +42,7 @@ const clientCache = new Map<string, GoogleGenAI>();
 
 let cachedCerts: { certs: Record<string, string>; expiresAt: number } | null = null;
 
-function readHeader(headers: RequestHeaders | undefined, name: string): string {
+export function readHeader(headers: RequestHeaders | undefined, name: string): string {
   if (!headers) return '';
   const target = name.toLowerCase();
   for (const [key, value] of Object.entries(headers)) {
@@ -160,13 +160,23 @@ export function verifySignedJwtWithKey(
   if (typeof iat !== 'number' || iat > nowSec + CLOCK_SKEW_SECONDS) return null;
   if (typeof authTime === 'number' && authTime > nowSec + CLOCK_SKEW_SECONDS) return null;
 
+  if (payload.email_verified === false) return null;
+  if (typeof payload.email === 'string' && payload.email.length > 0 && payload.email_verified !== true) {
+    return null;
+  }
+
   try {
     const verifier = createVerify('RSA-SHA256');
     verifier.update(`${rawHeader}.${rawPayload}`);
     verifier.end();
     const signature = Buffer.from(rawSignature, 'base64url');
     if (!verifier.verify(publicKeyPem, signature)) return null;
-    return { uid: sub };
+    const verified: VerifiedUser = { uid: sub };
+    if (typeof payload.email === 'string' && payload.email.trim()) {
+      verified.email = payload.email.trim();
+      verified.emailVerified = payload.email_verified === true;
+    }
+    return verified;
   } catch {
     return null;
   }
@@ -197,7 +207,7 @@ export async function verifyFirebaseIdToken(
   }
 }
 
-function extractBearerToken(headers: RequestHeaders | undefined): string | null {
+export function extractBearerToken(headers: RequestHeaders | undefined): string | null {
   const authHeader = readHeader(headers, 'authorization');
   if (!authHeader.toLowerCase().startsWith('bearer ')) return null;
   const token = authHeader.slice(7).trim();
@@ -318,10 +328,11 @@ export async function handleGeminiRequest(
 
   try {
     const ai = getGeminiClient(apiKey);
+    const modelName = (process.env.GEMINI_MODEL || DEFAULT_MODEL).trim() || DEFAULT_MODEL;
     const generate = (withTools: boolean) =>
       withTimeout(
         ai.models.generateContent({
-          model: MODEL,
+          model: modelName,
           contents,
           config: { systemInstruction, tools: withTools ? tools : undefined },
         }),
@@ -346,8 +357,11 @@ export async function handleGeminiRequest(
       return { status: 504, body: { error: 'A IA demorou demais para responder. Tente novamente.' } };
     }
     const errorObj = err as { message?: string; status?: number } | null;
-    if (isAuthError(errorObj) || errorObj?.status === 400) {
+    if (isAuthError(errorObj)) {
       return { status: 503, body: { error: 'Para interagir com o Gemini, configure a variável GEMINI_API_KEY no ambiente.' } };
+    }
+    if (errorObj?.status === 400) {
+      return { status: 502, body: { error: 'O provedor de IA recusou a solicitação atual. Tente simplificar o pedido.' } };
     }
     return { status: 502, body: { error: 'Não foi possível responder agora.' } };
   }

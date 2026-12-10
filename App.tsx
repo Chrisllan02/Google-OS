@@ -574,7 +574,7 @@ export default function App() {
       const startDate = new Date(task.date);
       if (task.time) {
           const [hh, mm] = task.time.split(':').map(Number);
-          startDate.setHours(hh || 9, mm || 0, 0, 0);
+          startDate.setHours(Number.isFinite(hh) ? hh : 9, Number.isFinite(mm) ? mm : 0, 0, 0);
       }
       const endDate = new Date(startDate.getTime() + 45 * 60000);
       const eventId = `ev_task_${task.id}`;
@@ -1361,7 +1361,13 @@ export default function App() {
       >
         <header className={`relative z-40 mb-3 sm:mb-4 min-h-14 sm:h-16 shrink-0 flex items-center px-1 sm:px-2 justify-between gap-2 transition-all duration-700 ${aiMode ? 'opacity-0 -translate-y-10 pointer-events-none' : 'opacity-100 translate-y-0'}`}>
             <div className="flex flex-col justify-center animate-in fade-in duration-300 relative z-10 min-w-0">
-                <h1 className="text-2xl sm:text-3xl md:text-[34px] font-semibold text-white drop-shadow-[0_2px_12px_rgba(15,23,42,0.38)] tracking-[-0.03em] leading-tight truncate">
+                <h1
+                  className={`text-2xl sm:text-3xl md:text-[34px] font-semibold tracking-[-0.03em] leading-tight truncate ${
+                    showAurora || darkMode
+                      ? 'text-white drop-shadow-[0_2px_12px_rgba(15,23,42,0.38)]'
+                      : 'text-[#1F1F1F]'
+                  }`}
+                >
                    {getGreeting()}{(nickname || cloudUser?.name) ? <>, <span className="font-semibold">{nickname || cloudUser!.name.split(' ')[0]}</span></> : null}
                 </h1>
             </div>
@@ -2524,6 +2530,11 @@ export default function App() {
                                     onAddAccount={() => handleAddGoogleAccount()}
                                     onReconnectAccount={(acc) => handleAddGoogleAccount(acc.email)}
                                     onRemoveAccount={handleRemoveGoogleAccount}
+                                    defaultAccountId={bridge.getDefaultAccountId()}
+                                    onSetDefaultAccount={(accId) => {
+                                        bridge.setDefaultAccountId(accId);
+                                        addToast('Conta padrão atualizada para novos itens.');
+                                    }}
                                     isDarkMode={darkMode}
                                     busy={authBusy}
                                     compact

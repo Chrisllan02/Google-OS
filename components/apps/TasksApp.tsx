@@ -139,9 +139,8 @@ export default function TasksApp({
         const toIdx = next.findIndex((t) => t.id === targetTaskId);
         if (fromIdx !== -1 && toIdx !== -1) {
           const [moved] = next.splice(fromIdx, 1);
-          if (targetListId) moved.listId = targetListId;
-          else if (tasks[toIdx]?.listId) moved.listId = tasks[toIdx].listId;
-          next.splice(toIdx, 0, moved);
+          const nextListId = targetListId || tasks[toIdx]?.listId || moved.listId;
+          next.splice(toIdx, 0, { ...moved, listId: nextListId });
           syncTasks(next);
         }
       } else if (targetListId) {
@@ -163,11 +162,16 @@ export default function TasksApp({
     };
   }, [draggedTaskId, tasks]);
 
-  const handleToggleTask = (id: string) => {
+  const handleToggleTask = async (id: string) => {
     const target = tasks.find((t) => t.id === id);
     if (!target) return;
     const willComplete = !target.completed;
     const nowIso = new Date().toISOString();
+
+    if (!String(target.id).startsWith('tk_')) {
+      const ok = await bridge.toggleTask(target.id, target.listId);
+      if (!ok) return;
+    }
 
     let updated = tasks.map((t) =>
       t.id === id
@@ -177,15 +181,16 @@ export default function TasksApp({
 
     if (willComplete && target.recurrence && target.recurrence !== 'none') {
       const nextDateIso = computeNextRecurrenceDate(target.date, target.recurrence);
+      const stamp = Date.now();
       const spawned: TaskItem = {
         ...target,
-        id: `tk_rec_${Date.now()}`,
+        id: `tk_rec_${stamp}`,
         completed: false,
         completedAt: undefined,
         date: nextDateIso,
-        subtasks: (target.subtasks || []).map((s) => ({
+        subtasks: (target.subtasks || []).map((s, subIdx) => ({
           ...s,
-          id: `${s.id}_${Date.now()}`,
+          id: `${s.id}_${stamp}_${subIdx}`,
           completed: false,
           completedAt: undefined,
         })),
@@ -203,20 +208,20 @@ export default function TasksApp({
     syncTasks(updated);
   };
 
-  const handleAddTaskToList = (listId: string) => {
+  const handleAddTaskToList = async (listId: string) => {
     const text = (newTaskInputs[listId] || '').trim();
     if (!text) return;
-    const targetList = listId === 'starred' ? taskLists[0]?.id || 'default' : listId;
-    const newTask: TaskItem = {
-      id: `tk_${Date.now()}`,
-      title: text,
-      completed: false,
+    const targetListId = listId === 'starred' ? taskLists[0]?.id || 'default' : listId;
+    const ownerList = taskLists.find((l) => l.id === targetListId);
+    const created = await bridge.createTask(text, '', targetListId, undefined, undefined, {
       starred: listId === 'starred',
-      listId: targetList,
-      recurrence: 'none',
-      subtasks: [],
-    };
-    syncTasks([newTask, ...tasks]);
+      accountId: ownerList?.accountId,
+      accountEmail: ownerList?.accountEmail,
+    });
+    if (!created.success) return;
+    const refreshed = await bridge.getTasks('all');
+    setTasks(refreshed);
+    if (onUpdate) onUpdate(refreshed);
     setNewTaskInputs((prev) => ({ ...prev, [listId]: '' }));
     toast('Tarefa adicionada.');
   };
@@ -279,8 +284,12 @@ export default function TasksApp({
     syncTasks(updatedList);
   };
 
-  const handleDeleteTask = (id: string) => {
-    syncTasks(tasks.filter((t) => t.id !== id));
+  const handleDeleteTask = async (id: string) => {
+    const ok = await bridge.deleteTask(id);
+    if (!ok) return;
+    const remaining = await bridge.getTasks('all');
+    setTasks(remaining);
+    if (onUpdate) onUpdate(remaining);
     if (activeTask?.id === id) setActiveTask(null);
     toast('Tarefa excluída.');
   };
@@ -371,29 +380,44 @@ export default function TasksApp({
     handleUpdateActiveTask({ date: d.toISOString() });
   };
 
-  const handleCreateList = () => {
+  const handleCreateList = async () => {
     if (!newListTitle.trim()) return;
-    const created: TaskList = { id: `list_${Date.now()}`, title: newListTitle.trim() };
-    syncLists([...taskLists, created]);
+    const created = await bridge.createTaskList(newListTitle.trim());
+    if (!created) return;
+    const refreshedLists = await bridge.getTaskLists();
+    setTaskLists(refreshedLists);
     setNewListTitle('');
     setIsCreatingList(false);
     toast(`Lista "${created.title}" criada.`);
   };
 
-  const handleRenameList = (id: string) => {
+  const handleRenameList = async (id: string) => {
     if (!renameValue.trim()) {
       setRenamingListId(null);
       return;
     }
-    syncLists(taskLists.map((l) => (l.id === id ? { ...l, title: renameValue.trim() } : l)));
+    const ok = await bridge.renameTaskList(id, renameValue.trim());
+    if (!ok) {
+      setRenamingListId(null);
+      return;
+    }
+    const refreshedLists = await bridge.getTaskLists();
+    setTaskLists(refreshedLists);
     setRenamingListId(null);
     toast('Lista renomeada.');
   };
 
-  const handleDeleteList = (id: string) => {
+  const handleDeleteList = async (id: string) => {
     if (id === 'default') return;
-    syncLists(taskLists.filter((l) => l.id !== id));
-    syncTasks(tasks.filter((t) => t.listId !== id));
+    const ok = await bridge.deleteTaskList(id);
+    if (!ok) return;
+    const [refreshedLists, refreshedTasks] = await Promise.all([
+      bridge.getTaskLists(),
+      bridge.getTasks('all'),
+    ]);
+    setTaskLists(refreshedLists);
+    setTasks(refreshedTasks);
+    if (onUpdate) onUpdate(refreshedTasks);
     if (selectedView === id) setSelectedView('board');
     toast('Lista excluída.');
   };
@@ -996,9 +1020,14 @@ export default function TasksApp({
                         </button>
                       </div>
                     ) : (
-                      <h3 className="font-bold text-sm sm:text-base truncate">
-                        {list.title} <span className="text-xs font-normal opacity-50">({pending.length})</span>
-                      </h3>
+                      <div className="min-w-0">
+                        <h3 className="font-bold text-sm sm:text-base truncate">
+                          {list.title} <span className="text-xs font-normal opacity-50">({pending.length})</span>
+                        </h3>
+                        {list.accountEmail && (
+                          <div className="text-[10px] opacity-60 truncate mt-0.5">{list.accountEmail}</div>
+                        )}
+                      </div>
                     )}
 
                     <div className="flex items-center gap-0.5 shrink-0">

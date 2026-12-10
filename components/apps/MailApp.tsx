@@ -5292,38 +5292,41 @@ export default function MailApp({
                   type="button"
                   onClick={() => {
                     const iframe = document.createElement('iframe');
+                    iframe.setAttribute('sandbox', 'allow-same-origin allow-modals');
                     iframe.style.position = 'fixed';
                     iframe.style.right = '0';
                     iframe.style.bottom = '0';
                     iframe.style.width = '0';
                     iframe.style.height = '0';
                     iframe.style.border = '0';
+                    const messagesHtml = activeThreadMessages
+                      .map(
+                        (m) =>
+                          `<article style="margin-bottom:18px;padding-bottom:14px;border-bottom:1px solid #e5e7eb;">
+                            <div style="font-size:12px;color:#4b5563;margin-bottom:6px;">
+                              <strong>${escapeHtml(m.from)}</strong> ${m.fromEmail ? `&lt;${escapeHtml(m.fromEmail)}&gt;` : ''} · ${escapeHtml(m.date)}
+                              <br/>Para: ${escapeHtml(m.to)}${m.cc ? ` · Cc: ${escapeHtml(m.cc)}` : ''}
+                            </div>
+                            <div style="font-size:13px;line-height:1.55;">${sanitizeHtml(m.body || escapeHtml(m.plainBody || ''))}</div>
+                          </article>`
+                      )
+                      .join('');
+                    iframe.srcdoc = `<!doctype html><html><head><meta charset="utf-8" /><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src https: data: cid:; style-src 'unsafe-inline'; font-src https: data:;" /><title>${escapeHtml(activeEmail.subject)}</title><style>body{font-family:system-ui,-apple-system,sans-serif;padding:24px;color:#111827;}h1{font-size:18px;margin-bottom:16px;}</style></head><body><h1>${escapeHtml(activeEmail.subject)}</h1>${messagesHtml}</body></html>`;
+                    iframe.addEventListener(
+                      'load',
+                      () => {
+                        try {
+                          iframe.contentWindow?.focus();
+                          iframe.contentWindow?.print();
+                        } finally {
+                          setTimeout(() => {
+                            if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
+                          }, 1500);
+                        }
+                      },
+                      { once: true },
+                    );
                     document.body.appendChild(iframe);
-                    const doc = iframe.contentWindow?.document;
-                    if (doc) {
-                      const messagesHtml = activeThreadMessages
-                        .map(
-                          (m) =>
-                            `<article style="margin-bottom:18px;padding-bottom:14px;border-bottom:1px solid #e5e7eb;">
-                              <div style="font-size:12px;color:#4b5563;margin-bottom:6px;">
-                                <strong>${escapeHtml(m.from)}</strong> ${m.fromEmail ? `&lt;${escapeHtml(m.fromEmail)}&gt;` : ''} · ${escapeHtml(m.date)}
-                                <br/>Para: ${escapeHtml(m.to)}${m.cc ? ` · Cc: ${escapeHtml(m.cc)}` : ''}
-                              </div>
-                              <div style="font-size:13px;line-height:1.55;">${sanitizeHtml(m.body || escapeHtml(m.plainBody || ''))}</div>
-                            </article>`
-                        )
-                        .join('');
-                      doc.open();
-                      doc.write(
-                        `<!doctype html><html><head><title>${escapeHtml(activeEmail.subject)}</title><style>body{font-family:system-ui,-apple-system,sans-serif;padding:24px;color:#111827;}h1{font-size:18px;margin-bottom:16px;}</style></head><body><h1>${escapeHtml(activeEmail.subject)}</h1>${messagesHtml}</body></html>`
-                      );
-                      doc.close();
-                      iframe.contentWindow?.focus();
-                      iframe.contentWindow?.print();
-                    }
-                    setTimeout(() => {
-                      if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
-                    }, 1500);
                     toast('Diálogo de impressão aberto!');
                   }}
                   className="px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-semibold flex items-center gap-1.5"

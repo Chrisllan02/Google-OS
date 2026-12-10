@@ -53,6 +53,7 @@ import {
 import { GoogleIcons } from '../GoogleIcons';
 import { AppOpenPayload, bridge, ContactItem, DashboardData, FileVersion, TaskItem } from '../../utils/GASBridge';
 import type { DriveStorageQuota } from '../../utils/googleWorkspaceApi';
+import { escapeHtml } from '../../utils/sanitize';
 import ContextMenu, { ContextMenuItem } from '../ContextMenu';
 import {
   DriveCategory,
@@ -2104,7 +2105,7 @@ export default function DriveApp({
                                 <div className="min-w-0">
                                   <div className="text-xs font-semibold truncate">{file.name}</div>
                                   <div className={`text-[10px] ${textMuted} truncate`}>
-                                    {file.owner === 'eu' ? 'Meu Drive' : file.owner} · {file.size || file.date}
+                                    {file.accountEmail || (file.owner === 'eu' ? 'Meu Drive' : file.owner)} · {file.size || file.date}
                                   </div>
                                 </div>
                               </div>
@@ -2231,7 +2232,7 @@ export default function DriveApp({
                             </div>
                           </td>
                           <td className={`hidden md:table-cell py-2.5 px-3 ${textMuted}`}>
-                            {isDriveItemOwnedByMe(item) ? 'eu' : item.owner}
+                            {item.accountEmail || (isDriveItemOwnedByMe(item) ? 'eu' : item.owner)}
                           </td>
                           <td className={`hidden sm:table-cell py-2.5 px-3 ${textMuted}`}>{item.date}</td>
                           <td className={`hidden lg:table-cell py-2.5 px-3 font-mono ${textMuted}`}>
@@ -2848,7 +2849,7 @@ export default function DriveApp({
                     setShareItem(null);
                     onOpenApp?.('mail', {
                       composeSubject: `Arquivo compartilhado no Drive: ${target.name}`,
-                      composeBody: `<p>Olá,</p><p>Compartilhei o arquivo <strong>${target.name}</strong> com você no Google Drive.</p>`,
+                      composeBody: `<p>Olá,</p><p>Compartilhei o arquivo <strong>${escapeHtml(target.name)}</strong> com você no Google Drive.</p>`,
                     });
                   }}
                   className={`px-3.5 py-2 rounded-xl border ${borderSubtle} ${hoverItem} flex items-center gap-1.5 font-medium`}

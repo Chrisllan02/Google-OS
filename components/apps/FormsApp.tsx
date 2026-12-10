@@ -355,6 +355,11 @@ export default function FormsApp({
                   <span>{item.questions.length} perguntas</span>
                   <span>{item.responses.length} respostas</span>
                 </div>
+                {item.accountEmail && (
+                  <div className={`text-[10px] truncate mt-1 opacity-75 ${mutedText}`}>
+                    {item.accountEmail}
+                  </div>
+                )}
               </button>
               <div className={`px-2.5 py-1 border-t flex items-center justify-between gap-2 text-[10px] ${borderClass}`}>
                 <span className={mutedText}>{formatShortDate(item.updatedAt)}</span>

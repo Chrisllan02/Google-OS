@@ -49,6 +49,7 @@ import {
   parseNamespacedCalendarId,
 } from '../../utils/multiAccountLogic';
 import { getCalendarEventKey } from '../../utils/calendarLogic';
+import { buildOfficialMeetUrl } from '../../utils/meetLogic';
 import { emailBelongsToFolder } from '../../utils/mailLogic';
 import { formatChatTimeShort } from '../../utils/chatLogic';
 import { GOOGLE_CHAT_CONSOLE_CONFIG_URL } from '../../utils/googleWorkspaceApi';
@@ -357,8 +358,11 @@ export default function UnifiedHubApp({
   }, [showNewEventForm, availableCalendarsForCreate, newEventCalendarId]);
 
   const selectedEmail = useMemo(
-    () => visibleEmails.find((e) => e.id === selectedEmailId) ?? null,
-    [visibleEmails, selectedEmailId],
+    () =>
+      visibleEmails.find((e) => e.id === selectedEmailId) ??
+      orgScopedEmails.find((e) => e.id === selectedEmailId) ??
+      null,
+    [visibleEmails, orgScopedEmails, selectedEmailId],
   );
 
   const selectedSpace = useMemo(
@@ -1294,17 +1298,21 @@ export default function UnifiedHubApp({
                           <span>{formatEventDateShort(ev.start)}</span>
                         </div>
                       </div>
-                      {ev.meetLink && (
-                        <a
-                          href={ev.meetLink}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[32px] rounded-lg bg-[#1a73e8]/10 text-[#1a73e8] dark:text-[#8ab4f8] text-xs font-medium shrink-0"
-                        >
-                          <Video className="w-3.5 h-3.5" aria-hidden="true" />
-                          Meet
-                        </a>
-                      )}
+                      {(() => {
+                        const safeMeetUrl = ev.meetLink ? buildOfficialMeetUrl(ev.meetLink) : null;
+                        if (!safeMeetUrl) return null;
+                        return (
+                          <a
+                            href={safeMeetUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 min-h-[32px] rounded-lg bg-[#1a73e8]/10 text-[#1a73e8] dark:text-[#8ab4f8] text-xs font-medium shrink-0"
+                          >
+                            <Video className="w-3.5 h-3.5" aria-hidden="true" />
+                            Meet
+                          </a>
+                        );
+                      })()}
                     </div>
 
                     {ev.location && (

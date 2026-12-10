@@ -35,6 +35,45 @@ function isAllowedOfficialMeetUrl(rawUrl) {
   }
 }
 
+function isAllowedAuthPopupUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'https:') return false;
+    return (
+      parsed.hostname === 'accounts.google.com' ||
+      parsed.hostname.endsWith('.firebaseapp.com')
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isAllowedAppNavigationUrl(rawUrl, allowedOrigin) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol === 'file:') return true;
+    if (allowedOrigin && parsed.origin === allowedOrigin) return true;
+    if (parsed.protocol === 'https:' && parsed.hostname === 'accounts.google.com') return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function safeOpenExternal(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      shell.openExternal(parsed.toString()).catch(() => {});
+    }
+  } catch {
+    // Reject malformed or dangerous schemes (file://, smb://, ms-msdt:, etc.)
+  }
+}
+
 function sanitizeBounds(bounds) {
   if (!bounds || typeof bounds !== 'object') {
     return { x: 0, y: 56, width: 960, height: 640 };
@@ -122,14 +161,18 @@ function openMeetView(rawUrl, rawBounds) {
 
   // Keep Google OAuth popups working inside the Meet session while sending arbitrary external links to the system browser
   meetView.webContents.setWindowOpenHandler(({ url }) => {
-    if (
-      url.startsWith('https://accounts.google.com/') ||
-      isAllowedOfficialMeetUrl(url)
-    ) {
+    if (isAllowedAuthPopupUrl(url) || isAllowedOfficialMeetUrl(url)) {
       return { action: 'allow' };
     }
-    shell.openExternal(url).catch(() => {});
+    safeOpenExternal(url);
     return { action: 'deny' };
+  });
+
+  meetView.webContents.on('will-navigate', (event, targetUrl) => {
+    if (!isAllowedOfficialMeetUrl(targetUrl) && !isAllowedAuthPopupUrl(targetUrl)) {
+      event.preventDefault();
+      safeOpenExternal(targetUrl);
+    }
   });
 
   meetView.webContents.loadURL(rawUrl).catch(() => {});
@@ -155,27 +198,36 @@ function createMainWindow() {
     },
   });
 
+  const devUrl = process.env.GOOGLE_OS_URL;
+  const distIndex = path.resolve(__dirname, '..', 'dist', 'index.html');
+  const initialUrl = devUrl || (fs.existsSync(distIndex) ? null : 'http://localhost:5173');
+  const allowedAppOrigin = initialUrl ? new URL(initialUrl).origin : null;
+
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (isAllowedOfficialMeetUrl(url)) {
       openMeetView(url, { x: 0, y: 56, width: mainWindow.getBounds().width, height: mainWindow.getBounds().height - 56 });
       return { action: 'deny' };
     }
-    if (url.startsWith('https://accounts.google.com/') || url.includes('firebaseapp.com')) {
+    if (isAllowedAuthPopupUrl(url) || (allowedAppOrigin && url.startsWith(`${allowedAppOrigin}/api/auth/google/`))) {
       return { action: 'allow' };
     }
-    shell.openExternal(url).catch(() => {});
+    safeOpenExternal(url);
     return { action: 'deny' };
   });
 
-  const devUrl = process.env.GOOGLE_OS_URL;
-  const distIndex = path.resolve(__dirname, '..', 'dist', 'index.html');
+  mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
+    if (!isAllowedAppNavigationUrl(targetUrl, allowedAppOrigin)) {
+      event.preventDefault();
+      safeOpenExternal(targetUrl);
+    }
+  });
 
   if (devUrl) {
     mainWindow.loadURL(devUrl);
   } else if (fs.existsSync(distIndex)) {
     mainWindow.loadFile(distIndex);
   } else {
-    mainWindow.loadURL('http://localhost:3000');
+    mainWindow.loadURL('http://localhost:5173');
   }
 
   mainWindow.on('closed', () => {

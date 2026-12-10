@@ -218,8 +218,39 @@ export const semanticIndex = pgTable(
   ],
 );
 
+export const oauthConnections = pgTable(
+  'oauth_connections',
+  {
+    id: text('id').primaryKey(),
+    ownerUid: text('owner_uid')
+      .notNull()
+      .references(() => workspaceUsers.uid, { onDelete: 'cascade' }),
+    accountId: text('account_id')
+      .notNull()
+      .references(() => connectedAccounts.id, { onDelete: 'cascade' }),
+    provider: text('provider').notNull().default('google'),
+    email: text('email').notNull(),
+    scopes: jsonb('scopes').$type<string[]>().notNull().default([]),
+    refreshTokenCiphertext: text('refresh_token_ciphertext').notNull(),
+    iv: text('iv').notNull(),
+    authTag: text('auth_tag').notNull(),
+    keyVersion: integer('key_version').notNull().default(1),
+    accessTokenExpiresAtMs: bigint('access_token_expires_at_ms', { mode: 'number' }),
+    status: text('status').notNull().default('connected'),
+    lastRefreshedAt: timestamp('last_refreshed_at', { withTimezone: true }),
+    lastError: text('last_error'),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('oauth_connections_owner_account_idx').on(table.ownerUid, table.accountId),
+    index('oauth_connections_owner_provider_idx').on(table.ownerUid, table.provider),
+  ],
+);
+
 export type WorkspaceUserRow = typeof workspaceUsers.$inferSelect;
 export type ConnectedAccountRow = typeof connectedAccounts.$inferSelect;
+export type OAuthConnectionRow = typeof oauthConnections.$inferSelect;
 export type MailLabelRow = typeof mailLabels.$inferSelect;
 export type MailThreadRow = typeof mailThreads.$inferSelect;
 export type MailMessageRow = typeof mailMessages.$inferSelect;

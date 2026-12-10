@@ -8,6 +8,13 @@
       "when": 1796673800000,
       "tag": "0000_initial_neon_schema",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1796925000000,
+      "tag": "0001_oauth_and_rls",
+      "breakpoints": true
     }
   ]
 }

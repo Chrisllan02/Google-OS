@@ -45,6 +45,11 @@ import {
   type GoogleAccountRecord,
 } from './accountsStore';
 import { registerConnector, resolveAccountStatus } from './connectorRegistry';
+import {
+  disconnectServerGoogleOAuth,
+  fetchPersistentGoogleTokens,
+  startServerGoogleOAuthPopup,
+} from './serverOAuth';
 
 const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
@@ -134,12 +139,150 @@ async function testConnection(): Promise<void> {
 void testConnection();
 
 // OAuth access tokens stay strictly in JS memory per account (never localStorage/sessionStorage).
+// Long-lived refresh tokens live encrypted (AES-256-GCM) exclusively on the server in Neon.
 const WORKSPACE_TOKEN_TTL_MS = 55 * 60 * 1000;
+const SILENT_REFRESH_LEAD_MS = 5 * 60 * 1000;
+const DEFAULT_ACCOUNT_STORAGE_KEY = 'workspace_default_account_id_v1';
 let isSigningIn = false;
 let primaryAccountId: string | null = null;
-const accountTokenMap = new Map<string, { token: string; issuedAt: number }>();
+let silentRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+let persistentHydrateInFlight: Promise<number> | null = null;
+const accountTokenMap = new Map<string, { token: string; issuedAt: number; expiresAt: number }>();
 const tokenExpiryListeners = new Set<(expired: boolean) => void>();
 const accountsListeners = new Set<(accounts: ConnectedAccountRecord[]) => void>();
+
+function scheduleNextSilentRefresh(): void {
+  if (typeof window === 'undefined') return;
+  if (silentRefreshTimer) {
+    clearTimeout(silentRefreshTimer);
+    silentRefreshTimer = null;
+  }
+  if (!auth.currentUser || accountTokenMap.size === 0) return;
+
+  let earliestExpiry = Number.MAX_SAFE_INTEGER;
+  for (const entry of accountTokenMap.values()) {
+    if (entry.expiresAt < earliestExpiry) earliestExpiry = entry.expiresAt;
+  }
+  if (earliestExpiry === Number.MAX_SAFE_INTEGER) return;
+
+  const delayMs = Math.max(30_000, earliestExpiry - Date.now() - SILENT_REFRESH_LEAD_MS);
+  silentRefreshTimer = setTimeout(() => {
+    void hydratePersistentGoogleTokens();
+  }, delayMs);
+}
+
+export function getDefaultGoogleAccountId(): string | null {
+  try {
+    if (typeof window !== 'undefined') {
+      const saved = normalizeAccountId(window.localStorage.getItem(DEFAULT_ACCOUNT_STORAGE_KEY) || '');
+      if (saved) return saved;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  if (primaryAccountId) return primaryAccountId;
+  const connected = getConnectedAccountIds();
+  if (connected.length > 0) return connected[0];
+  const stored = loadStoredAccounts({ provider: 'google' });
+  return stored[0]?.id ?? null;
+}
+
+export function setDefaultGoogleAccountId(accountId: string): void {
+  const norm = normalizeAccountId(accountId);
+  if (!norm) return;
+  primaryAccountId = norm;
+  try {
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem(DEFAULT_ACCOUNT_STORAGE_KEY, norm);
+    }
+  } catch {
+    // ignore storage errors
+  }
+  notifyAccountsChanged();
+}
+
+export function getAllConnectedGoogleTokens(): Array<{ accountId: string; email: string; token: string }> {
+  const now = Date.now();
+  const storedById = new Map(loadStoredAccounts({ provider: 'google' }).map((a) => [a.id, a]));
+  const result: Array<{ accountId: string; email: string; token: string }> = [];
+  for (const [accId, entry] of Array.from(accountTokenMap.entries())) {
+    if (now < entry.expiresAt) {
+      result.push({
+        accountId: accId,
+        email: storedById.get(accId)?.email || accId,
+        token: entry.token,
+      });
+    } else {
+      accountTokenMap.delete(accId);
+    }
+  }
+  return result;
+}
+
+/**
+ * Restores short-lived Google OAuth access tokens for ALL accounts persisted in the server vault
+ * (Neon `oauth_connections`), keeping multi-account sessions alive across page reloads (F5).
+ */
+export async function hydratePersistentGoogleTokens(accountId?: string): Promise<number> {
+  if (!auth.currentUser) return 0;
+  if (!accountId && persistentHydrateInFlight) {
+    return persistentHydrateInFlight;
+  }
+
+  const run = (async (): Promise<number> => {
+    const res = await fetchPersistentGoogleTokens(accountId);
+    if (!res.configured || res.accounts.length === 0) return 0;
+
+    const now = Date.now();
+    let updatedAccounts = loadStoredAccounts();
+    let restoredCount = 0;
+
+    for (const acc of res.accounts) {
+      const norm = normalizeAccountId(acc.accountId || acc.email);
+      if (!norm) continue;
+      if (acc.status === 'connected' && acc.accessToken) {
+        const ttlMs = Math.max(5 * 60_000, Math.min(WORKSPACE_TOKEN_TTL_MS, (acc.expiresIn || 3300) * 1000 - 60_000));
+        accountTokenMap.set(norm, {
+          token: acc.accessToken,
+          issuedAt: now,
+          expiresAt: now + ttlMs,
+        });
+        if (!primaryAccountId) primaryAccountId = norm;
+        restoredCount += 1;
+      } else if (acc.status === 'needs_reconnect') {
+        accountTokenMap.delete(norm);
+      }
+
+      updatedAccounts = upsertAccountRecord(updatedAccounts, {
+        provider: 'google',
+        identifier: acc.email || norm,
+        email: acc.email || norm,
+        name: acc.name || acc.email || norm,
+        avatar: acc.avatar,
+        capabilities: [...DEFAULT_GOOGLE_CAPABILITIES],
+        status: acc.status === 'connected' && acc.accessToken ? 'connected' : 'disconnected',
+      });
+    }
+
+    saveStoredAccounts(updatedAccounts);
+    notifyAccountsChanged();
+    if (restoredCount > 0) {
+      notifyTokenExpiry(false);
+      scheduleNextSilentRefresh();
+    }
+    return restoredCount;
+  })();
+
+  if (!accountId) {
+    persistentHydrateInFlight = run;
+    try {
+      return await run;
+    } finally {
+      if (persistentHydrateInFlight === run) persistentHydrateInFlight = null;
+    }
+  }
+  return run;
+}
 
 function notifyTokenExpiry(expired: boolean): void {
   tokenExpiryListeners.forEach((cb) => {
@@ -153,7 +296,7 @@ function notifyTokenExpiry(expired: boolean): void {
 
 function getGoogleAccountStatusById(accountId: string, now = Date.now()): 'connected' | 'disconnected' {
   const entry = accountTokenMap.get(normalizeAccountId(accountId));
-  return entry && now - entry.issuedAt < WORKSPACE_TOKEN_TTL_MS ? 'connected' : 'disconnected';
+  return entry && now < entry.expiresAt ? 'connected' : 'disconnected';
 }
 
 export function getConnectedAccountsWithStatus(
@@ -249,11 +392,11 @@ export function isWorkspaceTokenExpired(now = Date.now(), accountId?: string): b
   if (accountId) {
     const entry = accountTokenMap.get(normalizeAccountId(accountId));
     if (!entry) return false;
-    return now - entry.issuedAt >= WORKSPACE_TOKEN_TTL_MS;
+    return now >= entry.expiresAt;
   }
   if (accountTokenMap.size === 0) return false;
   for (const entry of accountTokenMap.values()) {
-    if (now - entry.issuedAt < WORKSPACE_TOKEN_TTL_MS) return false;
+    if (now < entry.expiresAt) return false;
   }
   return true;
 }
@@ -338,25 +481,26 @@ export function getWorkspaceAccessToken(accountId?: string): string | null {
     const norm = normalizeAccountId(accountId);
     const entry = accountTokenMap.get(norm);
     if (!entry) return null;
-    if (now - entry.issuedAt >= WORKSPACE_TOKEN_TTL_MS) {
+    if (now >= entry.expiresAt) {
       invalidateWorkspaceAccessToken(norm);
       return null;
     }
     return entry.token;
   }
 
-  // Prefer primary account token, otherwise first valid connected account token
-  if (primaryAccountId) {
-    const primary = accountTokenMap.get(primaryAccountId);
+  // Prefer explicit default/primary account token, otherwise first valid connected account token
+  const preferredId = getDefaultGoogleAccountId() || primaryAccountId;
+  if (preferredId) {
+    const primary = accountTokenMap.get(preferredId);
     if (primary) {
-      if (now - primary.issuedAt < WORKSPACE_TOKEN_TTL_MS) {
+      if (now < primary.expiresAt) {
         return primary.token;
       }
-      invalidateWorkspaceAccessToken(primaryAccountId);
+      invalidateWorkspaceAccessToken(preferredId);
     }
   }
   for (const [accId, entry] of Array.from(accountTokenMap.entries())) {
-    if (now - entry.issuedAt < WORKSPACE_TOKEN_TTL_MS) {
+    if (now < entry.expiresAt) {
       primaryAccountId = accId;
       return entry.token;
     }
@@ -369,7 +513,7 @@ export function getConnectedAccountIds(): string[] {
   const now = Date.now();
   const active: string[] = [];
   for (const [accId, entry] of Array.from(accountTokenMap.entries())) {
-    if (now - entry.issuedAt < WORKSPACE_TOKEN_TTL_MS) {
+    if (now < entry.expiresAt) {
       active.push(accId);
     } else {
       accountTokenMap.delete(accId);
@@ -403,9 +547,11 @@ export async function signInWithGoogle(options?: {
     let account: ConnectedAccountRecord | null = null;
     if (accountId) {
       if (accessToken) {
-        accountTokenMap.set(accountId, { token: accessToken, issuedAt: Date.now() });
+        const now = Date.now();
+        accountTokenMap.set(accountId, { token: accessToken, issuedAt: now, expiresAt: now + WORKSPACE_TOKEN_TTL_MS });
         primaryAccountId = accountId;
         notifyTokenExpiry(false);
+        scheduleNextSilentRefresh();
       }
       const existing = loadStoredAccounts();
       const updated = upsertAccountRecord(existing, {
@@ -458,6 +604,59 @@ export async function addGoogleAccountWithPopup(
     });
   }
 
+  // Prefer server-side offline OAuth (encrypted refresh token in Neon) so the account survives F5.
+  // Automatically falls back to the isolated client Firebase popup if server OAuth is not configured yet.
+  try {
+    isSigningIn = true;
+    const serverOAuth = await startServerGoogleOAuthPopup(loginHint);
+    if (serverOAuth.configured) {
+      if (serverOAuth.ok && serverOAuth.account) {
+        const acc = serverOAuth.account;
+        const accountId = normalizeAccountId(acc.email);
+        const now = Date.now();
+        const ttlMs = Math.max(5 * 60_000, Math.min(WORKSPACE_TOKEN_TTL_MS, (acc.expiresIn || 3300) * 1000 - 60_000));
+        accountTokenMap.set(accountId, {
+          token: acc.accessToken,
+          issuedAt: now,
+          expiresAt: now + ttlMs,
+        });
+        if (!primaryAccountId) primaryAccountId = accountId;
+        notifyTokenExpiry(false);
+        scheduleNextSilentRefresh();
+
+        const updated = upsertAccountRecord(loadStoredAccounts(), {
+          provider: 'google',
+          identifier: acc.email,
+          email: acc.email,
+          name: acc.name || acc.email.split('@')[0] || 'Usuário',
+          avatar: acc.avatar,
+          externalId: auth.currentUser.uid,
+          capabilities: [...DEFAULT_GOOGLE_CAPABILITIES],
+          status: 'connected',
+        });
+        saveStoredAccounts(updated);
+        const savedAccount = updated.find((a) => a.id === accountId) || null;
+        notifyAccountsChanged();
+        if (auth.currentUser?.uid) {
+          void persistWorkspaceStore(
+            auth.currentUser.uid,
+            CONNECTED_ACCOUNTS_STORAGE_KEY,
+            serializeAccountsForStorage(updated),
+          );
+        }
+        return { user: auth.currentUser, accessToken: acc.accessToken, account: savedAccount };
+      }
+      if (serverOAuth.cancelled) {
+        throw new Error('Autenticação cancelada.');
+      }
+      if (serverOAuth.error) {
+        throw new Error(serverOAuth.error);
+      }
+    }
+  } finally {
+    isSigningIn = false;
+  }
+
   // Use an isolated in-memory secondary Auth instance so adding 2nd/3rd/corporate Google accounts
   // NEVER signs out or replaces auth.currentUser or wipes existing accounts' tokens & calendars.
   const secondaryAuth = getSecondaryGoogleAuth();
@@ -481,9 +680,11 @@ export async function addGoogleAccountWithPopup(
     let account: ConnectedAccountRecord | null = null;
     if (accountId) {
       if (accessToken) {
-        accountTokenMap.set(accountId, { token: accessToken, issuedAt: Date.now() });
+        const now = Date.now();
+        accountTokenMap.set(accountId, { token: accessToken, issuedAt: now, expiresAt: now + WORKSPACE_TOKEN_TTL_MS });
         if (!primaryAccountId) primaryAccountId = accountId;
         notifyTokenExpiry(false);
+        scheduleNextSilentRefresh();
       }
       const existing = loadStoredAccounts();
       const updated = upsertAccountRecord(existing, {
@@ -534,6 +735,7 @@ export function removeConnectedAccountSession(accountId: string): ConnectedAccou
       CONNECTED_ACCOUNTS_STORAGE_KEY,
       serializeAccountsForStorage(updated),
     );
+    void disconnectServerGoogleOAuth(norm);
   }
   notifyAccountsChanged();
   if (accountTokenMap.size === 0) {
@@ -568,6 +770,10 @@ registerConnector({
 });
 
 export async function signOutGoogle(): Promise<void> {
+  if (silentRefreshTimer) {
+    clearTimeout(silentRefreshTimer);
+    silentRefreshTimer = null;
+  }
   accountTokenMap.clear();
   primaryAccountId = null;
   notifyTokenExpiry(false);
@@ -609,8 +815,15 @@ export function subscribeAuth(cb: (user: User | null, accessToken: string | null
       }
     }
     const token = getWorkspaceAccessToken();
-    if (!isSigningIn && !token) {
-      cb(user, null);
+    if (!isSigningIn && !token && user) {
+      void hydratePersistentGoogleTokens().then((restored) => {
+        const refreshedToken = getWorkspaceAccessToken();
+        if (restored > 0 && refreshedToken) {
+          cb(user, refreshedToken);
+        } else {
+          cb(user, null);
+        }
+      });
       return;
     }
     cb(user, token);

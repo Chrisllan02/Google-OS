@@ -133,3 +133,24 @@ test('sanitizeEmailHtml preserves GitHub HTML tables and safe style blocks while
   assert.ok(!result.bodyHtml.includes('javascript:'));
 });
 
+test('sanitizeHtml and sanitizeEmailCssBlock defeat tight-quote handlers, non-allowlisted tags, and nested style breakouts', async () => {
+  const { sanitizeHtml, sanitizeEmailCssBlock } = await import('./sanitize');
+
+  const tightHandler = '<a title="x"onmouseover=alert(1) href="https://example.com">link</a>';
+  const cleanedTight = sanitizeHtml(tightHandler);
+  assert.ok(!/onmouseover/i.test(cleanedTight));
+  assert.ok(cleanedTight.includes('href="https://example.com/"'));
+
+  const disallowedTags = '<marquee>alerta</marquee><xmp>cru</xmp><p>ok</p>';
+  const cleanedTags = sanitizeHtml(disallowedTags);
+  assert.ok(!/<marquee/i.test(cleanedTags));
+  assert.ok(!/<xmp/i.test(cleanedTags));
+  assert.ok(cleanedTags.includes('<p>ok</p>'));
+
+  const nestedStyle = '.a{color:red}</sty</stylele><script>alert(1)</script>';
+  const cleanedCss = sanitizeEmailCssBlock(nestedStyle);
+  assert.ok(!cleanedCss.includes('<'));
+  assert.ok(!cleanedCss.includes('>'));
+  assert.ok(!/\/style/i.test(cleanedCss));
+});
+

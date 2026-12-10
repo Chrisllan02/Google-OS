@@ -129,3 +129,38 @@ test('Initial SQL migration enables pgvector, defines all 7 tables with CASCADE,
   assert.match(sql, /ON DELETE CASCADE/i);
   assert.match(sql, /USING hnsw \("embedding" vector_cosine_ops\)/i);
 });
+
+test('Migration 0001 creates oauth_connections encrypted vault and enables RLS on all 8 tables', async () => {
+  assert.ok(schema.oauthConnections);
+  const sqlPath = path.resolve(process.cwd(), 'db/migrations/0001_oauth_and_rls.sql');
+  const sql = fs.readFileSync(sqlPath, 'utf8');
+
+  assert.match(sql, /CREATE TABLE IF NOT EXISTS "oauth_connections"/i);
+  assert.match(sql, /"refresh_token_ciphertext" text NOT NULL/i);
+  assert.match(sql, /"auth_tag" text NOT NULL/i);
+  for (const table of [
+    'workspace_users',
+    'connected_accounts',
+    'oauth_connections',
+    'mail_labels',
+    'mail_threads',
+    'mail_messages',
+    'mail_sync_states',
+    'semantic_index',
+  ]) {
+    assert.match(sql, new RegExp(`ALTER TABLE "${table}" ENABLE ROW LEVEL SECURITY;`, 'i'));
+    assert.match(sql, new RegExp(`CREATE POLICY "${table}_owner_isolation"`, 'i'));
+  }
+
+  const { parseProviderAndIdentifier } = await import('./repositories/mailRepository.ts');
+  assert.deepEqual(parseProviderAndIdentifier('microsoft:user@corp.com'), {
+    normKey: 'microsoft:user@corp.com',
+    provider: 'microsoft',
+    identifier: 'user@corp.com',
+  });
+  assert.deepEqual(parseProviderAndIdentifier('chris@diaestudio.com'), {
+    normKey: 'chris@diaestudio.com',
+    provider: 'google',
+    identifier: 'chris@diaestudio.com',
+  });
+});

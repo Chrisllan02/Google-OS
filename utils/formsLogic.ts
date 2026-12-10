@@ -36,6 +36,7 @@ export interface WorkspaceFormItem {
   source: 'local' | 'google';
   responderUri?: string;
   linkedSheetId?: string;
+  accountId?: string;
   accountEmail?: string;
   questions: FormQuestion[];
   responses: FormResponseItem[];

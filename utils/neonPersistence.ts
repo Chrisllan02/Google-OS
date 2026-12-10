@@ -62,10 +62,12 @@ export interface NeonMailPushPayload {
   }>;
 }
 
+const THREADS_PER_PUSH_CHUNK = 12;
+
 /**
  * Best-effort background sync of local mail state to Neon PostgreSQL via `/api/db/mail`.
- * Silently degrades to local cache whenever offline, unauthenticated, or when DATABASE_URL
- * is not yet configured in the environment.
+ * Splits larger batches into small chunks so requests never exceed the 512 KB serverless body cap,
+ * and silently degrades to local cache whenever offline, unauthenticated, or unconfigured.
  */
 export async function pushMailSnapshotToNeon(
   payload: NeonMailPushPayload,
@@ -77,22 +79,38 @@ export async function pushMailSnapshotToNeon(
   if (!headers) return { synced: false, configured: true };
 
   const cappedThreads = payload.threads.filter((e) => !e.isDemo).slice(0, 40);
-  const res = await fetchNeonWithTimeout(NEON_MAIL_ENDPOINT, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({
-      userEmail: payload.userEmail || auth.currentUser?.email || '',
-      accounts: payload.accounts.slice(0, 20),
-      labels: payload.labels.slice(0, 100),
-      threads: cappedThreads,
-      syncStates: payload.syncStates.slice(0, 20),
-    }),
-  });
-
-  if (!res) {
-    return { synced: false, configured: Date.now() >= unconfiguredUntilMs };
+  const chunks: EmailItem[][] = [];
+  for (let i = 0; i < cappedThreads.length; i += THREADS_PER_PUSH_CHUNK) {
+    chunks.push(cappedThreads.slice(i, i + THREADS_PER_PUSH_CHUNK));
   }
-  return { synced: res.ok, configured: true };
+  if (chunks.length === 0) {
+    chunks.push([]);
+  }
+
+  let allSynced = true;
+  for (let idx = 0; idx < chunks.length; idx += 1) {
+    const isFirst = idx === 0;
+    const res = await fetchNeonWithTimeout(NEON_MAIL_ENDPOINT, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        userEmail: payload.userEmail || auth.currentUser?.email || '',
+        accounts: isFirst ? payload.accounts.slice(0, 20) : [],
+        labels: isFirst ? payload.labels.slice(0, 100) : [],
+        threads: chunks[idx],
+        syncStates: isFirst ? payload.syncStates.slice(0, 20) : [],
+      }),
+    });
+
+    if (!res) {
+      return { synced: false, configured: Date.now() >= unconfiguredUntilMs };
+    }
+    if (!res.ok) {
+      allSynced = false;
+    }
+  }
+
+  return { synced: allSynced, configured: true };
 }
 
 /**

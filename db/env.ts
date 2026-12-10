@@ -21,6 +21,12 @@ export interface NeonEnvSource {
   DATABASE_URL_UNPOOLED?: string;
   DATABASE_URL_PREVIEW?: string;
   DATABASE_URL_TEST?: string;
+  GOOGLE_OAUTH_CLIENT_ID?: string;
+  GOOGLE_OAUTH_CLIENT_SECRET?: string;
+  GOOGLE_OAUTH_REDIRECT_URI?: string;
+  OAUTH_TOKEN_ENCRYPTION_KEY?: string;
+  OAUTH_STATE_SECRET?: string;
+  GEMINI_MODEL?: string;
 }
 
 export interface NeonConfigSummary {

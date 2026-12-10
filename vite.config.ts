@@ -5,6 +5,13 @@ import tailwindcss from '@tailwindcss/vite';
 import type { Plugin } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
 import { extractTrustedClientIp, handleGeminiRequest } from './api/_lib/gemini';
+import {
+  handleGoogleOAuthCallback,
+  handleGoogleOAuthDisconnect,
+  handleGoogleOAuthStart,
+  handleGoogleOAuthTokens,
+} from './api/_lib/googleOAuthApi';
+import { readJsonBody, setApiSecurityHeaders } from './api/_lib/httpBody';
 import { handleNeonMailApiRequest } from './api/_lib/neonMailApi';
 
 const MAX_BODY_BYTES = 64 * 1024;
@@ -152,6 +159,90 @@ function neonMailDevApi(envVars: Record<string, string>): Plugin {
   };
 }
 
+function googleOAuthDevApi(envVars: Record<string, string>): Plugin {
+  return {
+    name: 'google-oauth-dev-api',
+    configureServer(server) {
+      server.middlewares.use('/api/auth/google', async (req, res, next) => {
+        const subPath = (req.url || '').split('?')[0];
+        if (
+          subPath !== '/start' &&
+          subPath !== '/callback' &&
+          subPath !== '/token' &&
+          subPath !== '/disconnect'
+        ) {
+          next();
+          return;
+        }
+
+        const mergedEnv = {
+          NODE_ENV: process.env.NODE_ENV ?? envVars.NODE_ENV,
+          VERCEL_ENV: process.env.VERCEL_ENV ?? envVars.VERCEL_ENV,
+          NEON_ENV: process.env.NEON_ENV ?? envVars.NEON_ENV,
+          NEON_BRANCH: process.env.NEON_BRANCH ?? envVars.NEON_BRANCH,
+          DATABASE_URL: process.env.DATABASE_URL ?? envVars.DATABASE_URL,
+          DATABASE_URL_UNPOOLED: process.env.DATABASE_URL_UNPOOLED ?? envVars.DATABASE_URL_UNPOOLED,
+          DATABASE_URL_PREVIEW: process.env.DATABASE_URL_PREVIEW ?? envVars.DATABASE_URL_PREVIEW,
+          DATABASE_URL_TEST: process.env.DATABASE_URL_TEST ?? envVars.DATABASE_URL_TEST,
+          GOOGLE_OAUTH_CLIENT_ID: process.env.GOOGLE_OAUTH_CLIENT_ID ?? envVars.GOOGLE_OAUTH_CLIENT_ID,
+          GOOGLE_OAUTH_CLIENT_SECRET: process.env.GOOGLE_OAUTH_CLIENT_SECRET ?? envVars.GOOGLE_OAUTH_CLIENT_SECRET,
+          GOOGLE_OAUTH_REDIRECT_URI: process.env.GOOGLE_OAUTH_REDIRECT_URI ?? envVars.GOOGLE_OAUTH_REDIRECT_URI,
+          OAUTH_TOKEN_ENCRYPTION_KEY: process.env.OAUTH_TOKEN_ENCRYPTION_KEY ?? envVars.OAUTH_TOKEN_ENCRYPTION_KEY,
+          OAUTH_STATE_SECRET: process.env.OAUTH_STATE_SECRET ?? envVars.OAUTH_STATE_SECRET,
+        };
+
+        try {
+          const ip = extractTrustedClientIp(req.headers, req.socket.remoteAddress);
+          let body: unknown;
+          if (subPath === '/start' || subPath === '/token') {
+            const parsed = await readJsonBody(req, 16 * 1024);
+            if ('error' in parsed) {
+              setApiSecurityHeaders(res);
+              res.statusCode = parsed.status;
+              res.end(JSON.stringify({ error: parsed.error }));
+              return;
+            }
+            body = parsed.value;
+          }
+
+          const apiReq = {
+            method: req.method ?? '',
+            url: `/api/auth/google${req.url || ''}`,
+            body,
+            ip,
+            headers: req.headers,
+          };
+
+          const result =
+            subPath === '/start'
+              ? await handleGoogleOAuthStart(apiReq, { env: mergedEnv })
+              : subPath === '/callback'
+                ? await handleGoogleOAuthCallback(apiReq, { env: mergedEnv })
+                : subPath === '/token'
+                  ? await handleGoogleOAuthTokens(apiReq, { env: mergedEnv })
+                  : await handleGoogleOAuthDisconnect(apiReq, { env: mergedEnv });
+
+          setApiSecurityHeaders(
+            res,
+            result.html ? 'text/html; charset=utf-8' : 'application/json; charset=utf-8',
+          );
+          if (result.headers) {
+            for (const [key, value] of Object.entries(result.headers)) {
+              res.setHeader(key, value);
+            }
+          }
+          res.statusCode = result.status;
+          res.end(result.html ?? JSON.stringify(result.body ?? {}));
+        } catch {
+          setApiSecurityHeaders(res);
+          res.statusCode = 500;
+          res.end(JSON.stringify({ error: 'Erro interno ao processar autenticação Google.' }));
+        }
+      });
+    },
+  };
+}
+
 export default defineConfig(({ mode }) => {
     const env = loadEnv(mode, '.', '');
     return {
@@ -171,6 +262,7 @@ export default defineConfig(({ mode }) => {
         react(),
         geminiDevApi(env.GEMINI_API_KEY),
         neonMailDevApi(env),
+        googleOAuthDevApi(env),
         VitePWA({
           registerType: 'autoUpdate',
           includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],

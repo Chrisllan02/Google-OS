@@ -5,6 +5,7 @@ import {
   Layers,
   Plus,
   RefreshCw,
+  Star,
   Trash2,
   UserCircle2,
 } from 'lucide-react';
@@ -17,6 +18,8 @@ export interface AccountSwitcherBarProps {
   onAddAccount: () => void | Promise<void>;
   onReconnectAccount?: (account: ConnectedAccountRecord) => void | Promise<void>;
   onRemoveAccount?: (accountId: string) => void | Promise<void>;
+  defaultAccountId?: string | null;
+  onSetDefaultAccount?: (accountId: string) => void;
   isDarkMode?: boolean;
   busy?: boolean;
   compact?: boolean;
@@ -40,6 +43,8 @@ export default function AccountSwitcherBar({
   onAddAccount,
   onReconnectAccount,
   onRemoveAccount,
+  defaultAccountId,
+  onSetDefaultAccount,
   isDarkMode = false,
   busy = false,
   compact = false,
@@ -138,6 +143,16 @@ export default function AccountSwitcherBar({
                 aria-hidden="true"
               />
             )
+          ) : accounts.length > 1 ? (
+            <span className="inline-flex items-center -space-x-1 shrink-0" aria-hidden="true">
+              {accounts.slice(0, 4).map((acc) => (
+                <span
+                  key={acc.id}
+                  className="w-2.5 h-2.5 rounded-full ring-1 ring-white dark:ring-[#1b1f27]"
+                  style={{ backgroundColor: acc.color || '#1a73e8' }}
+                />
+              ))}
+            </span>
           ) : (
             <Layers className="w-4 h-4 shrink-0 text-[#1a73e8] dark:text-[#8ab4f8]" aria-hidden="true" />
           )}
@@ -298,6 +313,31 @@ export default function AccountSwitcherBar({
                       <span className={`text-xs font-medium tabular-nums px-1 ${mutedText}`}>
                         {count}
                       </span>
+                    )}
+
+                    {account.provider !== 'local' && onSetDefaultAccount && accounts.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => onSetDefaultAccount(account.id)}
+                        title={
+                          defaultAccountId === account.id
+                            ? 'Conta padrão ao criar novos itens'
+                            : `Definir ${account.email} como conta padrão para novos itens`
+                        }
+                        aria-label={`Definir ${account.email} como padrão`}
+                        className={`p-1.5 min-w-[32px] min-h-[32px] rounded-lg flex items-center justify-center cursor-pointer transition-colors ${
+                          defaultAccountId === account.id
+                            ? 'text-amber-500 bg-amber-500/10'
+                            : isDarkMode
+                              ? 'text-[#9aa0a6] hover:text-amber-400 hover:bg-white/10'
+                              : 'text-[#5f6368] hover:text-amber-600 hover:bg-black/5'
+                        }`}
+                      >
+                        <Star
+                          className="w-3.5 h-3.5"
+                          fill={defaultAccountId === account.id ? 'currentColor' : 'none'}
+                        />
+                      </button>
                     )}
 
                     {needsReconnect && onReconnectAccount && (
