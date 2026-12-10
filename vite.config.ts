@@ -4,9 +4,11 @@ import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import type { Plugin } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
-import { handleGeminiRequest } from './api/_lib/gemini';
+import { extractTrustedClientIp, handleGeminiRequest } from './api/_lib/gemini';
+import { handleNeonMailApiRequest } from './api/_lib/neonMailApi';
 
 const MAX_BODY_BYTES = 64 * 1024;
+const MAX_DB_BODY_BYTES = 512 * 1024;
 const BODY_READ_TIMEOUT_MS = 10_000;
 
 function geminiDevApi(envKey: string | undefined): Plugin {
@@ -17,7 +19,10 @@ function geminiDevApi(envKey: string | undefined): Plugin {
         const send = (status: number, body: object) => {
           if (res.writableEnded) return;
           res.statusCode = status;
-          res.setHeader('Content-Type', 'application/json');
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-store');
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
           res.end(JSON.stringify(body));
         };
         const chunks: Buffer[] = [];
@@ -57,9 +62,86 @@ function geminiDevApi(envKey: string | undefined): Plugin {
           }
         }
         try {
+          const ip = extractTrustedClientIp(req.headers, req.socket.remoteAddress);
           const { status, body: result } = await handleGeminiRequest(
-            { method: req.method ?? '', body, ip: req.socket.remoteAddress ?? 'unknown' },
+            { method: req.method ?? '', body, ip, headers: req.headers },
             process.env.GEMINI_API_KEY ?? envKey,
+          );
+          send(status, result);
+        } catch {
+          send(500, { error: 'Erro interno ao processar requisição.' });
+        }
+      });
+    },
+  };
+}
+
+function neonMailDevApi(envVars: Record<string, string>): Plugin {
+  return {
+    name: 'neon-mail-dev-api',
+    configureServer(server) {
+      server.middlewares.use('/api/db/mail', async (req, res) => {
+        const send = (status: number, body: object) => {
+          if (res.writableEnded) return;
+          res.statusCode = status;
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-store');
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+          res.end(JSON.stringify(body));
+        };
+
+        const chunks: Buffer[] = [];
+        let size = 0;
+        let timedOut = false;
+        const readTimer = setTimeout(() => {
+          timedOut = true;
+          send(408, { error: 'Tempo limite de leitura da requisição excedido.' });
+          req.destroy();
+        }, BODY_READ_TIMEOUT_MS);
+
+        try {
+          for await (const chunk of req) {
+            if (timedOut) return;
+            size += chunk.length;
+            if (size > MAX_DB_BODY_BYTES) {
+              send(413, { error: 'Requisição muito grande.' });
+              return;
+            }
+            chunks.push(chunk);
+          }
+        } catch {
+          send(400, { error: 'Conexão interrompida ao ler a requisição.' });
+          return;
+        } finally {
+          clearTimeout(readTimer);
+        }
+
+        if (timedOut) return;
+        let body: unknown;
+        if (chunks.length) {
+          try {
+            body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          } catch {
+            send(400, { error: 'Requisição inválida.' });
+            return;
+          }
+        }
+        try {
+          const ip = extractTrustedClientIp(req.headers, req.socket.remoteAddress);
+          const mergedEnv = {
+            NODE_ENV: process.env.NODE_ENV ?? envVars.NODE_ENV,
+            VERCEL_ENV: process.env.VERCEL_ENV ?? envVars.VERCEL_ENV,
+            NEON_ENV: process.env.NEON_ENV ?? envVars.NEON_ENV,
+            NEON_BRANCH: process.env.NEON_BRANCH ?? envVars.NEON_BRANCH,
+            DATABASE_URL: process.env.DATABASE_URL ?? envVars.DATABASE_URL,
+            DATABASE_URL_UNPOOLED: process.env.DATABASE_URL_UNPOOLED ?? envVars.DATABASE_URL_UNPOOLED,
+            DATABASE_URL_PREVIEW: process.env.DATABASE_URL_PREVIEW ?? envVars.DATABASE_URL_PREVIEW,
+            DATABASE_URL_TEST: process.env.DATABASE_URL_TEST ?? envVars.DATABASE_URL_TEST,
+          };
+          const { status, body: result } = await handleNeonMailApiRequest(
+            { method: req.method ?? '', url: req.url, body, ip, headers: req.headers },
+            { env: mergedEnv },
           );
           send(status, result);
         } catch {
@@ -88,6 +170,7 @@ export default defineConfig(({ mode }) => {
         tailwindcss(),
         react(),
         geminiDevApi(env.GEMINI_API_KEY),
+        neonMailDevApi(env),
         VitePWA({
           registerType: 'autoUpdate',
           includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],

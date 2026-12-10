@@ -1,4 +1,6 @@
+import { createVerify } from 'node:crypto';
 import { GoogleGenAI } from '@google/genai';
+import firebaseConfig from '../../firebase-applet-config.json';
 import {
   createSlidingWindowRateLimiter,
   RequestTimeoutError,
@@ -10,22 +12,197 @@ type Tool = 'search' | 'maps';
 type HistoryItem = { role: 'user' | 'assistant'; text: string };
 type GeminiInput = { task: Task; prompt: string; history: HistoryItem[]; tool: Tool };
 type GeminiResult = { status: number; body: object };
+export type RequestHeaders = Record<string, string | string[] | undefined>;
+export type VerifiedUser = { uid: string };
+export type IdTokenVerifier = (token: string) => Promise<VerifiedUser | null>;
 
 const MODEL = 'gemini-4-hydrogen';
 const MAX_TEXT = 4000;
 const MAX_HISTORY = 20;
 const RATE_LIMIT = 20;
+const IP_RATE_LIMIT = 40;
 const RATE_WINDOW_MS = 60_000;
-const MAX_TRACKED_IPS = 1000;
+const MAX_TRACKED_KEYS = 1000;
 const UPSTREAM_TIMEOUT_MS = 25_000;
+const CERT_FETCH_TIMEOUT_MS = 5_000;
 const MAX_CACHED_CLIENTS = 4;
+const CLOCK_SKEW_SECONDS = 300;
+const DEFAULT_CERT_TTL_MS = 60 * 60 * 1000;
+const FIREBASE_CERTS_URL =
+  'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
+const EXPECTED_REQUESTED_WITH = 'GoogleOS';
 const SYSTEM_INSTRUCTION =
   'Você é um assistente inteligente do Google Workspace OS. Você ajuda o usuário a gerenciar seus e-mails, arquivos do Drive, agenda e tarefas. Seja conciso, útil e amigável. Use formatação Markdown simples quando necessário.';
 
 const RETRY_DELAY_MS = 500;
 
-const rateLimiter = createSlidingWindowRateLimiter(RATE_LIMIT, RATE_WINDOW_MS, MAX_TRACKED_IPS);
+const userRateLimiter = createSlidingWindowRateLimiter(RATE_LIMIT, RATE_WINDOW_MS, MAX_TRACKED_KEYS);
+const ipRateLimiter = createSlidingWindowRateLimiter(IP_RATE_LIMIT, RATE_WINDOW_MS, MAX_TRACKED_KEYS);
 const clientCache = new Map<string, GoogleGenAI>();
+
+let cachedCerts: { certs: Record<string, string>; expiresAt: number } | null = null;
+
+function readHeader(headers: RequestHeaders | undefined, name: string): string {
+  if (!headers) return '';
+  const target = name.toLowerCase();
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === target) {
+      if (Array.isArray(value)) return (value[0] ?? '').trim();
+      return typeof value === 'string' ? value.trim() : '';
+    }
+  }
+  return '';
+}
+
+function normalizeHost(rawHost: string): string {
+  return rawHost.split(',')[0].trim().toLowerCase();
+}
+
+export function extractTrustedClientIp(
+  headers: RequestHeaders | undefined,
+  remoteAddress?: string | null,
+): string {
+  // Never trust client-prepended x-forwarded-for[0]; prefer platform-injected headers or socket IP.
+  const vercelIp = readHeader(headers, 'x-vercel-forwarded-for').split(',')[0].trim();
+  const realIp = readHeader(headers, 'x-real-ip');
+  const socketIp = typeof remoteAddress === 'string' ? remoteAddress.trim() : '';
+  const chosen = vercelIp || realIp || socketIp || 'unknown';
+  return chosen.slice(0, 64);
+}
+
+export function isSameOriginRequest(headers: RequestHeaders | undefined): boolean {
+  const requestedWith = readHeader(headers, 'x-requested-with');
+  if (requestedWith !== EXPECTED_REQUESTED_WITH) return false;
+
+  const expectedHost = normalizeHost(
+    readHeader(headers, 'x-forwarded-host') || readHeader(headers, 'host'),
+  );
+  const origin = readHeader(headers, 'origin');
+  const referer = readHeader(headers, 'referer');
+
+  if (origin) {
+    if (!expectedHost) return false;
+    try {
+      const originHost = new URL(origin).host.toLowerCase();
+      return originHost === expectedHost;
+    } catch {
+      return false;
+    }
+  }
+
+  if (referer) {
+    if (!expectedHost) return false;
+    try {
+      const refererHost = new URL(referer).host.toLowerCase();
+      return refererHost === expectedHost;
+    } catch {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+function decodeBase64UrlJson(segment: string): Record<string, unknown> | null {
+  try {
+    const raw = Buffer.from(segment, 'base64url').toString('utf8');
+    const parsed: unknown = JSON.parse(raw);
+    return typeof parsed === 'object' && parsed !== null ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function getFirebasePublicCerts(forceRefresh = false): Promise<Record<string, string>> {
+  const now = Date.now();
+  if (!forceRefresh && cachedCerts && cachedCerts.expiresAt > now) {
+    return cachedCerts.certs;
+  }
+  const response = await withTimeout(
+    fetch(FIREBASE_CERTS_URL, { method: 'GET' }),
+    CERT_FETCH_TIMEOUT_MS,
+    'Tempo limite ao carregar chaves públicas do Firebase.',
+  );
+  if (!response.ok) {
+    throw new Error(`Failed to fetch Firebase certs (${response.status})`);
+  }
+  const certs = (await response.json()) as Record<string, string>;
+  const cacheControl = response.headers.get('cache-control') ?? '';
+  const maxAgeMatch = /max-age=(\d+)/i.exec(cacheControl);
+  const ttlMs = maxAgeMatch ? Math.max(60, Number(maxAgeMatch[1])) * 1000 : DEFAULT_CERT_TTL_MS;
+  cachedCerts = { certs, expiresAt: now + ttlMs };
+  return certs;
+}
+
+export function verifySignedJwtWithKey(
+  token: string,
+  publicKeyPem: string,
+  projectId: string,
+  nowSec = Math.floor(Date.now() / 1000),
+): VerifiedUser | null {
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const [rawHeader, rawPayload, rawSignature] = parts;
+  const header = decodeBase64UrlJson(rawHeader);
+  const payload = decodeBase64UrlJson(rawPayload);
+  if (!header || !payload) return null;
+  if (header.alg !== 'RS256') return null;
+
+  const expectedIssuer = `https://securetoken.google.com/${projectId}`;
+  const sub = payload.sub;
+  const exp = payload.exp;
+  const iat = payload.iat;
+  const authTime = payload.auth_time;
+
+  if (payload.aud !== projectId || payload.iss !== expectedIssuer) return null;
+  if (typeof sub !== 'string' || sub.length === 0 || sub.length > 128) return null;
+  if (typeof exp !== 'number' || exp <= nowSec) return null;
+  if (typeof iat !== 'number' || iat > nowSec + CLOCK_SKEW_SECONDS) return null;
+  if (typeof authTime === 'number' && authTime > nowSec + CLOCK_SKEW_SECONDS) return null;
+
+  try {
+    const verifier = createVerify('RSA-SHA256');
+    verifier.update(`${rawHeader}.${rawPayload}`);
+    verifier.end();
+    const signature = Buffer.from(rawSignature, 'base64url');
+    if (!verifier.verify(publicKeyPem, signature)) return null;
+    return { uid: sub };
+  } catch {
+    return null;
+  }
+}
+
+export async function verifyFirebaseIdToken(
+  token: string,
+  projectId = process.env.FIREBASE_PROJECT_ID || firebaseConfig.projectId,
+): Promise<VerifiedUser | null> {
+  if (!token || !projectId) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const header = decodeBase64UrlJson(parts[0]);
+  const kid = typeof header?.kid === 'string' ? header.kid : '';
+  if (!kid || header?.alg !== 'RS256') return null;
+
+  try {
+    let certs = await getFirebasePublicCerts(false);
+    let cert = certs[kid];
+    if (!cert) {
+      certs = await getFirebasePublicCerts(true);
+      cert = certs[kid];
+    }
+    if (!cert) return null;
+    return verifySignedJwtWithKey(token, cert, projectId);
+  } catch {
+    return null;
+  }
+}
+
+function extractBearerToken(headers: RequestHeaders | undefined): string | null {
+  const authHeader = readHeader(headers, 'authorization');
+  if (!authHeader.toLowerCase().startsWith('bearer ')) return null;
+  const token = authHeader.slice(7).trim();
+  return token.length > 0 && token.length <= 4096 ? token : null;
+}
 
 function getGeminiClient(apiKey: string): GoogleGenAI {
   const existing = clientCache.get(apiKey);
@@ -84,14 +261,43 @@ function parseInput(body: unknown): GeminiInput | null {
 }
 
 export async function handleGeminiRequest(
-  input: { method: string; body: unknown; ip: string },
+  input: {
+    method: string;
+    body: unknown;
+    ip: string;
+    headers?: RequestHeaders;
+  },
   apiKey: string | undefined,
+  options?: { verifyIdToken?: IdTokenVerifier },
 ): Promise<GeminiResult> {
   if (input.method !== 'POST') return { status: 405, body: { error: 'Método não permitido.' } };
+  if (!isSameOriginRequest(input.headers)) {
+    return { status: 403, body: { error: 'Origem da requisição não permitida.' } };
+  }
+  if (ipRateLimiter.isLimited(`ip:${input.ip}`)) {
+    return { status: 429, body: { error: 'Muitas requisições. Tente em instantes.' } };
+  }
+
+  const token = extractBearerToken(input.headers);
+  if (!token) {
+    return {
+      status: 401,
+      body: { error: 'Faça login com sua conta Google para usar o assistente em nuvem.' },
+    };
+  }
+  const verifier = options?.verifyIdToken ?? verifyFirebaseIdToken;
+  const verifiedUser = await verifier(token);
+  if (!verifiedUser) {
+    return {
+      status: 401,
+      body: { error: 'Sessão expirada ou inválida. Entre novamente com sua conta Google.' },
+    };
+  }
+
   const parsed = parseInput(input.body);
   if (!parsed) return { status: 400, body: { error: 'Requisição inválida.' } };
   if (!apiKey) return { status: 503, body: { error: 'IA não configurada.' } };
-  if (rateLimiter.isLimited(input.ip)) {
+  if (userRateLimiter.isLimited(`uid:${verifiedUser.uid}`)) {
     return { status: 429, body: { error: 'Muitas requisições. Tente em instantes.' } };
   }
 
@@ -146,4 +352,5 @@ export async function handleGeminiRequest(
     return { status: 502, body: { error: 'Não foi possível responder agora.' } };
   }
 }
+
 

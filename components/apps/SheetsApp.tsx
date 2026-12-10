@@ -6,11 +6,12 @@ import {
   BarChart3, LineChart, PieChart, Table2, Sparkles, CheckSquare, ChevronDown,
   Copy, FileSpreadsheet, ArrowUpDown, Layers, Lock, Unlock,
   Check, Calendar, FileText, Sigma, Columns, Combine, SplitSquareVertical,
-  User, Link2, ExternalLink, WrapText, Grid, EyeOff, Eye, ArrowLeftRight, Globe, Send, RotateCcw
+  User, Link2, ExternalLink, WrapText, Grid, EyeOff, Eye, ArrowLeftRight, Globe, Send, RotateCcw, CloudUpload
 } from 'lucide-react';
 import { GoogleIcons } from '../GoogleIcons';
 import { bridge, DriveItem, Permission } from '../../utils/GASBridge';
-import { encodeBase64Utf8, escapeHtml } from '../../utils/sanitize';
+import { encodeBase64Utf8, escapeHtml, sanitizeSafeUrl } from '../../utils/sanitize';
+import { fastClone } from '../../utils/perfUtils';
 import {
   NumberFormatType,
   CellStyle,
@@ -61,6 +62,59 @@ interface SheetsAppProps {
   showToast?: (msg: string) => void;
   isDarkMode?: boolean;
 }
+
+interface InlineCellInputProps {
+  initialValue: string;
+  formulaBarRef: React.RefObject<HTMLInputElement | null>;
+  onCommit: (value: string, move?: 'enter' | 'shift-enter' | 'tab' | 'shift-tab') => void;
+  onCancel: () => void;
+}
+
+const InlineCellInput: React.FC<InlineCellInputProps> = React.memo(
+  ({ initialValue, formulaBarRef, onCommit, onCancel }) => {
+    const [draft, setDraft] = useState(initialValue);
+    const committedRef = useRef(false);
+
+    const finalize = (move?: 'enter' | 'shift-enter' | 'tab' | 'shift-tab') => {
+      if (committedRef.current) return;
+      committedRef.current = true;
+      onCommit(draft, move);
+    };
+
+    return (
+      <input
+        autoFocus
+        type="text"
+        value={draft}
+        onChange={(e) => {
+          const val = e.target.value;
+          setDraft(val);
+          if (formulaBarRef.current) {
+            formulaBarRef.current.value = val;
+          }
+        }}
+        onBlur={() => finalize()}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            finalize(e.shiftKey ? 'shift-enter' : 'enter');
+          } else if (e.key === 'Tab') {
+            e.preventDefault();
+            finalize(e.shiftKey ? 'shift-tab' : 'tab');
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            committedRef.current = true;
+            if (formulaBarRef.current) {
+              formulaBarRef.current.value = initialValue;
+            }
+            onCancel();
+          }
+        }}
+        className="w-full h-full bg-white text-gray-900 px-1 outline-none font-mono text-xs"
+      />
+    );
+  },
+);
 
 const TOTAL_ROWS = 40;
 const TOTAL_COLS = 14; // A..N
@@ -164,6 +218,7 @@ export default function SheetsApp({
   const [activeSheetId, setActiveSheetId] = useState<string>(() => doc.sheets[0]?.id || 'tab_1');
   const [driveSheets, setDriveSheets] = useState<DriveItem[]>([]);
   const [saveState, setSaveState] = useState<'saved' | 'saving'>('saved');
+  const [syncingCloud, setSyncingCloud] = useState<boolean>(false);
 
   // Selection & Editing States
   const [selectedCoord, setSelectedCoord] = useState<{ r: number; c: number }>({ r: 0, c: 0 });
@@ -172,6 +227,7 @@ export default function SheetsApp({
   const [isAutoFilling, setIsAutoFilling] = useState(false);
   const [editingCellId, setEditingCellId] = useState<string | null>(null);
   const [formulaInput, setFormulaInput] = useState<string>('');
+  const formulaBarInputRef = useRef<HTMLInputElement | null>(null);
   const [nameBoxInput, setNameBoxInput] = useState<string>('A1');
   const [showFormulaAutocomplete, setShowFormulaAutocomplete] = useState(false);
 
@@ -279,33 +335,104 @@ export default function SheetsApp({
 
   useEffect(() => {
     if (!data?.id || data.id === doc.id) return;
+    let cancelled = false;
     if (saveTimerRef.current) {
       clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
     }
-    try {
-      const saved = localStorage.getItem(`workspace_sheet_doc_v2_${data.id}`);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (parsed && Array.isArray(parsed.sheets) && parsed.sheets.length > 0) {
-          setDoc(parsed);
-          setActiveSheetId(parsed.sheets[0].id);
-          setUndoStack([]);
-          setRedoStack([]);
-          setEditingCellId(null);
-          return;
+
+    const loadSheet = async () => {
+      // For remote Google Sheets, prefer fresh remote multi-tab grid before falling back to local cache
+      if (bridge.isRemoteDriveFile(data.id)) {
+        try {
+          const remoteRes = await bridge.getFileContent(data.id);
+          if (!cancelled && remoteRes.success && remoteRes.data) {
+            const parsedRemote = JSON.parse(remoteRes.data) as {
+              sheetName?: string;
+              grid?: Record<string, string>;
+              tabs?: Array<{ sheetId?: number; name: string; grid: Record<string, string> }>;
+            };
+            if (parsedRemote && (Array.isArray(parsedRemote.tabs) || (parsedRemote.grid && typeof parsedRemote.grid === 'object'))) {
+              const nextDoc = createBlankSpreadsheet(data.id, data.name || 'Planilha Google');
+              const baseTemplate = nextDoc.sheets[0];
+              const remoteTabs =
+                Array.isArray(parsedRemote.tabs) && parsedRemote.tabs.length > 0
+                  ? parsedRemote.tabs
+                  : [{ sheetId: 0, name: parsedRemote.sheetName || baseTemplate.name, grid: parsedRemote.grid || {} }];
+              nextDoc.sheets = remoteTabs.map((t, idx) => {
+                const cells: Record<string, SheetCell> = {};
+                for (const [cellId, rawVal] of Object.entries(t.grid || {})) {
+                  cells[cellId] = { raw: String(rawVal) };
+                }
+                return {
+                  ...baseTemplate,
+                  id: `sheet_remote_${t.sheetId ?? idx}`,
+                  name: t.name || `Página${idx + 1}`,
+                  cells,
+                };
+              });
+              setDoc(nextDoc);
+              setActiveSheetId(nextDoc.sheets[0].id);
+              setUndoStack([]);
+              setRedoStack([]);
+              setEditingCellId(null);
+              return;
+            }
+          }
+        } catch {
+          // fallback to local cache below
         }
       }
-    } catch {
-      // ignore
-    }
-    const nextDoc = createBlankSpreadsheet(data.id, data.name || 'Planilha sem título');
-    setDoc(nextDoc);
-    setActiveSheetId(nextDoc.sheets[0].id);
-    setUndoStack([]);
-    setRedoStack([]);
-    setEditingCellId(null);
+
+      if (cancelled) return;
+      try {
+        const saved = localStorage.getItem(`workspace_sheet_doc_v2_${data.id}`);
+        if (saved) {
+          const parsed = JSON.parse(saved);
+          if (parsed && Array.isArray(parsed.sheets) && parsed.sheets.length > 0) {
+            setDoc(parsed);
+            setActiveSheetId(parsed.sheets[0].id);
+            setUndoStack([]);
+            setRedoStack([]);
+            setEditingCellId(null);
+            return;
+          }
+        }
+      } catch {
+        // ignore
+      }
+      const nextDoc = createBlankSpreadsheet(data.id, data.name || 'Planilha sem título');
+      setDoc(nextDoc);
+      setActiveSheetId(nextDoc.sheets[0].id);
+      setUndoStack([]);
+      setRedoStack([]);
+      setEditingCellId(null);
+    };
+
+    void loadSheet();
+    return () => {
+      cancelled = true;
+    };
   }, [data?.id, data?.name, doc.id]);
+
+  const handleSyncSheetToGoogle = useCallback(async () => {
+    if (!bridge.isRemoteDriveFile(doc.id) || syncingCloud) return;
+    setSyncingCloud(true);
+    try {
+      const ok = await bridge.syncSpreadsheetTabsToGoogle(
+        doc.id,
+        doc.sheets.map((s) => ({ name: s.name, cells: s.cells })),
+        doc.title,
+      );
+      if (ok) {
+        showToast?.(`Todas as ${doc.sheets.length} aba(s) e estilos salvos no Google Sheets`);
+      }
+    } catch {
+      showToast?.('Não foi possível salvar no Google Sheets. Verifique sua conexão.');
+    } finally {
+      setSyncingCloud(false);
+    }
+  }, [doc.id, doc.title, doc.sheets, syncingCloud, showToast]);
 
   useEffect(() => {
     setSaveState('saving');
@@ -371,14 +498,14 @@ export default function SheetsApp({
   }, [activeCellId, selectedRangeString, activeSheet?.id]);
 
   const pushHistory = useCallback(() => {
-    setUndoStack((prev) => [...prev.slice(-24), JSON.parse(JSON.stringify(doc.sheets))]);
+    setUndoStack((prev) => [...prev.slice(-24), fastClone(doc.sheets)]);
     setRedoStack([]);
   }, [doc.sheets]);
 
   const handleUndo = useCallback(() => {
     if (undoStack.length === 0) return;
     const previous = undoStack[undoStack.length - 1];
-    setRedoStack((r) => [...r, JSON.parse(JSON.stringify(doc.sheets))]);
+    setRedoStack((r) => [...r, fastClone(doc.sheets)]);
     setUndoStack((u) => u.slice(0, -1));
     setDoc((prev) => ({ ...prev, sheets: previous }));
     notify('Ação desfeita.');
@@ -387,7 +514,7 @@ export default function SheetsApp({
   const handleRedo = useCallback(() => {
     if (redoStack.length === 0) return;
     const next = redoStack[redoStack.length - 1];
-    setUndoStack((u) => [...u, JSON.parse(JSON.stringify(doc.sheets))]);
+    setUndoStack((u) => [...u, fastClone(doc.sheets)]);
     setRedoStack((r) => r.slice(0, -1));
     setDoc((prev) => ({ ...prev, sheets: next }));
     notify('Ação refeita.');
@@ -672,7 +799,7 @@ export default function SheetsApp({
       const activeTag = document.activeElement?.tagName.toLowerCase();
       const isInputFocused = activeTag === 'input' || activeTag === 'textarea' || activeTag === 'select';
 
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'h') {
+      if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'h' || e.key.toLowerCase() === 'f')) {
         e.preventDefault();
         setShowFindReplaceModal(true);
         return;
@@ -711,7 +838,17 @@ export default function SheetsApp({
           else setSelectionEnd((s) => ({ r: Math.max(0, s.r - 1), c: s.c }));
           return e.shiftKey ? p : next;
         });
-      } else if (e.key === 'ArrowRight' || e.key === 'Tab') {
+      } else if (e.key === 'Tab') {
+        e.preventDefault();
+        setSelectedCoord((p) => {
+          const next = {
+            r: p.r,
+            c: e.shiftKey ? Math.max(0, p.c - 1) : Math.min(TOTAL_COLS - 1, p.c + 1),
+          };
+          setSelectionEnd(next);
+          return next;
+        });
+      } else if (e.key === 'ArrowRight') {
         e.preventDefault();
         setSelectedCoord((p) => {
           const next = { r: p.r, c: Math.min(TOTAL_COLS - 1, p.c + 1) };
@@ -740,6 +877,11 @@ export default function SheetsApp({
           return { ...sheet, cells: nextCells };
         });
         setFormulaInput('');
+      } else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        // Direct typing into any selected cell (Google Sheets / Excel behavior)
+        e.preventDefault();
+        setFormulaInput(e.key);
+        setEditingCellId(activeCellId);
       }
     };
 
@@ -760,31 +902,46 @@ export default function SheetsApp({
     updateActiveSheet,
   ]);
 
-  // Column resize & AutoFill pointerup
+  // Column resize (RAF-coalesced) & AutoFill pointerup
   useEffect(() => {
-    const handlePointerMove = (e: PointerEvent) => {
+    let rafId = 0;
+    let latestClientX = 0;
+    const applyColResize = () => {
+      rafId = 0;
       if (!resizingColRef.current) return;
       const { col, startX, startWidth } = resizingColRef.current;
-      const nextWidth = Math.max(68, Math.min(420, startWidth + (e.clientX - startX)));
+      const nextWidth = Math.max(68, Math.min(420, Math.round(startWidth + (latestClientX - startX))));
       setDoc((prev) => ({
         ...prev,
         sheets: prev.sheets.map((s) =>
           s.id === activeSheet.id
-            ? { ...s, colWidths: { ...(s.colWidths || {}), [col]: nextWidth } }
+            ? (s.colWidths?.[col] === nextWidth
+                ? s
+                : { ...s, colWidths: { ...(s.colWidths || {}), [col]: nextWidth } })
             : s
         ),
       }));
     };
+    const handlePointerMove = (e: PointerEvent) => {
+      if (!resizingColRef.current) return;
+      latestClientX = e.clientX;
+      if (!rafId) rafId = requestAnimationFrame(applyColResize);
+    };
     const handlePointerUp = () => {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
       resizingColRef.current = null;
       if (isSelectingCells) setIsSelectingCells(false);
       if (isAutoFilling) {
         setIsAutoFilling(false);
       }
     };
-    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointermove', handlePointerMove, { passive: true });
     window.addEventListener('pointerup', handlePointerUp);
     return () => {
+      if (rafId) cancelAnimationFrame(rafId);
       window.removeEventListener('pointermove', handlePointerMove);
       window.removeEventListener('pointerup', handlePointerUp);
     };
@@ -1308,6 +1465,46 @@ export default function SheetsApp({
   const hasHiddenRowsOrCols =
     (activeSheet.hiddenRows?.length || 0) > 0 || (activeSheet.hiddenCols?.length || 0) > 0;
 
+  // Pre-compute evaluated values, conditional formatting, and comment lookups once per sheet change
+  // instead of re-evaluating 560+ cells synchronously on every selection/click render.
+  const evaluatedCellMap = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof evaluateCell>>();
+    for (const cellId of Object.keys(activeSheet.cells)) {
+      map.set(
+        cellId,
+        evaluateCell(cellId, activeSheet.cells, doc.namedRanges, new Set(), doc.sheets),
+      );
+    }
+    return map;
+  }, [activeSheet.cells, doc.namedRanges, doc.sheets]);
+
+  const condStyleMap = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof evaluateConditionalFormatting>>();
+    const rules = activeSheet.conditionalRules;
+    if (!rules || rules.length === 0) return map;
+    for (const cellId of Object.keys(activeSheet.cells)) {
+      const style = evaluateConditionalFormatting(
+        cellId,
+        activeSheet.cells,
+        rules,
+        doc.namedRanges,
+        doc.sheets,
+      );
+      if (style) map.set(cellId, style);
+    }
+    return map;
+  }, [activeSheet.cells, activeSheet.conditionalRules, doc.namedRanges, doc.sheets]);
+
+  const activeCommentCellSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const cm of doc.comments || []) {
+      if (cm.sheetId === activeSheet.id && !cm.resolved) {
+        set.add(cm.cellId);
+      }
+    }
+    return set;
+  }, [doc.comments, activeSheet.id]);
+
   const activeCellStyle = activeSheet.cells[activeCellId]?.style || {};
 
   return (
@@ -1459,6 +1656,21 @@ export default function SheetsApp({
                 </span>
               )}
             </button>
+
+            {bridge.isRemoteDriveFile(doc.id) && (
+              <button
+                type="button"
+                data-testid="sheets-cloud-sync-btn"
+                disabled={syncingCloud}
+                onClick={handleSyncSheetToGoogle}
+                className="px-2.5 sm:px-3.5 py-1.5 rounded-full bg-[#1A73E8] hover:bg-[#1557B0] text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm whitespace-nowrap disabled:opacity-60"
+                aria-label="Salvar no Google Sheets"
+                title="Gravar células diretamente no Google Sheets"
+              >
+                <CloudUpload size={14} />
+                <span className="hidden sm:inline">{syncingCloud ? 'Salvando...' : 'Salvar no Sheets'}</span>
+              </button>
+            )}
 
             <button
               onClick={handleOpenShareModal}
@@ -2539,6 +2751,7 @@ export default function SheetsApp({
 
             <div className="flex-1 min-w-[140px] relative">
               <input
+                ref={formulaBarInputRef}
                 type="text"
                 value={formulaInput}
                 onFocus={() => setShowFormulaAutocomplete(true)}
@@ -2546,12 +2759,56 @@ export default function SheetsApp({
                   const val = e.target.value;
                   setFormulaInput(val);
                   setShowFormulaAutocomplete(val.startsWith('='));
-                  commitCellValue(activeCellId, val);
+                }}
+                onBlur={() => {
+                  const existingRaw = activeSheet.cells[activeCellId]?.raw ?? '';
+                  if (formulaInput !== existingRaw) {
+                    commitCellValue(activeCellId, formulaInput);
+                  }
                 }}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') {
+                    e.preventDefault();
+                    const existingRaw = activeSheet.cells[activeCellId]?.raw ?? '';
+                    if (formulaInput !== existingRaw) {
+                      commitCellValue(activeCellId, formulaInput);
+                    }
                     setShowFormulaAutocomplete(false);
                     setEditingCellId(null);
+                    const nextCoord = {
+                      r: e.shiftKey
+                        ? Math.max(0, selectedCoord.r - 1)
+                        : Math.min(TOTAL_ROWS - 1, selectedCoord.r + 1),
+                      c: selectedCoord.c,
+                    };
+                    setSelectedCoord(nextCoord);
+                    setSelectionEnd(nextCoord);
+                    const nextId = coordToCellId(nextCoord.r, nextCoord.c);
+                    setFormulaInput(activeSheet.cells[nextId]?.raw ?? '');
+                  } else if (e.key === 'Tab') {
+                    e.preventDefault();
+                    const existingRaw = activeSheet.cells[activeCellId]?.raw ?? '';
+                    if (formulaInput !== existingRaw) {
+                      commitCellValue(activeCellId, formulaInput);
+                    }
+                    setShowFormulaAutocomplete(false);
+                    setEditingCellId(null);
+                    const nextCoord = {
+                      r: selectedCoord.r,
+                      c: e.shiftKey
+                        ? Math.max(0, selectedCoord.c - 1)
+                        : Math.min(TOTAL_COLS - 1, selectedCoord.c + 1),
+                    };
+                    setSelectedCoord(nextCoord);
+                    setSelectionEnd(nextCoord);
+                    const nextId = coordToCellId(nextCoord.r, nextCoord.c);
+                    setFormulaInput(activeSheet.cells[nextId]?.raw ?? '');
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setFormulaInput(activeSheet.cells[activeCellId]?.raw ?? '');
+                    setShowFormulaAutocomplete(false);
+                    setEditingCellId(null);
+                    formulaBarInputRef.current?.blur();
                   }
                 }}
                 placeholder="Digite um valor ou fórmula (ex: =SOMA(B2:B6), ='Metas & OKRs'!C2)"
@@ -2577,11 +2834,13 @@ export default function SheetsApp({
                   {formulaSuggestions.map((fn) => (
                     <button
                       key={fn.name}
+                      type="button"
+                      onMouseDown={(ev) => ev.preventDefault()}
                       onClick={() => {
                         const nextFormula = `=${fn.name}(`;
                         setFormulaInput(nextFormula);
-                        commitCellValue(activeCellId, nextFormula);
                         setShowFormulaAutocomplete(false);
+                        formulaBarInputRef.current?.focus();
                       }}
                       className="w-full px-2.5 py-1.5 rounded-lg text-left hover:bg-[#0F9D58]/15 flex items-center justify-between gap-2"
                     >
@@ -2757,20 +3016,9 @@ export default function SheetsApp({
                           return null;
                         }
 
-                        const evaluated = evaluateCell(
-                          cellId,
-                          activeSheet.cells,
-                          doc.namedRanges,
-                          new Set(),
-                          doc.sheets
-                        );
-                        const condStyle = evaluateConditionalFormatting(
-                          cellId,
-                          activeSheet.cells,
-                          activeSheet.conditionalRules,
-                          doc.namedRanges,
-                          doc.sheets
-                        );
+                        const evaluated: ReturnType<typeof evaluateCell> =
+                          evaluatedCellMap.get(cellId) ?? { value: '', display: '', isFormula: false };
+                        const condStyle = condStyleMap.get(cellId) ?? null;
 
                         const isPrimaryActive = selectedCoord.r === r && selectedCoord.c === c;
                         const isBottomRightOfSelection =
@@ -2806,9 +3054,7 @@ export default function SheetsApp({
                             ? '#E8EAED'
                             : '#202124');
 
-                        const hasComment = (doc.comments || []).some(
-                          (cm) => cm.sheetId === activeSheet.id && cm.cellId === cellId && !cm.resolved
-                        );
+                        const hasComment = activeCommentCellSet.has(cellId);
 
                         return (
                           <td
@@ -2910,40 +3156,42 @@ export default function SheetsApp({
                             )}
 
                             {editingCellId === cellId ? (
-                              <input
-                                autoFocus
-                                type="text"
-                                value={formulaInput}
-                                onChange={(e) => {
-                                  setFormulaInput(e.target.value);
-                                  commitCellValue(cellId, e.target.value);
+                              <InlineCellInput
+                                initialValue={formulaInput}
+                                formulaBarRef={formulaBarInputRef}
+                                onCancel={() => {
+                                  setFormulaInput(activeSheet.cells[cellId]?.raw ?? '');
+                                  setEditingCellId(null);
                                 }}
-                                onBlur={() => setEditingCellId(null)}
-                                onKeyDown={(e) => {
-                                  if (e.key === 'Enter') {
-                                    setEditingCellId(null);
-                                    setSelectedCoord((prev) => ({
-                                      r: Math.min(TOTAL_ROWS - 1, prev.r + 1),
-                                      c: prev.c,
-                                    }));
-                                    setSelectionEnd((prev) => ({
-                                      r: Math.min(TOTAL_ROWS - 1, prev.r + 1),
-                                      c: prev.c,
-                                    }));
-                                  } else if (e.key === 'Tab') {
-                                    e.preventDefault();
-                                    setEditingCellId(null);
-                                    setSelectedCoord((prev) => ({
-                                      r: prev.r,
-                                      c: Math.min(TOTAL_COLS - 1, prev.c + 1),
-                                    }));
-                                    setSelectionEnd((prev) => ({
-                                      r: prev.r,
-                                      c: Math.min(TOTAL_COLS - 1, prev.c + 1),
-                                    }));
+                                onCommit={(val, move) => {
+                                  setFormulaInput(val);
+                                  const existingRaw = activeSheet.cells[cellId]?.raw ?? '';
+                                  if (val !== existingRaw) {
+                                    commitCellValue(cellId, val);
+                                  }
+                                  setEditingCellId(null);
+                                  if (move === 'enter' || move === 'shift-enter') {
+                                    const delta = move === 'shift-enter' ? -1 : 1;
+                                    setSelectedCoord((prev) => {
+                                      const next = {
+                                        r: Math.max(0, Math.min(TOTAL_ROWS - 1, prev.r + delta)),
+                                        c: prev.c,
+                                      };
+                                      setSelectionEnd(next);
+                                      return next;
+                                    });
+                                  } else if (move === 'tab' || move === 'shift-tab') {
+                                    const delta = move === 'shift-tab' ? -1 : 1;
+                                    setSelectedCoord((prev) => {
+                                      const next = {
+                                        r: prev.r,
+                                        c: Math.max(0, Math.min(TOTAL_COLS - 1, prev.c + delta)),
+                                      };
+                                      setSelectionEnd(next);
+                                      return next;
+                                    });
                                   }
                                 }}
-                                className="w-full h-full bg-white text-gray-900 px-1 outline-none font-mono text-xs"
                               />
                             ) : cell?.smartChip ? (
                               <span
@@ -2965,11 +3213,11 @@ export default function SheetsApp({
                                 )}
                                 <span>{cell.smartChip.label}</span>
                               </span>
-                            ) : cell?.linkUrl ? (
+                            ) : cell?.linkUrl && sanitizeSafeUrl(cell.linkUrl, { allowMailto: true }) ? (
                               <a
-                                href={cell.linkUrl}
+                                href={sanitizeSafeUrl(cell.linkUrl, { allowMailto: true })}
                                 target="_blank"
-                                rel="noreferrer"
+                                rel="noopener noreferrer"
                                 onClick={(e) => e.stopPropagation()}
                                 className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 underline hover:opacity-80"
                               >
@@ -4064,14 +4312,19 @@ export default function SheetsApp({
             <div className="flex justify-end gap-2 mt-4">
               <button
                 onClick={() => {
+                  const safeUrl = sanitizeSafeUrl(linkUrlInput, { allowMailto: true });
+                  if (!safeUrl) {
+                    notify('URL inválida. Informe um link seguro iniciado com http://, https:// ou mailto:.');
+                    return;
+                  }
                   updateActiveSheet((sheet) => ({
                     ...sheet,
                     cells: {
                       ...sheet.cells,
                       [activeCellId]: {
                         ...(sheet.cells[activeCellId] || {}),
-                        raw: linkTextInput.trim() || linkUrlInput.trim(),
-                        linkUrl: linkUrlInput.trim(),
+                        raw: linkTextInput.trim() || safeUrl,
+                        linkUrl: safeUrl,
                       },
                     },
                   }));

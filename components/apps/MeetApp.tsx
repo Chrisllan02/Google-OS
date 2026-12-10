@@ -42,6 +42,7 @@ import {
   Trash2,
   Lock,
   Unlock,
+  ExternalLink,
 } from 'lucide-react';
 import { GoogleIcons } from '../GoogleIcons';
 import { bridge, type AppOpenPayload, type CalendarEvent, type DashboardData } from '../../utils/GASBridge';
@@ -51,6 +52,8 @@ import {
   generateMeetingCode,
   formatLocalDateInput,
   normalizeMeetingCode,
+  buildMeetHostPeerId,
+  buildOfficialMeetUrl,
   formatCallDuration,
   computeGridColumns,
   filterUpcomingMeetMeetings,
@@ -61,13 +64,22 @@ import {
   markQuestionAnswered,
   resolveSpotlightParticipant,
   formatMeetingSummaryHtml,
+  sanitizeMeetPeerMessage,
   type MeetLayoutMode,
   type MeetParticipant,
+  type MeetPeerMessage,
   type WaitingGuest,
   type MeetPoll,
   type MeetQuestion,
   type MeetCaption,
 } from '../../utils/meetLogic';
+import { getCalendarEventKey } from '../../utils/calendarLogic';
+import {
+  isDesktopShellAvailable,
+  openOfficialMeetInDesktop,
+  updateOfficialMeetBounds,
+  closeOfficialMeetInDesktop,
+} from '../../utils/desktopMeetBridge';
 
 interface SpeechRecognitionResultEventLike {
   results: ArrayLike<{ 0?: { transcript?: string } }>;
@@ -90,16 +102,7 @@ interface WindowWithWebMedia extends Window {
   webkitAudioContext?: typeof AudioContext;
 }
 
-type MeetDataMessage =
-  | { type: 'chat'; senderName?: string; message: string }
-  | { type: 'emoji'; emoji: string }
-  | { type: 'status'; mic?: boolean; cam?: boolean; handRaised?: boolean; name?: string; isScreenSharing?: boolean }
-  | { type: 'poll_vote'; pollId: string; optionId: string }
-  | { type: 'qa_add'; question?: MeetQuestion };
-
-function isMeetDataMessage(value: unknown): value is MeetDataMessage {
-  return typeof value === 'object' && value !== null && 'type' in value && typeof (value as { type: unknown }).type === 'string';
-}
+type MeetDataMessage = MeetPeerMessage;
 
 interface MeetAppProps {
   onClose: () => void;
@@ -188,33 +191,9 @@ const ParticipantTile: React.FC<{
             className="w-full h-full object-contain bg-[#111317]"
           />
         ) : (
-          <div className="w-full h-full bg-[#131720] flex flex-col items-center justify-center p-6 text-center">
-            <div className="w-full max-w-2xl rounded-xl border border-white/10 bg-[#1B212C] p-6 shadow-2xl">
-              <div className="flex items-center justify-between border-b border-white/10 pb-3 mb-4">
-                <div className="flex items-center gap-2 text-xs text-[#8AB4F8] font-medium">
-                  <MonitorUp size={15} />
-                  <span>Apresentação de Tela · Google Workspace OS</span>
-                </div>
-                <span className="text-[11px] text-white/50 font-mono tabular-nums">1080p · Compartilhado</span>
-              </div>
-              <div className="grid grid-cols-3 gap-3 text-left mb-4">
-                <div className="rounded-lg bg-white/5 p-3 border border-white/5">
-                  <div className="text-[11px] text-white/50">ARR Q1 2026</div>
-                  <div className="text-lg font-semibold text-white tabular-nums mt-0.5">R$ 18,4M</div>
-                </div>
-                <div className="rounded-lg bg-white/5 p-3 border border-white/5">
-                  <div className="text-[11px] text-white/50">Net Retention</div>
-                  <div className="text-lg font-semibold text-emerald-400 tabular-nums mt-0.5">128%</div>
-                </div>
-                <div className="rounded-lg bg-white/5 p-3 border border-white/5">
-                  <div className="text-[11px] text-white/50">Sprint Velocity</div>
-                  <div className="text-lg font-semibold text-[#8AB4F8] tabular-nums mt-0.5">94%</div>
-                </div>
-              </div>
-              <p className="text-xs text-white/60">
-                Sua janela do Workspace está visível para os participantes desta chamada.
-              </p>
-            </div>
+          <div className="w-full h-full bg-[#131720] flex flex-col items-center justify-center p-6 text-center gap-2">
+            <MonitorUp size={24} className="text-[#8AB4F8]" />
+            <p className="text-xs text-white/70">Aguardando vídeo da tela compartilhada...</p>
           </div>
         )
       ) : participant.isLocal ? (
@@ -226,7 +205,7 @@ const ParticipantTile: React.FC<{
             playsInline
             className={`w-full h-full object-cover transform scale-x-[-1] transition-all duration-300 ${
               participant.cam ? 'opacity-100' : 'opacity-0'
-            } ${blurEnabled ? 'blur-[2px] brightness-105' : ''}`}
+            }`}
           />
           {!participant.cam && (
             <div className="absolute inset-0 flex items-center justify-center bg-[#282B30]">
@@ -355,6 +334,14 @@ export default function MeetApp({
   const [captions, setCaptions] = useState<MeetCaption[]>([]);
   const [isRecording, setIsRecording] = useState(false);
   const [recordingSeconds, setRecordingSeconds] = useState(0);
+  const [lastRecording, setLastRecording] = useState<{
+    url: string;
+    fileName: string;
+    blob: Blob;
+    sizeBytes: number;
+  } | null>(null);
+  const [uploadingRecording, setUploadingRecording] = useState(false);
+  const [recordingSavedToDrive, setRecordingSavedToDrive] = useState(false);
 
   // Layout & Panels
   const [layoutMode, setLayoutMode] = useState<MeetLayoutMode>('auto');
@@ -366,6 +353,10 @@ export default function MeetApp({
   const [showInviteModal, setShowInviteModal] = useState(false);
   const [inviteName, setInviteName] = useState('');
   const [inviteEmail, setInviteEmail] = useState('');
+  const [isSendingInvite, setIsSendingInvite] = useState(false);
+  const [embeddedMeetUrl, setEmbeddedMeetUrl] = useState<string | null>(null);
+  const embeddedMeetHostRef = useRef<HTMLDivElement>(null);
+  const isDesktopApp = isDesktopShellAvailable();
 
   // Devices
   const [devices, setDevices] = useState<MediaDeviceOption[]>([]);
@@ -397,8 +388,18 @@ export default function MeetApp({
   const localVideoRef = useRef<HTMLVideoElement>(null);
   const screenVideoRef = useRef<HTMLVideoElement>(null);
   const localStream = useRef<MediaStream | null>(null);
+  const blurCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const blurSourceVideoRef = useRef<HTMLVideoElement | null>(null);
+  const blurRafRef = useRef<number | null>(null);
+  const blurStreamRef = useRef<MediaStream | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recordedChunksRef = useRef<Blob[]>([]);
+  const recordingAudioCtxRef = useRef<AudioContext | null>(null);
   const peerRef = useRef<Peer | null>(null);
   const connectionsRef = useRef<Map<string, { call?: MediaConnection; conn?: DataConnection }>>(new Map());
+  const admittedPeersRef = useRef<Set<string>>(new Set());
+  const pendingCallsRef = useRef<Map<string, MediaConnection>>(new Map());
+  const pendingConnsRef = useRef<Map<string, DataConnection>>(new Map());
   const audioContext = useRef<AudioContext | null>(null);
   const analyser = useRef<AnalyserNode | null>(null);
   const dataArray = useRef<Uint8Array | null>(null);
@@ -413,39 +414,136 @@ export default function MeetApp({
   micOnRef.current = micOn;
   camOnRef.current = camOn;
 
-  const toast = (msg: string) => (showToast ? showToast(msg) : console.log(msg));
+  const toast = (msg: string) => {
+    if (showToast) showToast(msg);
+  };
 
   const upcomingMeetings = useMemo(
     () => filterUpcomingMeetMeetings(data?.events || [], currentTime),
     [data?.events, currentTime]
   );
 
+  const enqueueWaitingPeer = (peerId: string, displayName?: string) => {
+    const requestedAt = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    setWaitingGuests((prev) => {
+      const existing = prev.find((w) => w.id === peerId);
+      if (existing) {
+        if (!displayName || existing.name === displayName) return prev;
+        return prev.map((w) => (w.id === peerId ? { ...w, name: displayName } : w));
+      }
+      return [
+        ...prev,
+        {
+          id: peerId,
+          name: displayName || 'Convidado externo',
+          email: '',
+          requestedAt,
+        },
+      ];
+    });
+  };
+
+  const attachPeerListeners = (peer: Peer, fallbackHostId?: string) => {
+    peer.on('open', (id) => {
+      setMyPeerId(id);
+      if (fallbackHostId && id !== fallbackHostId && localStream.current) {
+        try {
+          connectToPeer(fallbackHostId);
+        } catch {
+          // ignore if host not yet listening
+        }
+      }
+    });
+
+    peer.on('call', (call) => {
+      if (admittedPeersRef.current.has(call.peer)) {
+        if (localStream.current) {
+          call.answer(localStream.current);
+          handleMediaCall(call);
+        }
+        return;
+      }
+      // Security: never auto-answer incoming calls; hold in waiting room until host explicitly admits.
+      pendingCallsRef.current.set(call.peer, call);
+      call.on('close', () => {
+        pendingCallsRef.current.delete(call.peer);
+        setWaitingGuests((prev) => prev.filter((w) => w.id !== call.peer));
+      });
+      enqueueWaitingPeer(call.peer);
+      toast('Novo participante aguardando aprovação na sala de espera');
+    });
+
+    peer.on('connection', (conn) => {
+      if (admittedPeersRef.current.has(conn.peer)) {
+        handleDataConnection(conn);
+        return;
+      }
+      // Security: un-admitted peers may only knock with a display name until approved by host.
+      pendingConnsRef.current.set(conn.peer, conn);
+      conn.on('data', (incoming: unknown) => {
+        const parsed = sanitizeMeetPeerMessage(incoming);
+        if (!parsed) return;
+        if (admittedPeersRef.current.has(conn.peer)) {
+          handleIncomingData(conn.peer, parsed);
+          return;
+        }
+        if (parsed.type === 'knock') {
+          enqueueWaitingPeer(conn.peer, parsed.name);
+        }
+      });
+      conn.on('close', () => {
+        pendingConnsRef.current.delete(conn.peer);
+        setWaitingGuests((prev) => prev.filter((w) => w.id !== conn.peer));
+      });
+      enqueueWaitingPeer(conn.peer);
+    });
+
+    peer.on('error', (err: { type?: string }) => {
+      if (err?.type === 'unavailable-id' && fallbackHostId) {
+        // Another device is already hosting this room code — rejoin as a guest connected to that host!
+        peer.destroy();
+        const guestPeer = new Peer();
+        peerRef.current = guestPeer;
+        setIsHost(false);
+        attachPeerListeners(guestPeer, fallbackHostId);
+      }
+    });
+  };
+
+  const bindRoomPeer = (roomCode: string, claimHost: boolean) => {
+    const hostPeerId = buildMeetHostPeerId(roomCode);
+    if (!hostPeerId) return;
+    if (claimHost && peerRef.current?.id === hostPeerId && !peerRef.current.destroyed) {
+      return;
+    }
+    if (claimHost) {
+      if (peerRef.current && !peerRef.current.destroyed) {
+        peerRef.current.destroy();
+      }
+      const hostPeer = new Peer(hostPeerId);
+      peerRef.current = hostPeer;
+      attachPeerListeners(hostPeer, hostPeerId);
+    } else if (!peerRef.current || peerRef.current.destroyed) {
+      const guestPeer = new Peer();
+      peerRef.current = guestPeer;
+      attachPeerListeners(guestPeer, hostPeerId);
+    }
+  };
+
   // Sync PeerJS lifecycle
   useEffect(() => {
     const peer = new Peer();
     peerRef.current = peer;
-
-    peer.on('open', (id) => {
-      setMyPeerId(id);
-    });
-
-    peer.on('call', (call) => {
-      if (localStream.current) {
-        call.answer(localStream.current);
-        handleMediaCall(call);
-      }
-    });
-
-    peer.on('connection', (conn) => {
-      handleDataConnection(conn);
-    });
-
-    peer.on('error', () => {
-      // Quietly handle peer network unavailability in offline/headless mode
-    });
+    attachPeerListeners(peer);
 
     return () => {
-      peer.destroy();
+      pendingCallsRef.current.forEach((c) => c.close());
+      pendingConnsRef.current.forEach((c) => c.close());
+      pendingCallsRef.current.clear();
+      pendingConnsRef.current.clear();
+      admittedPeersRef.current.clear();
+      peerRef.current?.destroy();
+      peerRef.current = null;
       connectionsRef.current.clear();
     };
   }, []);
@@ -474,13 +572,9 @@ export default function MeetApp({
         }
       }
     } catch {
-      // Fallback below
+      // Sem permissão ou dispositivo indisponível
     }
-    setDevices([
-      { deviceId: 'default', label: 'Microfone Padrão (Workspace Audio)', kind: 'audioinput' },
-      { deviceId: 'default', label: 'Alto-falantes Padrão (Sistema)', kind: 'audiooutput' },
-      { deviceId: 'default', label: 'Câmera Integrada HD', kind: 'videoinput' },
-    ]);
+    setDevices([]);
   };
 
   useEffect(() => {
@@ -509,9 +603,14 @@ export default function MeetApp({
     return () => clearInterval(timer);
   }, [view, isRecording]);
 
-  // Clock update
+  // Clock update (only triggers re-render when the displayed minute actually changes)
   useEffect(() => {
-    const timer = setInterval(() => setCurrentTime(new Date()), 1000);
+    const timer = setInterval(() => {
+      const now = new Date();
+      setCurrentTime((prev) =>
+        prev.getMinutes() === now.getMinutes() && prev.getHours() === now.getHours() ? prev : now,
+      );
+    }, 15_000);
     return () => clearInterval(timer);
   }, []);
 
@@ -596,33 +695,48 @@ export default function MeetApp({
     });
   };
 
-  const handleDataConnection = (conn: DataConnection) => {
+  const handleDataConnection = (conn: DataConnection, sendKnock = false) => {
     const existing = connectionsRef.current.get(conn.peer) || {};
     connectionsRef.current.set(conn.peer, { ...existing, conn });
 
-    conn.on('open', () => {
+    const sendInitialStatus = () => {
+      if (sendKnock) {
+        conn.send({ type: 'knock', name: data?.user?.name || 'Usuário' });
+      }
       conn.send({
         type: 'status',
-        mic: micOn,
-        cam: camOn,
+        mic: micOnRef.current,
+        cam: camOnRef.current,
         handRaised,
         name: data?.user?.name || 'Usuário',
       });
-    });
+    };
+
+    if (conn.open) {
+      sendInitialStatus();
+    } else {
+      conn.on('open', sendInitialStatus);
+    }
 
     conn.on('data', (incoming: unknown) => {
-      if (isMeetDataMessage(incoming)) {
-        handleIncomingData(conn.peer, incoming);
+      if (!admittedPeersRef.current.has(conn.peer)) return;
+      const parsed = sanitizeMeetPeerMessage(incoming);
+      if (parsed && parsed.type !== 'knock') {
+        handleIncomingData(conn.peer, parsed);
       }
     });
 
     conn.on('close', () => {
+      connectionsRef.current.delete(conn.peer);
+      admittedPeersRef.current.delete(conn.peer);
       setRemoteParticipants((prev) => prev.filter((p) => p.id !== conn.peer));
     });
   };
 
   const handleIncomingData = (peerId: string, incoming: MeetDataMessage) => {
     switch (incoming.type) {
+      case 'knock':
+        break;
       case 'chat':
         setMessages((prev) => [
           ...prev,
@@ -669,8 +783,8 @@ export default function MeetApp({
   };
 
   const broadcastData = (payload: MeetDataMessage) => {
-    connectionsRef.current.forEach((connObj) => {
-      if (connObj.conn && connObj.conn.open) {
+    connectionsRef.current.forEach((connObj, peerId) => {
+      if (admittedPeersRef.current.has(peerId) && connObj.conn && connObj.conn.open) {
         connObj.conn.send(payload);
       }
     });
@@ -678,10 +792,11 @@ export default function MeetApp({
 
   const connectToPeer = (remoteId: string) => {
     if (!peerRef.current || !localStream.current) return;
+    admittedPeersRef.current.add(remoteId);
     const call = peerRef.current.call(remoteId, localStream.current);
     handleMediaCall(call);
     const conn = peerRef.current.connect(remoteId);
-    handleDataConnection(conn);
+    handleDataConnection(conn, true);
   };
 
   const setupAudioAnalysis = (stream: MediaStream) => {
@@ -698,22 +813,215 @@ export default function MeetApp({
       const bufferLength = analyser.current.frequencyBinCount;
       dataArray.current = new Uint8Array(bufferLength);
 
-      const updateVolume = () => {
-        if (analyser.current && dataArray.current) {
+      let lastSampleAt = 0;
+      let lastLevel = -1;
+      const updateVolume = (now = performance.now()) => {
+        if (now - lastSampleAt >= 100 && analyser.current && dataArray.current) {
+          lastSampleAt = now;
           analyser.current.getByteFrequencyData(dataArray.current);
           let sum = 0;
           for (let i = 0; i < bufferLength; i += 1) sum += dataArray.current[i];
-          setVolumeLevel(sum / bufferLength);
+          const rounded = Math.round(sum / bufferLength);
+          if (Math.abs(rounded - lastLevel) >= 2) {
+            lastLevel = rounded;
+            setVolumeLevel(rounded);
+          }
         }
         animationRef.current = requestAnimationFrame(updateVolume);
       };
-      updateVolume();
+      animationRef.current = requestAnimationFrame(updateVolume);
     } catch {
       // Ignore AudioContext restriction if headless
     }
   };
 
+  const replacePeerVideoTrack = (nextTrack: MediaStreamTrack | null) => {
+    if (!nextTrack) return;
+    connectionsRef.current.forEach((entry) => {
+      const pc = (entry.call as unknown as { peerConnection?: RTCPeerConnection })?.peerConnection;
+      if (!pc) return;
+      const sender = pc.getSenders().find((s) => s.track?.kind === 'video');
+      if (sender) {
+        sender.replaceTrack(nextTrack).catch(() => {});
+      }
+    });
+  };
+
+  const stopBackgroundBlurPipeline = () => {
+    if (blurRafRef.current) {
+      cancelAnimationFrame(blurRafRef.current);
+      blurRafRef.current = null;
+    }
+    if (blurStreamRef.current) {
+      blurStreamRef.current.getTracks().forEach((t) => t.stop());
+      blurStreamRef.current = null;
+    }
+    if (blurSourceVideoRef.current) {
+      blurSourceVideoRef.current.srcObject = null;
+      blurSourceVideoRef.current = null;
+    }
+    blurCanvasRef.current = null;
+    if (localStream.current) {
+      if (localVideoRef.current) {
+        localVideoRef.current.srcObject = localStream.current;
+      }
+      const rawTrack = localStream.current.getVideoTracks()[0] || null;
+      replacePeerVideoTrack(rawTrack);
+    }
+  };
+
+  const stopCallRecording = () => {
+    const recorder = mediaRecorderRef.current;
+    if (recorder && recorder.state !== 'inactive') {
+      try {
+        recorder.stop();
+      } catch {
+        // ignore stop race
+      }
+    }
+    mediaRecorderRef.current = null;
+    setIsRecording(false);
+  };
+
+  const startCallRecording = () => {
+    if (typeof MediaRecorder === 'undefined') {
+      toast('Este navegador não suporta gravação via MediaRecorder.');
+      return;
+    }
+    const activeVideoTrack =
+      screenStream?.getVideoTracks()[0] ||
+      blurStreamRef.current?.getVideoTracks()[0] ||
+      localStream.current?.getVideoTracks()[0] ||
+      null;
+
+    const tracks: MediaStreamTrack[] = [];
+    if (activeVideoTrack) tracks.push(activeVideoTrack);
+
+    try {
+      const AudioCtx = window.AudioContext || (window as WindowWithWebMedia).webkitAudioContext;
+      const audioStreams: MediaStream[] = [];
+      if (localStream.current && localStream.current.getAudioTracks().length > 0) {
+        audioStreams.push(localStream.current);
+      }
+      remoteParticipants.forEach((p) => {
+        if (p.stream && p.stream.getAudioTracks().length > 0) {
+          audioStreams.push(p.stream);
+        }
+      });
+      if (AudioCtx && audioStreams.length > 0) {
+        const mixCtx = new AudioCtx();
+        recordingAudioCtxRef.current = mixCtx;
+        const dest = mixCtx.createMediaStreamDestination();
+        audioStreams.forEach((st) => {
+          try {
+            const src = mixCtx.createMediaStreamSource(st);
+            src.connect(dest);
+          } catch {
+            // ignore unusable track
+          }
+        });
+        dest.stream.getAudioTracks().forEach((t) => tracks.push(t));
+      } else if (localStream.current) {
+        localStream.current.getAudioTracks().forEach((t) => tracks.push(t));
+      }
+    } catch {
+      if (localStream.current) {
+        localStream.current.getAudioTracks().forEach((t) => tracks.push(t));
+      }
+    }
+
+    if (tracks.length === 0) {
+      toast('Ative câmera, microfone ou compartilhamento de tela para gravar.');
+      return;
+    }
+
+    try {
+      const compositeStream = new MediaStream(tracks);
+      const preferredTypes = [
+        'video/webm;codecs=vp9,opus',
+        'video/webm;codecs=vp8,opus',
+        'video/webm',
+        'audio/webm',
+      ];
+      const mimeType = preferredTypes.find((type) => MediaRecorder.isTypeSupported(type));
+      const recorder = mimeType
+        ? new MediaRecorder(compositeStream, { mimeType })
+        : new MediaRecorder(compositeStream);
+
+      recordedChunksRef.current = [];
+      recorder.ondataavailable = (event) => {
+        if (event.data && event.data.size > 0) {
+          recordedChunksRef.current.push(event.data);
+        }
+      };
+      recorder.onstop = () => {
+        if (recordingAudioCtxRef.current) {
+          recordingAudioCtxRef.current.close().catch(() => {});
+          recordingAudioCtxRef.current = null;
+        }
+        const chunks = recordedChunksRef.current;
+        recordedChunksRef.current = [];
+        if (chunks.length === 0) return;
+        const finalType = mimeType || chunks[0].type || 'video/webm';
+        const blob = new Blob(chunks, { type: finalType });
+        const url = URL.createObjectURL(blob);
+        const safeRoom = (meetingId || 'reuniao').replace(/[^a-z0-9-_]/gi, '-');
+        const fileName = `Meet-${safeRoom}-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-')}.webm`;
+        setLastRecording((prev) => {
+          if (prev?.url) URL.revokeObjectURL(prev.url);
+          return { url, fileName, blob, sizeBytes: blob.size };
+        });
+        setRecordingSavedToDrive(false);
+
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = fileName;
+        a.click();
+        toast(`Gravação baixada (${fileName}). Você também pode salvá-la no Google Drive.`);
+      };
+
+      mediaRecorderRef.current = recorder;
+      recorder.start(1000);
+      setRecordingSeconds(0);
+      setIsRecording(true);
+      toast('Gravação real da reunião iniciada (.webm).');
+    } catch {
+      toast('Não foi possível iniciar a gravação neste dispositivo.');
+    }
+  };
+
+  const handleToggleRecording = () => {
+    setShowMoreMenu(false);
+    if (isRecording) {
+      stopCallRecording();
+    } else {
+      startCallRecording();
+    }
+  };
+
+  const handleUploadRecordingToDrive = async () => {
+    if (!lastRecording || uploadingRecording) return;
+    setUploadingRecording(true);
+    try {
+      const mimeType = lastRecording.blob.type || 'video/webm';
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Falha ao ler gravação.'));
+        reader.readAsDataURL(lastRecording.blob);
+      });
+      await bridge.uploadFileToDrive(dataUrl, lastRecording.fileName, mimeType, null);
+      setRecordingSavedToDrive(true);
+      toast(`Gravação "${lastRecording.fileName}" enviada ao Google Drive.`);
+    } catch {
+      toast('Não foi possível enviar a gravação ao Google Drive.');
+    } finally {
+      setUploadingRecording(false);
+    }
+  };
+
   const stopAllMedia = () => {
+    stopBackgroundBlurPipeline();
     if (animationRef.current) {
       cancelAnimationFrame(animationRef.current);
       animationRef.current = null;
@@ -781,11 +1089,120 @@ export default function MeetApp({
     };
   }, [view]);
 
+  // Real canvas background-softening pipeline (keeps center portrait crisp while blurring background edges)
+  useEffect(() => {
+    if (!blurEnabled || (view !== 'lobby' && view !== 'call') || !camOn || !localStream.current) {
+      stopBackgroundBlurPipeline();
+      return;
+    }
+    const rawVideoTracks = localStream.current.getVideoTracks();
+    if (rawVideoTracks.length === 0) return;
+
+    const sourceVideo = document.createElement('video');
+    sourceVideo.muted = true;
+    sourceVideo.playsInline = true;
+    sourceVideo.srcObject = new MediaStream([rawVideoTracks[0]]);
+    sourceVideo.play().catch(() => {});
+    blurSourceVideoRef.current = sourceVideo;
+
+    const canvas = document.createElement('canvas');
+    canvas.width = 640;
+    canvas.height = 360;
+    blurCanvasRef.current = canvas;
+    const ctx = canvas.getContext('2d');
+    if (!ctx || typeof canvas.captureStream !== 'function') {
+      stopBackgroundBlurPipeline();
+      return;
+    }
+
+    let stopped = false;
+    const renderBlurredFrame = () => {
+      if (stopped) return;
+      if (sourceVideo.readyState >= 2) {
+        const w = canvas.width;
+        const h = canvas.height;
+        // 1) Blurred background layer
+        ctx.save();
+        ctx.filter = 'blur(12px) brightness(1.03)';
+        ctx.drawImage(sourceVideo, -14, -14, w + 28, h + 28);
+        ctx.restore();
+
+        // 2) Crisp portrait center subject mask
+        ctx.save();
+        ctx.beginPath();
+        ctx.ellipse(w * 0.5, h * 0.54, w * 0.27, h * 0.44, 0, 0, Math.PI * 2);
+        ctx.clip();
+        ctx.filter = 'none';
+        ctx.drawImage(sourceVideo, 0, 0, w, h);
+        ctx.restore();
+      }
+      blurRafRef.current = requestAnimationFrame(renderBlurredFrame);
+    };
+    blurRafRef.current = requestAnimationFrame(renderBlurredFrame);
+
+    const processedStream = canvas.captureStream(24);
+    blurStreamRef.current = processedStream;
+    const processedVideoTrack = processedStream.getVideoTracks()[0];
+    if (localVideoRef.current) {
+      localVideoRef.current.srcObject = processedStream;
+    }
+    if (processedVideoTrack) {
+      replacePeerVideoTrack(processedVideoTrack);
+    }
+
+    return () => {
+      stopped = true;
+      stopBackgroundBlurPipeline();
+    };
+  }, [blurEnabled, view, camOn]);
+
   useEffect(() => {
     return () => {
+      stopCallRecording();
       stopAllMedia();
+      if (isDesktopApp) {
+        void closeOfficialMeetInDesktop();
+      }
     };
   }, []);
+
+  useEffect(() => {
+    if (!embeddedMeetUrl || !isDesktopApp) return;
+    const hostEl = embeddedMeetHostRef.current;
+    if (!hostEl) return;
+
+    const measureBounds = () => {
+      const rect = hostEl.getBoundingClientRect();
+      return {
+        x: Math.round(rect.left),
+        y: Math.round(rect.top),
+        width: Math.max(320, Math.round(rect.width)),
+        height: Math.max(240, Math.round(rect.height)),
+      };
+    };
+
+    void openOfficialMeetInDesktop(embeddedMeetUrl, measureBounds()).then((res) => {
+      if (!res.ok) {
+        toast(res.error || 'Não foi possível embutir o Google Meet nesta janela.');
+        setEmbeddedMeetUrl(null);
+      }
+    });
+
+    const syncBounds = () => updateOfficialMeetBounds(measureBounds());
+    const ro = new ResizeObserver(syncBounds);
+    ro.observe(hostEl);
+    window.addEventListener('resize', syncBounds);
+    const unsubClosed = window.googleOsDesktop?.onMeetClosed?.(() => {
+      setEmbeddedMeetUrl(null);
+    });
+
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', syncBounds);
+      unsubClosed?.();
+      void closeOfficialMeetInDesktop();
+    };
+  }, [embeddedMeetUrl, isDesktopApp]);
 
   useEffect(() => {
     const rawCode = data?.roomCode || data?.event?.meetLink;
@@ -919,6 +1336,9 @@ export default function MeetApp({
       screenStream.getTracks().forEach((t) => t.stop());
       setScreenStream(null);
     }
+    const fallbackVideoTrack =
+      blurStreamRef.current?.getVideoTracks()[0] || localStream.current?.getVideoTracks()[0] || null;
+    replacePeerVideoTrack(fallbackVideoTrack);
     setIsScreenSharing(false);
     broadcastData({ type: 'status', isScreenSharing: false });
     toast('Apresentação de tela encerrada');
@@ -933,23 +1353,37 @@ export default function MeetApp({
       toast('O organizador desativou o compartilhamento de tela');
       return;
     }
-    try {
-      if (navigator.mediaDevices?.getDisplayMedia) {
-        const display = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
-        display.getVideoTracks()[0].onended = () => stopScreenShare();
-        setScreenStream(display);
-        setIsScreenSharing(true);
-        broadcastData({ type: 'status', isScreenSharing: true });
-        toast('Você está apresentando sua tela');
-        return;
-      }
-    } catch {
-      // Fall back to Workspace simulated screen presentation when display picker is denied/headless
+    if (!navigator.mediaDevices?.getDisplayMedia) {
+      toast('Compartilhamento de tela não suportado neste navegador');
+      return;
     }
-    setScreenStream(null);
-    setIsScreenSharing(true);
-    broadcastData({ type: 'status', isScreenSharing: true });
-    toast('Apresentação do Workspace ativada na chamada');
+    try {
+      const display = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+      const screenTrack = display.getVideoTracks()[0] || null;
+      if (screenTrack) {
+        screenTrack.onended = () => stopScreenShare();
+        replacePeerVideoTrack(screenTrack);
+      }
+      setScreenStream(display);
+      setIsScreenSharing(true);
+      broadcastData({ type: 'status', isScreenSharing: true });
+      toast('Você está apresentando sua tela');
+    } catch {
+      toast('Compartilhamento de tela cancelado ou sem permissão');
+    }
+  };
+
+  const openOfficialMeet = (codeOrUrl: string) => {
+    const officialUrl = buildOfficialMeetUrl(codeOrUrl);
+    if (!officialUrl) {
+      toast('Link do Google Meet inválido');
+      return;
+    }
+    if (isDesktopApp) {
+      stopCallRecording();
+      stopAllMedia();
+      setEmbeddedMeetUrl(officialUrl);
+    }
   };
 
   const createInstantMeeting = async () => {
@@ -969,7 +1403,8 @@ export default function MeetApp({
     setIsHost(true);
     setShowNewMeetingMenu(false);
     setView('lobby');
-    await bridge.registerMeeting(code, myPeerId || code);
+    bindRoomPeer(code, true);
+    await bridge.registerMeeting(code, buildMeetHostPeerId(code) || myPeerId || code);
   };
 
   const createLaterMeeting = async () => {
@@ -985,36 +1420,18 @@ export default function MeetApp({
     }
     setLaterLinkModalCode(code);
     setShowNewMeetingMenu(false);
-    await bridge.registerMeeting(code, myPeerId || code);
+    await bridge.registerMeeting(code, buildMeetHostPeerId(code) || myPeerId || code);
   };
 
   const joinMeetingByCode = async (rawInput: string, titleOverride?: string, calEvent?: CalendarEvent) => {
     const normalized = normalizeMeetingCode(rawInput);
     if (!normalized) return;
-    const hostPeer = await bridge.getMeetingPeer(normalized);
-    setMeetingId(hostPeer || normalized);
+    setMeetingId(normalized);
     setMeetingTitle(titleOverride || `Sala ${normalized}`);
     setActiveCalendarEvent(calEvent || null);
     setIsHost(Boolean(calEvent));
 
-    if (calEvent?.guests && calEvent.guests.length > 0) {
-      const seededGuests: RemoteParticipant[] = calEvent.guests
-        .filter((g) => g.email !== data?.user?.email)
-        .slice(0, 3)
-        .map((g, i) => ({
-          id: `guest_${i}_${g.email}`,
-          name: g.name || g.email.split('@')[0],
-          email: g.email,
-          role: 'guest',
-          mic: i % 2 === 0,
-          cam: false,
-          handRaised: false,
-          avatarColor: AVATAR_PALETTE[(i + 1) % AVATAR_PALETTE.length],
-        }));
-      setRemoteParticipants(seededGuests);
-    } else {
-      setRemoteParticipants([]);
-    }
+    setRemoteParticipants([]);
     setView('lobby');
   };
 
@@ -1056,11 +1473,18 @@ export default function MeetApp({
 
   const enterCall = () => {
     setSavedSummaryDoc(null);
-    if (!isHost && meetingId && peerRef.current && localStream.current) {
-      try {
-        connectToPeer(meetingId);
-      } catch {
-        // Ignore direct peer errors if room is local
+    if (meetingId) {
+      if (isHost) {
+        bindRoomPeer(meetingId, true);
+      } else {
+        const targetHostPeerId = buildMeetHostPeerId(meetingId) || meetingId;
+        if (peerRef.current && !peerRef.current.destroyed && localStream.current) {
+          try {
+            connectToPeer(targetHostPeerId);
+          } catch {
+            // Ignore direct peer errors if host has not entered yet
+          }
+        }
       }
     }
     setView('call');
@@ -1068,6 +1492,7 @@ export default function MeetApp({
 
   const leaveCall = (endForAll = false) => {
     setLastCallDuration(callSeconds);
+    stopCallRecording();
     stopAllMedia();
     if (screenStream) screenStream.getTracks().forEach((track) => track.stop());
     connectionsRef.current.forEach((c) => {
@@ -1075,6 +1500,11 @@ export default function MeetApp({
       c.conn?.close();
     });
     connectionsRef.current.clear();
+    pendingCallsRef.current.forEach((c) => c.close());
+    pendingConnsRef.current.forEach((c) => c.close());
+    pendingCallsRef.current.clear();
+    pendingConnsRef.current.clear();
+    admittedPeersRef.current.clear();
     setScreenStream(null);
     setIsScreenSharing(false);
     setPinnedId(null);
@@ -1167,62 +1597,96 @@ export default function MeetApp({
   };
 
   const handleRemoveParticipant = (id: string) => {
+    const active = connectionsRef.current.get(id);
+    active?.call?.close();
+    active?.conn?.close();
+    connectionsRef.current.delete(id);
+    pendingCallsRef.current.get(id)?.close();
+    pendingCallsRef.current.delete(id);
+    pendingConnsRef.current.get(id)?.close();
+    pendingConnsRef.current.delete(id);
+    admittedPeersRef.current.delete(id);
     setRemoteParticipants((prev) => prev.filter((p) => p.id !== id));
     if (pinnedId === id) setPinnedId(null);
     toast('Participante removido da chamada');
   };
 
-  const handleAddParticipant = (e: React.FormEvent) => {
+  const handleAddParticipant = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!inviteName.trim()) return;
-    const newGuest: RemoteParticipant = {
-      id: `invited_${Date.now()}`,
-      name: inviteName.trim(),
-      email: inviteEmail.trim() || `${inviteName.trim().toLowerCase().replace(/\s+/g, '.')}@workspace.os`,
-      role: 'guest',
-      mic: true,
-      cam: false,
-      handRaised: false,
-      avatarColor: AVATAR_PALETTE[(remoteParticipants.length + 1) % AVATAR_PALETTE.length],
-    };
-    setRemoteParticipants((prev) => [...prev, newGuest]);
-    setInviteName('');
-    setInviteEmail('');
-    setShowInviteModal(false);
-    toast(`${newGuest.name} entrou na reunião`);
-  };
+    const email = inviteEmail.trim();
+    if (!email || !email.includes('@')) {
+      toast('Informe um e-mail válido para enviar o convite');
+      return;
+    }
+    const cleanName = inviteName.trim().replace(/[<>&"']/g, '');
+    const cleanTitle = (meetingTitle || `Sala ${meetingId}`).replace(/[<>&"']/g, '');
+    const meetUrl = `https://meet.google.com/${meetingId}`;
+    const greeting = cleanName ? `Olá ${cleanName},` : 'Olá,';
+    const subject = `Convite para reunião: ${cleanTitle}`;
+    const htmlBody = `<p>${greeting}</p><p>Você foi convidado para entrar na reunião <strong>${cleanTitle}</strong>.</p><p>Link da sala: <a href="${meetUrl}">${meetUrl}</a> (código: <code>${meetingId}</code>)</p>`;
 
-  const simulateWaitingKnock = () => {
-    const guestNumber = waitingGuests.length + 1;
-    const guest: WaitingGuest = {
-      id: `wait_${Date.now()}`,
-      name: `Convidado ${guestNumber}`,
-      email: '',
-      requestedAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-    };
-    setWaitingGuests((prev) => [...prev, guest]);
-    toast(`${guest.name} pediu para participar`);
+    setIsSendingInvite(true);
+    try {
+      const result = await bridge.sendEmail(email, subject, htmlBody);
+      if (result.success) {
+        setInviteName('');
+        setInviteEmail('');
+        setShowInviteModal(false);
+        toast(`Convite enviado por e-mail para ${email}`);
+      } else {
+        toast('Envio de convite cancelado');
+      }
+    } catch {
+      toast('Não foi possível enviar o e-mail. Copie o link da sala nos detalhes.');
+    } finally {
+      setIsSendingInvite(false);
+    }
   };
 
   const admitGuest = (guest: WaitingGuest) => {
+    admittedPeersRef.current.add(guest.id);
     setWaitingGuests((prev) => prev.filter((w) => w.id !== guest.id));
-    setRemoteParticipants((prev) => [
-      ...prev,
-      {
-        id: guest.id,
-        name: guest.name,
-        email: guest.email,
-        role: 'guest',
-        mic: true,
-        cam: false,
-        handRaised: false,
-        avatarColor: 'bg-teal-600',
-      },
-    ]);
+
+    const pendingCall = pendingCallsRef.current.get(guest.id);
+    if (pendingCall) {
+      pendingCallsRef.current.delete(guest.id);
+      if (localStream.current) {
+        pendingCall.answer(localStream.current);
+      }
+      handleMediaCall(pendingCall);
+    }
+
+    const pendingConn = pendingConnsRef.current.get(guest.id);
+    if (pendingConn) {
+      pendingConnsRef.current.delete(guest.id);
+      handleDataConnection(pendingConn);
+    }
+
+    setRemoteParticipants((prev) => {
+      if (prev.some((p) => p.id === guest.id)) return prev;
+      return [
+        ...prev,
+        {
+          id: guest.id,
+          name: guest.name,
+          email: guest.email,
+          role: 'guest',
+          mic: true,
+          cam: false,
+          handRaised: false,
+          avatarColor: 'bg-teal-600',
+        },
+      ];
+    });
     toast(`${guest.name} foi admitido(a) na reunião`);
   };
 
   const denyGuest = (guestId: string) => {
+    admittedPeersRef.current.delete(guestId);
+    pendingCallsRef.current.get(guestId)?.close();
+    pendingCallsRef.current.delete(guestId);
+    pendingConnsRef.current.get(guestId)?.close();
+    pendingConnsRef.current.delete(guestId);
     setWaitingGuests((prev) => prev.filter((w) => w.id !== guestId));
     toast('Solicitação recusada');
   };
@@ -1461,6 +1925,38 @@ export default function MeetApp({
   );
 
   // ---------------- VIEW 1: MEET HOME ----------------
+  if (embeddedMeetUrl && isDesktopApp) {
+    return (
+      <div className="flex flex-col h-full bg-[#202124] text-white font-sans overflow-hidden">
+        <header className="h-14 px-4 sm:px-6 flex items-center justify-between gap-3 border-b border-white/10 shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <GoogleIcons.Meet className="w-6 h-6 shrink-0" />
+            <span className="text-sm font-medium truncate">Google Meet oficial embutido</span>
+            <span className="text-xs font-mono text-[#8AB4F8] truncate hidden sm:inline">{embeddedMeetUrl}</span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                void closeOfficialMeetInDesktop();
+                setEmbeddedMeetUrl(null);
+              }}
+              className="px-3.5 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold"
+            >
+              Fechar chamada do Meet
+            </button>
+          </div>
+        </header>
+        <div
+          ref={embeddedMeetHostRef}
+          className="flex-1 w-full bg-[#111317] flex items-center justify-center text-xs text-white/60"
+        >
+          Carregando chamada oficial do Google Meet...
+        </div>
+      </div>
+    );
+  }
+
   if (view === 'home') {
     return (
       <div
@@ -1481,8 +1977,8 @@ export default function MeetApp({
           </div>
           <div className="flex items-center gap-2 sm:gap-5 shrink-0">
             <div className="text-right hidden md:block tabular-nums">
-              <div className="text-sm font-medium">
-                {currentTime.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+              <div className="text-sm font-semibold tracking-[-0.01em]">
+                {currentTime.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', hour12: false })}
               </div>
               <div className="text-xs opacity-60">
                 {currentTime.toLocaleDateString('pt-BR', { weekday: 'short', day: 'numeric', month: 'short' })}
@@ -1515,10 +2011,10 @@ export default function MeetApp({
           <div className="max-w-6xl mx-auto w-full grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-10 items-center">
             {/* Left Action Column */}
             <div className="lg:col-span-6 space-y-5 sm:space-y-6">
-              <h1 className="text-2xl sm:text-4xl md:text-5xl font-normal leading-tight tracking-tight">
+              <h1 className="text-2xl sm:text-4xl md:text-[44px] font-semibold leading-[1.12] tracking-[-0.03em] text-balance">
                 Videochamadas e reuniões para todos
               </h1>
-              <p className={`text-sm sm:text-base md:text-lg leading-relaxed ${isDarkMode ? 'text-white/65' : 'text-gray-600'}`}>
+              <p className={`text-sm sm:text-base md:text-[17px] leading-relaxed ${isDarkMode ? 'text-white/60' : 'text-[#515154]'}`}>
                 Conecte-se, colabore e apresente documentos ou planilhas de qualquer lugar com o Google Meet integrado ao seu Agenda.
               </p>
 
@@ -1616,8 +2112,8 @@ export default function MeetApp({
             {/* Right Column: Live Upcoming Meetings from Google Agenda */}
             <div className="lg:col-span-6">
               <div
-                className={`rounded-2xl border p-5 ${
-                  isDarkMode ? 'bg-[#282A2E] border-white/10' : 'bg-[#F8FAFD] border-gray-200'
+                className={`rounded-[22px] border p-5 ${
+                  isDarkMode ? 'bg-white/[0.04] border-white/[0.08]' : 'bg-[#F5F5F7] border-black/[0.06]'
                 }`}
               >
                 <div className="flex items-center justify-between pb-3 mb-3 border-b border-current/10">
@@ -1656,10 +2152,11 @@ export default function MeetApp({
                       const startDate = new Date(ev.start);
                       const timeLabel = startDate.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
                       const dayLabel = startDate.toLocaleDateString('pt-BR', { day: '2-digit', month: 'short' });
+                      const officialUrl = buildOfficialMeetUrl(ev.meetLink || ev.meetCode);
                       return (
                         <div
-                          key={ev.id}
-                          className={`flex items-center justify-between gap-3 p-3.5 rounded-xl border transition-colors ${
+                          key={getCalendarEventKey(ev)}
+                          className={`flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 rounded-xl border transition-colors ${
                             isDarkMode
                               ? 'bg-[#202124] border-white/10 hover:border-white/25'
                               : 'bg-white border-gray-200 hover:border-[#1A73E8]/40'
@@ -1680,13 +2177,38 @@ export default function MeetApp({
                             <div className="font-medium text-sm truncate mt-0.5">{ev.title}</div>
                             <div className="text-[11px] font-mono opacity-55 truncate">{ev.meetCode}</div>
                           </div>
-                          <button
-                            type="button"
-                            onClick={() => joinMeetingByCode(ev.meetCode, ev.title, ev)}
-                            className="px-3.5 py-2 rounded-lg bg-[#1A73E8] hover:bg-[#1557B0] text-white text-xs font-semibold whitespace-nowrap shrink-0"
-                          >
-                            Entrar
-                          </button>
+                          <div className="flex items-center gap-2 shrink-0 justify-end">
+                            <button
+                              type="button"
+                              onClick={() => joinMeetingByCode(ev.meetCode, ev.title, ev)}
+                              className={`px-3 py-2 rounded-lg text-xs font-medium whitespace-nowrap border transition-colors ${
+                                isDarkMode
+                                  ? 'border-white/15 hover:bg-white/10 text-white'
+                                  : 'border-gray-300 hover:bg-gray-100 text-[#202124]'
+                              }`}
+                            >
+                              Sala interna
+                            </button>
+                            {officialUrl &&
+                              (isDesktopApp ? (
+                                <button
+                                  type="button"
+                                  onClick={() => openOfficialMeet(officialUrl)}
+                                  className="px-3.5 py-2 rounded-lg bg-[#1A73E8] hover:bg-[#1557B0] text-white text-xs font-semibold whitespace-nowrap inline-flex items-center gap-1.5"
+                                >
+                                  <Video size={13} /> Google Meet
+                                </button>
+                              ) : (
+                                <a
+                                  href={officialUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="px-3.5 py-2 rounded-lg bg-[#1A73E8] hover:bg-[#1557B0] text-white text-xs font-semibold whitespace-nowrap inline-flex items-center gap-1.5"
+                                >
+                                  Google Meet <ExternalLink size={12} />
+                                </a>
+                              ))}
+                          </div>
                         </div>
                       );
                     })}
@@ -1741,7 +2263,34 @@ export default function MeetApp({
                   <Copy size={16} />
                 </button>
               </div>
-              <div className="flex justify-end gap-2 mt-5">
+              <div className="flex flex-wrap justify-end gap-2 mt-5">
+                {buildOfficialMeetUrl(laterLinkModalCode) &&
+                  (isDesktopApp ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const code = laterLinkModalCode;
+                        setLaterLinkModalCode(null);
+                        openOfficialMeet(code);
+                      }}
+                      className={`px-4 py-2 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 border ${
+                        isDarkMode ? 'border-white/15 hover:bg-white/10' : 'border-gray-300 hover:bg-gray-100'
+                      }`}
+                    >
+                      <Video size={13} /> Abrir no Google Meet
+                    </button>
+                  ) : (
+                    <a
+                      href={buildOfficialMeetUrl(laterLinkModalCode) || '#'}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className={`px-4 py-2 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 border ${
+                        isDarkMode ? 'border-white/15 hover:bg-white/10' : 'border-gray-300 hover:bg-gray-100'
+                      }`}
+                    >
+                      Abrir no Google Meet <ExternalLink size={12} />
+                    </a>
+                  ))}
                 <button
                   type="button"
                   onClick={() => {
@@ -1751,7 +2300,7 @@ export default function MeetApp({
                   }}
                   className="px-4 py-2 rounded-lg bg-[#1A73E8] text-white text-xs font-semibold"
                 >
-                  Entrar agora
+                  Entrar na sala interna
                 </button>
               </div>
             </div>
@@ -1898,7 +2447,7 @@ export default function MeetApp({
                   playsInline
                   className={`w-full h-full object-cover transform scale-x-[-1] ${
                     camOn ? 'opacity-100' : 'opacity-0'
-                  } ${blurEnabled ? 'blur-[2px]' : ''}`}
+                  }`}
                 />
                 {!camOn && (
                   <div className="absolute inset-0 flex flex-col items-center justify-center text-white/60 gap-3">
@@ -2015,8 +2564,39 @@ export default function MeetApp({
                 onClick={enterCall}
                 className="px-8 py-3 bg-[#1A73E8] hover:bg-[#1557B0] text-white rounded-full font-medium text-sm shadow-lg w-full"
               >
-                Participar agora
+                Participar agora (sala interna)
               </button>
+
+              {buildOfficialMeetUrl(meetingId) &&
+                (isDesktopApp ? (
+                  <button
+                    type="button"
+                    data-testid="meet-open-official-btn"
+                    onClick={() => openOfficialMeet(meetingId)}
+                    className={`px-6 py-2.5 rounded-full font-medium text-xs w-full border inline-flex items-center justify-center gap-2 transition-colors ${
+                      isDarkMode
+                        ? 'border-white/20 hover:bg-white/10 text-white'
+                        : 'border-gray-300 hover:bg-gray-100 text-[#202124]'
+                    }`}
+                  >
+                    <Video size={14} className="text-[#1A73E8]" /> Abrir chamada oficial do Google Meet aqui
+                  </button>
+                ) : (
+                  <a
+                    href={buildOfficialMeetUrl(meetingId) || '#'}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    data-testid="meet-open-official-btn"
+                    className={`px-6 py-2.5 rounded-full font-medium text-xs w-full border inline-flex items-center justify-center gap-2 transition-colors ${
+                      isDarkMode
+                        ? 'border-white/20 hover:bg-white/10 text-white'
+                        : 'border-gray-300 hover:bg-gray-100 text-[#202124]'
+                    }`}
+                  >
+                    <span>Abrir no Google Meet oficial</span>
+                    <ExternalLink size={13} />
+                  </a>
+                ))}
             </div>
           </div>
         </div>
@@ -2117,6 +2697,45 @@ export default function MeetApp({
                 )}
               </div>
             </div>
+
+            {lastRecording && (
+              <div
+                className={`rounded-2xl border p-4 text-left space-y-3 ${
+                  isDarkMode ? 'bg-[#282A2E] border-white/10' : 'bg-[#F8FAFD] border-gray-200'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2 text-xs font-semibold opacity-80">
+                  <span className="flex items-center gap-2 truncate">
+                    <Video size={15} className="text-[#EA4335] shrink-0" />
+                    <span className="truncate">{lastRecording.fileName}</span>
+                  </span>
+                  <span className="font-mono tabular-nums shrink-0 opacity-70">
+                    {(lastRecording.sizeBytes / (1024 * 1024)).toFixed(2)} MB
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center justify-end gap-2">
+                  <a
+                    href={lastRecording.url}
+                    download={lastRecording.fileName}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-current/20 text-xs font-medium hover:bg-black/5"
+                  >
+                    Baixar .webm
+                  </a>
+                  <button
+                    type="button"
+                    disabled={uploadingRecording || recordingSavedToDrive}
+                    onClick={handleUploadRecordingToDrive}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#1A73E8] hover:bg-[#1557B0] disabled:opacity-60 text-white text-xs font-semibold"
+                  >
+                    {recordingSavedToDrive
+                      ? 'Salva no Google Drive'
+                      : uploadingRecording
+                      ? 'Enviando...'
+                      : 'Salvar no Google Drive'}
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -2315,13 +2934,34 @@ export default function MeetApp({
                     <div className="text-xs font-mono text-[#1A73E8] break-all">
                       https://meet.google.com/{meetingId}
                     </div>
-                    <button
-                      type="button"
-                      onClick={copyMeetingDetails}
-                      className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#1A73E8] hover:underline pt-1"
-                    >
-                      <Copy size={13} /> Copiar informações de participação
-                    </button>
+                    <div className="flex flex-wrap items-center gap-3 pt-1">
+                      <button
+                        type="button"
+                        onClick={copyMeetingDetails}
+                        className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#1A73E8] hover:underline"
+                      >
+                        <Copy size={13} /> Copiar informações
+                      </button>
+                      {buildOfficialMeetUrl(meetingId) &&
+                        (isDesktopApp ? (
+                          <button
+                            type="button"
+                            onClick={() => openOfficialMeet(meetingId)}
+                            className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 hover:underline"
+                          >
+                            <Video size={13} /> Abrir no Meet oficial
+                          </button>
+                        ) : (
+                          <a
+                            href={buildOfficialMeetUrl(meetingId) || '#'}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 hover:underline"
+                          >
+                            Abrir no Meet oficial <ExternalLink size={12} />
+                          </a>
+                        ))}
+                    </div>
                   </div>
                 </div>
 
@@ -2436,13 +3076,6 @@ export default function MeetApp({
                   <div className="rounded-xl border border-gray-200 bg-gray-50 p-3 space-y-2">
                     <div className="flex items-center justify-between text-xs font-semibold text-gray-700">
                       <span>Sala de espera ({waitingGuests.length})</span>
-                      <button
-                        type="button"
-                        onClick={simulateWaitingKnock}
-                        className="text-[#1A73E8] hover:underline font-medium"
-                      >
-                        Simular pedido
-                      </button>
                     </div>
                     {waitingGuests.length === 0 ? (
                       <p className="text-[11px] text-gray-500">Ninguém aguardando admissão.</p>
@@ -3006,12 +3639,7 @@ export default function MeetApp({
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
-                    const nextRec = !isRecording;
-                    setIsRecording(nextRec);
-                    setShowMoreMenu(false);
-                    toast(nextRec ? 'Gravação da reunião iniciada' : 'Gravação salva');
-                  }}
+                  onClick={handleToggleRecording}
                   className="w-full px-4 py-2.5 flex items-center justify-between hover:bg-white/10 text-left"
                 >
                   <span className="flex items-center gap-2.5">
@@ -3124,7 +3752,7 @@ export default function MeetApp({
       {showInviteModal && (
         <div
           className="absolute inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4"
-          onClick={() => setShowInviteModal(false)}
+          onClick={() => !isSendingInvite && setShowInviteModal(false)}
         >
           <form
             onSubmit={handleAddParticipant}
@@ -3132,44 +3760,50 @@ export default function MeetApp({
             className="w-full max-w-sm bg-[#282A2E] text-white border border-white/10 rounded-2xl p-5 shadow-2xl space-y-4"
           >
             <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold">Adicionar pessoas à chamada</h3>
+              <h3 className="text-sm font-semibold">Convidar por e-mail</h3>
               <button
                 type="button"
                 onClick={() => setShowInviteModal(false)}
+                disabled={isSendingInvite}
                 aria-label="Fechar convite"
-                className="p-1 rounded-full hover:bg-white/10"
+                className="p-1 rounded-full hover:bg-white/10 disabled:opacity-50"
               >
                 <X size={16} />
               </button>
             </div>
+            <p className="text-[11px] text-white/60 leading-relaxed">
+              Envia um convite via Gmail com o link da sala ({meetingId}). A pessoa aparecerá na chamada assim que conectar.
+            </p>
             <input
-              type="text"
+              type="email"
               required
-              placeholder="Nome completo (ex: Lucas Mendes)"
-              value={inviteName}
-              onChange={(e) => setInviteName(e.target.value)}
+              placeholder="E-mail do convidado (ex: maria@empresa.com)"
+              value={inviteEmail}
+              onChange={(e) => setInviteEmail(e.target.value)}
               className="w-full px-3 py-2 rounded-lg bg-white/5 border border-white/15 text-xs outline-none focus:border-[#8AB4F8]"
             />
             <input
-              type="email"
-              placeholder="E-mail (opcional)"
-              value={inviteEmail}
-              onChange={(e) => setInviteEmail(e.target.value)}
+              type="text"
+              placeholder="Nome (opcional)"
+              value={inviteName}
+              onChange={(e) => setInviteName(e.target.value)}
               className="w-full px-3 py-2 rounded-lg bg-white/5 border border-white/15 text-xs outline-none focus:border-[#8AB4F8]"
             />
             <div className="flex justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setShowInviteModal(false)}
-                className="px-3 py-1.5 rounded-lg text-xs hover:bg-white/10"
+                disabled={isSendingInvite}
+                className="px-3 py-1.5 rounded-lg text-xs hover:bg-white/10 disabled:opacity-50"
               >
                 Cancelar
               </button>
               <button
                 type="submit"
-                className="px-4 py-1.5 rounded-lg bg-[#8AB4F8] text-[#202124] text-xs font-semibold flex items-center gap-1"
+                disabled={isSendingInvite}
+                className="px-4 py-1.5 rounded-lg bg-[#8AB4F8] text-[#202124] text-xs font-semibold flex items-center gap-1 disabled:opacity-60"
               >
-                <Check size={14} /> Convidar agora
+                <Check size={14} /> {isSendingInvite ? 'Enviando...' : 'Enviar convite'}
               </button>
             </div>
           </form>

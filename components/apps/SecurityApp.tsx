@@ -4,11 +4,8 @@ import {
   ShieldCheck,
   Key,
   RefreshCw,
-  AlertTriangle,
   QrCode,
-  Terminal,
   Activity,
-  Play,
   X,
   CheckCircle2,
   Monitor,
@@ -21,16 +18,24 @@ import {
   ExternalLink,
 } from 'lucide-react';
 import { bridge, AuditLog, SecurityState, LogStatus } from '../../utils/GASBridge';
+import {
+  auth,
+  getWorkspaceAccessToken,
+  signOutGoogle,
+  subscribeWorkspaceStore,
+} from '../../utils/firebase';
+import { WORKSPACE_SCOPES } from '../../utils/googleWorkspaceApi';
 import { GoogleIcons } from '../GoogleIcons';
 import {
   ActiveSession,
   ConnectedOAuthApp,
   auditLogsToCsv,
+  buildOtpAuthUri,
   calculateSecurityScore,
-  derivePreviewTotpCode,
   evaluateSecurityChecklist,
   filterAuditLogs,
   generateBackupCodes,
+  getTotpRemainingSeconds,
   isValidSixDigitCode,
   revokeActiveSession,
   revokeOAuthGrant,
@@ -49,9 +54,23 @@ interface SecurityAppProps {
 
 const SESSIONS_KEY = 'workspace_active_sessions_v2';
 const OAUTH_APPS_KEY = 'workspace_oauth_apps_v2';
-const BACKUP_CODES_KEY = 'workspace_mfa_backup_v1';
+const LEGACY_BACKUP_CODES_KEY = 'workspace_mfa_backup_v1';
 
-function buildCurrentBrowserSession(): ActiveSession {
+const CURRENT_SESSION_ID_KEY = 'workspace_browser_session_id_v1';
+
+function getOrCreateBrowserSessionId(): string {
+  try {
+    const existing = sessionStorage.getItem(CURRENT_SESSION_ID_KEY);
+    if (existing) return existing;
+    const created = `sess_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    sessionStorage.setItem(CURRENT_SESSION_ID_KEY, created);
+    return created;
+  } catch {
+    return 'sess_current';
+  }
+}
+
+function buildCurrentBrowserSession(sessionId: string): ActiveSession {
   const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
   const platform = /Mac/i.test(ua)
     ? 'macOS'
@@ -74,12 +93,12 @@ function buildCurrentBrowserSession(): ActiveSession {
     ? 'Safari'
     : 'Web';
   return {
-    id: 'sess_current',
-    deviceName: 'Esta sessão (Navegador atual)',
+    id: sessionId,
+    deviceName: `${browser} em ${platform}`,
     platform: `${platform} · ${browser}`,
-    location: 'Esta máquina',
-    ipAddress: 'Local',
-    lastActive: 'Ativo agora',
+    location: Intl.DateTimeFormat().resolvedOptions().timeZone || 'Fuso local',
+    ipAddress: 'Sessão autenticada',
+    lastActive: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }),
     isCurrent: true,
   };
 }
@@ -134,33 +153,36 @@ export default function SecurityApp({
   const [loadingLogs, setLoadingLogs] = useState(false);
   const [security, setSecurity] = useState<SecurityState>({ mfaEnabled: false, mfaSecret: '' });
 
-  // 2FA pairing & backup codes
+  // 2FA pairing & backup codes (kept strictly in memory — never written to localStorage)
   const [pairingSecret, setPairingSecret] = useState('');
   const [showPairing, setShowPairing] = useState(false);
   const [verificationCode, setVerificationCode] = useState('');
   const [mfaError, setMfaError] = useState('');
-  const [backupRotation, setBackupRotation] = useState(0);
-  const [backupCodes, setBackupCodes] = useState<string[]>(() => {
-    try {
-      const raw = localStorage.getItem(BACKUP_CODES_KEY);
-      return raw ? JSON.parse(raw) : [];
-    } catch {
-      return [];
-    }
-  });
+  const [totpSecondsLeft, setTotpSecondsLeft] = useState(() => getTotpRemainingSeconds());
+  const [backupCodes, setBackupCodes] = useState<string[]>([]);
 
-  // Sessions & connected third-party OAuth apps (real current browser session only)
+  const [currentSessionId] = useState<string>(() => getOrCreateBrowserSessionId());
+  const [testTotpInput, setTestTotpInput] = useState('');
+  const [testTotpStatus, setTestTotpStatus] = useState<'idle' | 'ok' | 'fail'>('idle');
+
+  // Sessions & connected third-party OAuth apps (synced across devices via Firestore)
   const [sessions, setSessions] = useState<ActiveSession[]>(() => {
+    const current = buildCurrentBrowserSession(currentSessionId);
     try {
       const raw = localStorage.getItem(SESSIONS_KEY);
       if (raw) {
         const parsed = JSON.parse(raw) as ActiveSession[];
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          const others = parsed
+            .filter((s) => s.id !== currentSessionId && s.id !== 'sess_current')
+            .map((s) => ({ ...s, isCurrent: false }));
+          return [current, ...others];
+        }
       }
     } catch {
       // ignore storage errors
     }
-    return [buildCurrentBrowserSession()];
+    return [current];
   });
   const [oauthApps, setOauthApps] = useState<ConnectedOAuthApp[]>(() => {
     try {
@@ -175,10 +197,9 @@ export default function SecurityApp({
     return [];
   });
 
-  // Logs filter & simulator state
+  // Logs filter state
   const [logQuery, setLogQuery] = useState('');
   const [logStatusFilter, setLogStatusFilter] = useState<'ALL' | LogStatus>('ALL');
-  const [attackLoading, setAttackLoading] = useState<string | null>(null);
 
   const toast = (msg: string) => showToast && showToast(msg);
 
@@ -197,7 +218,33 @@ export default function SecurityApp({
     } catch {
       // ignore storage errors
     }
+    bridge.persistCloudPreference(SESSIONS_KEY, sessions);
   }, [sessions]);
+
+  // Listen for remote session revocation in Firestore
+  useEffect(() => {
+    const uid = auth.currentUser?.uid;
+    if (!uid) return;
+    let sawSelfInCloud = false;
+    const unsub = subscribeWorkspaceStore<ActiveSession[]>(uid, SESSIONS_KEY, (remoteRaw) => {
+      if (!Array.isArray(remoteRaw)) return;
+      const remoteList = remoteRaw;
+      const hasSelf = remoteList.some((s) => s.id === currentSessionId);
+      if (hasSelf) {
+        sawSelfInCloud = true;
+        setSessions(
+          remoteList.map((s) => ({
+            ...s,
+            isCurrent: s.id === currentSessionId,
+          }))
+        );
+      } else if (sawSelfInCloud && remoteList.length > 0) {
+        toast('Esta sessão foi encerrada remotamente por outro dispositivo.');
+        signOutGoogle().catch(() => {});
+      }
+    });
+    return () => unsub();
+  }, [currentSessionId]);
 
   useEffect(() => {
     try {
@@ -207,13 +254,23 @@ export default function SecurityApp({
     }
   }, [oauthApps]);
 
+  // Remove any legacy plaintext backup codes stored in localStorage
   useEffect(() => {
     try {
-      localStorage.setItem(BACKUP_CODES_KEY, JSON.stringify(backupCodes));
+      localStorage.removeItem(LEGACY_BACKUP_CODES_KEY);
     } catch {
       // ignore storage errors
     }
-  }, [backupCodes]);
+  }, []);
+
+  useEffect(() => {
+    if (!showPairing && !security.mfaEnabled) return;
+    setTotpSecondsLeft(getTotpRemainingSeconds());
+    const timer = setInterval(() => {
+      setTotpSecondsLeft(getTotpRemainingSeconds());
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [showPairing, security.mfaEnabled]);
 
   const loadLogs = async () => {
     setLoadingLogs(true);
@@ -225,9 +282,6 @@ export default function SecurityApp({
     loadLogs();
     bridge.getSecurityState().then((s) => {
       setSecurity(s);
-      if (s.mfaEnabled && backupCodes.length === 0) {
-        setBackupCodes(generateBackupCodes(s.mfaSecret || 'WORKSPACE', 6));
-      }
     });
   }, []);
 
@@ -264,22 +318,25 @@ export default function SecurityApp({
   };
 
   const handleToggleMfa = async (enable: boolean) => {
-    if (!isValidSixDigitCode(verificationCode)) {
-      setMfaError('Digite um código numérico de 6 dígitos do seu autenticador.');
-      toast('Digite um código numérico de 6 dígitos do seu autenticador.');
-      return;
-    }
     const activeSecret = enable ? pairingSecret : security.mfaSecret;
-    if (!verifyTotpCode(activeSecret, verificationCode)) {
-      setMfaError('Código TOTP incorreto. Confira o código de 6 dígitos exibido no autenticador.');
-      await bridge.logAudit(
-        'MFA_VERIFICATION_FAILED',
-        `Tentativa de ${enable ? 'ativação' : 'desativação'} de 2FA recusada por código TOTP inválido.`,
-        'FAILURE'
-      );
-      loadLogs();
-      toast('Código de verificação inválido.');
-      return;
+    const requiresCodeCheck = enable || Boolean(activeSecret);
+    if (requiresCodeCheck) {
+      if (!isValidSixDigitCode(verificationCode)) {
+        setMfaError('Digite um código numérico de 6 dígitos do seu autenticador.');
+        toast('Digite um código numérico de 6 dígitos do seu autenticador.');
+        return;
+      }
+      if (!verifyTotpCode(activeSecret, verificationCode)) {
+        setMfaError('Código TOTP incorreto ou expirado. Confira o código atual de 6 dígitos no autenticador.');
+        await bridge.logAudit(
+          'MFA_VERIFICATION_FAILED',
+          `Tentativa de ${enable ? 'ativação' : 'desativação'} de 2FA recusada por código TOTP inválido.`,
+          'FAILURE'
+        );
+        loadLogs();
+        toast('Código de verificação inválido.');
+        return;
+      }
     }
     setMfaError('');
     const state = await bridge.setMfaEnabled(enable, enable ? pairingSecret : undefined);
@@ -287,9 +344,8 @@ export default function SecurityApp({
     setVerificationCode('');
     setShowPairing(false);
     if (enable) {
-      setBackupRotation(0);
-      setBackupCodes(generateBackupCodes(pairingSecret, 6, 0));
-      toast('Verificação em duas etapas (2FA) ativada com códigos de backup.');
+      setBackupCodes(generateBackupCodes('', 6));
+      toast('Verificação em duas etapas (2FA) ativada. Salve seus códigos de backup agora.');
     } else {
       setBackupCodes([]);
       toast('Verificação em duas etapas desativada.');
@@ -298,15 +354,13 @@ export default function SecurityApp({
   };
 
   const handleRegenerateBackupCodes = async () => {
-    const nextRotation = backupRotation + 1;
-    setBackupRotation(nextRotation);
-    const nextCodes = generateBackupCodes(security.mfaSecret || 'WORKSPACE', 6, nextRotation);
+    const nextCodes = generateBackupCodes('', 6);
     setBackupCodes(nextCodes);
     await bridge.logAudit(
       'BACKUP_CODES_REGENERATED',
       'Novos códigos de backup 2FA foram gerados e os anteriores invalidados.'
     );
-    toast('Novos códigos de backup gerados.');
+    toast('Novos códigos de backup gerados (exibidos apenas nesta sessão).');
     loadLogs();
   };
 
@@ -371,14 +425,6 @@ export default function SecurityApp({
     loadLogs();
   };
 
-  const handleSimulateAttack = async (type: string) => {
-    setAttackLoading(type);
-    await bridge.simulateAttack(type);
-    await loadLogs();
-    setAttackLoading(null);
-    toast('Evento de segurança registrado no auditor de logs.');
-  };
-
   const handleExportLogsCsv = () => {
     const csv = auditLogsToCsv(filteredLogs);
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
@@ -427,31 +473,8 @@ export default function SecurityApp({
     }
   };
 
-  const attacks = [
-    {
-      type: 'unauthorized_calendar',
-      label: 'Leitura Indevida Agenda',
-      desc: 'Token inválido tentando ler eventos privados',
-      accent: 'text-red-600 dark:text-red-400 border-red-200 dark:border-red-500/30',
-    },
-    {
-      type: 'csrf_session',
-      label: 'Sequestro de Sessão',
-      desc: 'Requisição CSRF originada de IP externo',
-      accent: 'text-amber-600 dark:text-amber-400 border-amber-200 dark:border-amber-500/30',
-    },
-    {
-      type: 'sqli_malicious',
-      label: 'Injeção SQL',
-      desc: 'Payload malicioso em campo de notas',
-      accent: 'text-rose-600 dark:text-rose-400 border-rose-200 dark:border-rose-500/30',
-    },
-  ];
-
-  const previewTotpCode = showPairing
-    ? derivePreviewTotpCode(pairingSecret)
-    : security.mfaEnabled
-    ? derivePreviewTotpCode(security.mfaSecret)
+  const otpAuthUri = showPairing
+    ? buildOtpAuthUri(pairingSecret, data?.user?.email || 'conta@workspace.os', 'Google OS')
     : '';
 
   return (
@@ -602,32 +625,100 @@ export default function SecurityApp({
                     </div>
                   )}
 
-                  <div className={`pt-2 border-t space-y-2 ${isDarkMode ? 'border-white/10' : 'border-gray-100'}`}>
-                    <label htmlFor="mfa-disable-code" className={`block text-xs ${subText}`}>
-                      Para desativar, informe o código atual (<strong className="font-mono">{previewTotpCode}</strong> no autenticador):
-                    </label>
-                    <div className="flex flex-col sm:flex-row gap-2">
-                      <input
-                        id="mfa-disable-code"
-                        type="text"
-                        maxLength={6}
-                        placeholder="000000"
-                        value={verificationCode}
-                        onChange={(e) => {
-                          setVerificationCode(e.target.value.replace(/\D/g, ''));
-                          if (mfaError) setMfaError('');
-                        }}
-                        className={`flex-1 min-w-0 text-center tracking-[0.25em] font-mono text-sm font-semibold rounded-lg border px-3 py-2 outline-none ${inputClass}`}
-                      />
-                      <button
-                        type="button"
-                        disabled={!isValidSixDigitCode(verificationCode)}
-                        onClick={() => handleToggleMfa(false)}
-                        className="px-4 py-2 rounded-lg bg-[#EA4335] hover:bg-[#d93025] disabled:opacity-40 text-white text-xs font-medium whitespace-nowrap transition-colors"
-                      >
-                        Desativar 2FA
-                      </button>
+                  {security.mfaSecret && (
+                    <div
+                      className={`p-3 rounded-xl border space-y-2 ${
+                        isDarkMode ? 'bg-white/5 border-white/10' : 'bg-gray-50 border-gray-200'
+                      }`}
+                    >
+                      <span className={`text-[11px] font-semibold uppercase tracking-wide block ${subText}`}>
+                        Testar validação TOTP ao vivo (renova em {totpSecondsLeft}s)
+                      </span>
+                      <div className="flex gap-2">
+                        <input
+                          type="text"
+                          maxLength={6}
+                          aria-label="Testar código TOTP"
+                          placeholder="Código de 6 dígitos"
+                          value={testTotpInput}
+                          onChange={(e) => {
+                            setTestTotpInput(e.target.value.replace(/\D/g, ''));
+                            setTestTotpStatus('idle');
+                          }}
+                          className={`flex-1 min-w-0 text-center tracking-[0.25em] font-mono text-xs font-semibold rounded-lg border px-2.5 py-1.5 outline-none ${inputClass}`}
+                        />
+                        <button
+                          type="button"
+                          disabled={!isValidSixDigitCode(testTotpInput)}
+                          onClick={() => {
+                            const ok = verifyTotpCode(security.mfaSecret, testTotpInput);
+                            setTestTotpStatus(ok ? 'ok' : 'fail');
+                            toast(ok ? 'Código TOTP validado com sucesso.' : 'Código TOTP inválido.');
+                          }}
+                          className="px-3 py-1.5 rounded-lg bg-[#1A73E8] hover:bg-[#1557B0] disabled:opacity-40 text-white text-xs font-medium shrink-0"
+                        >
+                          Validar
+                        </button>
+                      </div>
+                      {testTotpStatus !== 'idle' && (
+                        <p
+                          className={`text-[11px] font-medium ${
+                            testTotpStatus === 'ok'
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'text-red-600 dark:text-red-400'
+                          }`}
+                        >
+                          {testTotpStatus === 'ok'
+                            ? 'Autenticador sincronizado corretamente.'
+                            : 'Código incorreto ou expirado.'}
+                        </p>
+                      )}
                     </div>
+                  )}
+
+                  <div className={`pt-2 border-t space-y-2 ${isDarkMode ? 'border-white/10' : 'border-gray-100'}`}>
+                    {security.mfaSecret ? (
+                      <>
+                        <label htmlFor="mfa-disable-code" className={`block text-xs ${subText}`}>
+                          Para desativar, informe o código atual de 6 dígitos do seu autenticador (renova em {totpSecondsLeft}s):
+                        </label>
+                        <div className="flex flex-col sm:flex-row gap-2">
+                          <input
+                            id="mfa-disable-code"
+                            type="text"
+                            maxLength={6}
+                            placeholder="000000"
+                            value={verificationCode}
+                            onChange={(e) => {
+                              setVerificationCode(e.target.value.replace(/\D/g, ''));
+                              if (mfaError) setMfaError('');
+                            }}
+                            className={`flex-1 min-w-0 text-center tracking-[0.25em] font-mono text-sm font-semibold rounded-lg border px-3 py-2 outline-none ${inputClass}`}
+                          />
+                          <button
+                            type="button"
+                            disabled={!isValidSixDigitCode(verificationCode)}
+                            onClick={() => handleToggleMfa(false)}
+                            className="px-4 py-2 rounded-lg bg-[#EA4335] hover:bg-[#d93025] disabled:opacity-40 text-white text-xs font-medium whitespace-nowrap transition-colors"
+                          >
+                            Desativar 2FA
+                          </button>
+                        </div>
+                      </>
+                    ) : (
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <p className={`text-xs ${subText}`}>
+                          A chave secreta não fica salva no navegador após recarregar. Você pode desativar ou gerar novos códigos de backup.
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => handleToggleMfa(false)}
+                          className="px-4 py-2 rounded-lg bg-[#EA4335] hover:bg-[#d93025] text-white text-xs font-medium whitespace-nowrap transition-colors shrink-0"
+                        >
+                          Desativar 2FA
+                        </button>
+                      </div>
+                    )}
                     {mfaError && (
                       <p role="alert" className="text-[11px] text-red-600 dark:text-red-400 font-medium">
                         {mfaError}
@@ -678,8 +769,20 @@ export default function SecurityApp({
                               <Copy size={13} />
                             </button>
                           </div>
+                          <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                            <button
+                              type="button"
+                              onClick={() => handleCopyText(otpAuthUri, 'Link otpauth://')}
+                              className="text-[11px] text-[#1A73E8] hover:underline font-medium flex items-center gap-1"
+                            >
+                              <Copy size={11} /> Copiar link otpauth://
+                            </button>
+                            <span className={`text-[11px] tabular-nums ${subText}`}>
+                              · Ciclo TOTP: {totpSecondsLeft}s
+                            </span>
+                          </div>
                           <p className={`text-[11px] ${subText}`}>
-                            Código de teste do autenticador: <strong className="font-mono">{previewTotpCode}</strong>
+                            Adicione a chave no Google Authenticator ou Authy e digite o código de 6 dígitos gerado lá.
                           </p>
                         </div>
                       </div>
@@ -867,10 +970,10 @@ export default function SecurityApp({
 
           {/* Right Column (OAuth Apps + Attack Simulator + Audit Log) */}
           <div className="lg:col-span-7 flex flex-col space-y-5">
-            {/* Apps com Acesso OAuth */}
+            {/* Apps e Escopos OAuth do Google Workspace */}
             <section className={`${cardClass} p-5`}>
               <div
-                className={`mb-3 flex items-center justify-between border-b pb-2.5 ${
+                className={`mb-3 flex flex-wrap items-center justify-between gap-2 border-b pb-2.5 ${
                   isDarkMode ? 'border-white/10' : 'border-gray-100'
                 }`}
               >
@@ -878,15 +981,57 @@ export default function SecurityApp({
                   <Key className="text-[#1A73E8]" size={17} />
                   <div>
                     <h3 className={`font-medium text-sm ${textColor}`}>
-                      Aplicativos Terceiros com Acesso OAuth ({oauthApps.length})
+                      Conexões e Permissões OAuth ({getWorkspaceAccessToken() ? WORKSPACE_SCOPES.length : oauthApps.length})
                     </h3>
                   </div>
                 </div>
+                <a
+                  href="https://myaccount.google.com/permissions"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-xs text-[#1A73E8] hover:underline font-medium inline-flex items-center gap-1"
+                >
+                  Gerenciar na Conta Google <ExternalLink size={12} />
+                </a>
               </div>
 
+              {getWorkspaceAccessToken() && (
+                <div
+                  className={`mb-3 p-3 rounded-xl border text-xs ${
+                    isDarkMode ? 'border-white/10 bg-white/[0.03]' : 'border-gray-100 bg-gray-50'
+                  }`}
+                >
+                  <div className="font-semibold mb-1.5 flex items-center justify-between gap-2">
+                    <span>Sessão Google Workspace OS (Ativa)</span>
+                    <span className="text-[11px] text-emerald-600 dark:text-emerald-400 font-semibold">
+                      {WORKSPACE_SCOPES.length} escopos autorizados
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {WORKSPACE_SCOPES.map((scope) => {
+                      const shortName = scope.replace('https://www.googleapis.com/auth/', '');
+                      return (
+                        <span
+                          key={scope}
+                          className={`px-2 py-0.5 rounded font-mono text-[10px] border ${
+                            isDarkMode
+                              ? 'bg-black/30 border-white/10 text-white/75'
+                              : 'bg-white border-gray-200 text-gray-700'
+                          }`}
+                        >
+                          {shortName}
+                        </span>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               {oauthApps.length === 0 ? (
-                <p className={`text-xs py-4 text-center ${subText}`}>
-                  Nenhum aplicativo de terceiros com acesso ativo à sua conta.
+                <p className={`text-xs py-2 ${subText}`}>
+                  {getWorkspaceAccessToken()
+                    ? 'Nenhum outro aplicativo externo registrado além desta sessão.'
+                    : 'Nenhum aplicativo de terceiros com acesso ativo à sua conta.'}
                 </p>
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
@@ -922,50 +1067,6 @@ export default function SecurityApp({
                   ))}
                 </div>
               )}
-            </section>
-
-            {/* Simulador de Testes de Segurança */}
-            <section className={`${cardClass} p-5`}>
-              <div
-                className={`flex items-center justify-between border-b pb-3 mb-3 ${
-                  isDarkMode ? 'border-white/10' : 'border-gray-100'
-                }`}
-              >
-                <div className="flex items-center gap-2">
-                  <Terminal className="text-[#1A73E8]" size={17} />
-                  <div>
-                    <h3 className={`font-medium text-sm ${textColor}`}>Teste de Defesa & Auditoria</h3>
-                    <p className={`text-[11px] ${subText}`}>
-                      Simule tentativas anômalas para validar o registro imediato no log de auditoria
-                    </p>
-                  </div>
-                </div>
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                {attacks.map((atk) => (
-                  <button
-                    key={atk.type}
-                    type="button"
-                    onClick={() => handleSimulateAttack(atk.type)}
-                    disabled={attackLoading !== null}
-                    className={`rounded-xl border p-3.5 text-left transition-colors flex flex-col justify-between gap-2 ${
-                      isDarkMode ? 'bg-white/[0.02] hover:bg-white/5' : 'bg-gray-50/70 hover:bg-gray-100'
-                    } ${atk.accent}`}
-                  >
-                    <div>
-                      <div className="flex items-center gap-1.5 text-xs font-semibold mb-1">
-                        <AlertTriangle size={13} />
-                        <span>{atk.label}</span>
-                      </div>
-                      <p className={`text-[11px] ${subText} leading-snug`}>{atk.desc}</p>
-                    </div>
-                    <span className="inline-flex items-center gap-1 text-[11px] font-medium">
-                      <Play size={10} />
-                      {attackLoading === atk.type ? 'Executando...' : 'Simular bloqueio'}
-                    </span>
-                  </button>
-                ))}
-              </div>
             </section>
 
             {/* Auditor de Transações & Logs */}

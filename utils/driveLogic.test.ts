@@ -8,6 +8,9 @@ import {
   calculateStorageBreakdown,
   formatStoragePercent,
   isDescendantFolder,
+  isDriveItemOwnedByMe,
+  deduplicateDriveItems,
+  createDemoDriveBundle,
 } from './driveLogic';
 
 const NOW = Date.now();
@@ -213,11 +216,26 @@ test('filterAndSortDriveItems handles categories, search operators, recent sorti
   assert.equal(othersSearch.files[0].id, 'f2');
 });
 
-test('calculateStorageBreakdown and formatStoragePercent compute honest 15 GB metrics', () => {
+test('calculateStorageBreakdown and formatStoragePercent compute honest 15 GB metrics and remote quota overrides', () => {
   const breakdown = calculateStorageBreakdown(SAMPLE_ITEMS);
   assert.equal(breakdown.usedBytes, 2500000 + 5400000 + 12000000 + 1800000 + 120000 + 500000);
   assert.equal(breakdown.byType.pdf, 12120000);
   assert.equal(breakdown.byType.image, 1800000);
+  assert.equal(breakdown.isRemoteQuota, false);
+
+  const remoteBreakdown = calculateStorageBreakdown(SAMPLE_ITEMS, {
+    limitBytes: 100 * 1024 * 1024 * 1024,
+    usageBytes: 42 * 1024 * 1024 * 1024,
+    usageInDriveBytes: 30 * 1024 * 1024 * 1024,
+    usageInDriveTrashBytes: 1 * 1024 * 1024 * 1024,
+  });
+  assert.equal(remoteBreakdown.isRemoteQuota, true);
+  assert.equal(remoteBreakdown.totalQuotaBytes, 100 * 1024 * 1024 * 1024);
+  assert.equal(remoteBreakdown.usedBytes, 42 * 1024 * 1024 * 1024);
+  assert.deepEqual(formatStoragePercent(remoteBreakdown.usedBytes, remoteBreakdown.totalQuotaBytes), {
+    label: '42%',
+    barWidthPercent: 42,
+  });
 
   assert.deepEqual(formatStoragePercent(0, breakdown.totalQuotaBytes), { label: '0%', barWidthPercent: 0 });
   assert.deepEqual(formatStoragePercent(breakdown.usedBytes, breakdown.totalQuotaBytes), {
@@ -229,3 +247,128 @@ test('calculateStorageBreakdown and formatStoragePercent compute honest 15 GB me
     barWidthPercent: 20,
   });
 });
+
+test('real Google Drive opaque root parentId items appear in Meu Drive root and ownedByMe does not leak into Compartilhados comigo', () => {
+  const realDriveItems: EnrichedDriveItem[] = [
+    {
+      id: '1RootFolderReal',
+      name: 'Documentos Pessoais',
+      type: 'folder',
+      owner: 'eu',
+      ownedByMe: true,
+      sharedWithMe: false,
+      parentId: '0AOpaqueRootFolderId',
+      date: '08 dez',
+    },
+    {
+      id: '1RootDocReal',
+      name: 'Contrato Real.gdoc',
+      type: 'doc',
+      owner: 'Chrisllan Santos',
+      ownedByMe: true,
+      sharedWithMe: false,
+      parentId: '0AOpaqueRootFolderId',
+      date: '08 dez',
+      sizeBytes: 12000,
+    },
+    {
+      id: '1NestedPdfReal',
+      name: 'Comprovante.pdf',
+      type: 'pdf',
+      owner: 'eu',
+      ownedByMe: true,
+      sharedWithMe: false,
+      parentId: '1RootFolderReal',
+      date: '08 dez',
+      sizeBytes: 98000,
+    },
+    {
+      id: '1SharedVideoReal',
+      name: 'Demo_Cliente.mp4',
+      type: 'video',
+      owner: 'Maria Oliveira',
+      ownedByMe: false,
+      sharedWithMe: true,
+      parentId: '0AOpaqueOtherRoot',
+      date: '07 dez',
+      sizeBytes: 5000000,
+    },
+  ];
+
+  assert.equal(isDriveItemOwnedByMe(realDriveItems[1]), true);
+  assert.equal(isDriveItemOwnedByMe(realDriveItems[3]), false);
+
+  const rootView = filterAndSortDriveItems(realDriveItems, {
+    category: 'my-drive',
+    currentFolderId: null,
+  });
+  assert.deepEqual(rootView.folders.map((f) => f.id), ['1RootFolderReal']);
+  assert.deepEqual(rootView.files.map((f) => f.id), ['1RootDocReal']);
+
+  const subView = filterAndSortDriveItems(realDriveItems, {
+    category: 'my-drive',
+    currentFolderId: '1RootFolderReal',
+  });
+  assert.deepEqual(subView.files.map((f) => f.id), ['1NestedPdfReal']);
+
+  const sharedView = filterAndSortDriveItems(realDriveItems, {
+    category: 'shared',
+    currentFolderId: null,
+  });
+  assert.deepEqual(sharedView.files.map((f) => f.id), ['1SharedVideoReal']);
+
+  const videoSearch = filterAndSortDriveItems(realDriveItems, {
+    category: 'my-drive',
+    currentFolderId: null,
+    searchQuery: 'type:video is:shared',
+  });
+  assert.deepEqual(videoSearch.files.map((f) => f.id), ['1SharedVideoReal']);
+});
+
+test('deduplicateDriveItems merges duplicate IDs preserving offlineAvailable and richer fields', () => {
+  const deduped = deduplicateDriveItems([
+    {
+      id: 'dup1',
+      name: 'Relatorio.pdf',
+      type: 'pdf',
+      owner: 'eu',
+      date: '08 dez',
+      offlineAvailable: true,
+      description: 'Original desc',
+    },
+    {
+      id: 'dup1',
+      name: 'Relatorio.pdf',
+      type: 'pdf',
+      owner: 'eu',
+      date: '08 dez',
+      offlineAvailable: false,
+    },
+  ]);
+  assert.equal(deduped.length, 1);
+  assert.equal(deduped[0].offlineAvailable, true);
+  assert.equal(deduped[0].description, 'Original desc');
+});
+
+test('createDemoDriveBundle covers Meu Drive, nested folders, Shared, Starred, Spam, and Trash', () => {
+  const demo = createDemoDriveBundle(NOW);
+  assert.ok(demo.length >= 10);
+  assert.ok(demo.every((i) => i.id.startsWith('demo_drv_') && i.isDemo === true));
+
+  const root = filterAndSortDriveItems(demo, { category: 'my-drive', currentFolderId: null });
+  assert.ok(root.folders.length >= 2);
+  assert.ok(root.files.length >= 2);
+
+  const shared = filterAndSortDriveItems(demo, { category: 'shared', currentFolderId: null });
+  assert.ok(shared.files.length >= 1);
+
+  const starred = filterAndSortDriveItems(demo, { category: 'starred', currentFolderId: null });
+  assert.ok(starred.folders.length + starred.files.length >= 2);
+
+  const spam = filterAndSortDriveItems(demo, { category: 'spam', currentFolderId: null });
+  assert.equal(spam.files.length, 1);
+
+  const trash = filterAndSortDriveItems(demo, { category: 'trash', currentFolderId: null });
+  assert.equal(trash.files.length, 1);
+});
+

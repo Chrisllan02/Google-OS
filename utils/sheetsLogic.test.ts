@@ -304,5 +304,24 @@ test('sheet comment lifecycle helpers filter, resolve/reopen, reply, and delete 
   assert.equal(afterDelete[0].id, 'c1');
 });
 
+test('expandRange blocks massive DoS ranges and exportCellsToDelimited neutralizes CSV formula injection', () => {
+  assert.deepEqual(expandRange('A1:ZZ999999'), []);
+  assert.deepEqual(expandRange('A1:A50000'), []);
+  assert.equal(expandRange('A1:B3').length, 6);
+
+  const dangerousCells: Record<string, SheetCell> = {
+    A1: { raw: 'Cliente' },
+    B1: { raw: 'Valor' },
+    A2: { raw: "+CMD|' /C calc'!A0" },
+    B2: { raw: '-450' },
+    A3: { raw: '@SUM(A1:A2)' },
+    B3: { raw: '1200' },
+  };
+  const csv = exportCellsToDelimited(dangerousCells, ',');
+  assert.ok(csv.includes("'+CMD|' /C calc'!A0"));
+  assert.ok(csv.includes("'@SUM(A1:A2)"));
+  assert.ok(csv.includes('-450'));
+});
+
 
 

@@ -7,6 +7,7 @@ import type {
   ResourceType,
   SharedPermission,
 } from './GASBridge';
+import { sanitizeCsvCell } from './sanitize';
 
 export interface ActiveSession {
   id: string;
@@ -105,40 +106,212 @@ export function isValidSixDigitCode(code: string): boolean {
   return /^\d{6}$/.test(code.trim());
 }
 
-/**
- * Computes a deterministic 6-digit verification code preview from a Base32 secret
- * so both authenticators and quick verification tests work deterministically.
- */
-export function derivePreviewTotpCode(secret: string, windowStep = 0): string {
-  const clean = (secret || 'WORKSPACE').replace(/[^A-Z0-9]/gi, '').toUpperCase();
-  let hash = 2166136261 + windowStep * 1315423911;
-  for (let i = 0; i < clean.length; i++) {
-    hash ^= clean.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  const num = Math.abs(hash) % 1000000;
-  return String(num).padStart(6, '0');
+const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+export const TOTP_PERIOD_SECONDS = 30;
+
+function rotl32(value: number, bits: number): number {
+  return ((value << bits) | (value >>> (32 - bits))) >>> 0;
 }
 
-export function verifyTotpCode(secret: string, code: string, windowStep = 0): boolean {
+function sha1Bytes(input: Uint8Array): Uint8Array {
+  const bitLen = input.length * 8;
+  const totalLen = Math.ceil((input.length + 9) / 64) * 64;
+  const padded = new Uint8Array(totalLen);
+  padded.set(input);
+  padded[input.length] = 0x80;
+  const dv = new DataView(padded.buffer);
+  dv.setUint32(totalLen - 8, Math.floor(bitLen / 0x100000000), false);
+  dv.setUint32(totalLen - 4, bitLen >>> 0, false);
+
+  let h0 = 0x67452301;
+  let h1 = 0xefcdab89;
+  let h2 = 0x98badcfe;
+  let h3 = 0x10325476;
+  let h4 = 0xc3d2e1f0;
+  const w = new Uint32Array(80);
+
+  for (let offset = 0; offset < totalLen; offset += 64) {
+    for (let i = 0; i < 16; i += 1) {
+      w[i] = dv.getUint32(offset + i * 4, false);
+    }
+    for (let i = 16; i < 80; i += 1) {
+      w[i] = rotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+    }
+
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+
+    for (let i = 0; i < 80; i += 1) {
+      let f: number;
+      let k: number;
+      if (i < 20) {
+        f = (b & c) | (~b & d);
+        k = 0x5a827999;
+      } else if (i < 40) {
+        f = b ^ c ^ d;
+        k = 0x6ed9eba1;
+      } else if (i < 60) {
+        f = (b & c) | (b & d) | (c & d);
+        k = 0x8f1bbcdc;
+      } else {
+        f = b ^ c ^ d;
+        k = 0xca62c1d6;
+      }
+      const temp = (rotl32(a, 5) + f + e + k + w[i]) >>> 0;
+      e = d;
+      d = c;
+      c = rotl32(b, 30);
+      b = a;
+      a = temp;
+    }
+
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+  }
+
+  const out = new Uint8Array(20);
+  const outView = new DataView(out.buffer);
+  outView.setUint32(0, h0, false);
+  outView.setUint32(4, h1, false);
+  outView.setUint32(8, h2, false);
+  outView.setUint32(12, h3, false);
+  outView.setUint32(16, h4, false);
+  return out;
+}
+
+function hmacSha1(key: Uint8Array, message: Uint8Array): Uint8Array {
+  const blockSize = 64;
+  const normalizedKey = new Uint8Array(blockSize);
+  const keySrc = key.length > blockSize ? sha1Bytes(key) : key;
+  normalizedKey.set(keySrc);
+
+  const inner = new Uint8Array(blockSize + message.length);
+  const outer = new Uint8Array(blockSize + 20);
+  for (let i = 0; i < blockSize; i += 1) {
+    inner[i] = normalizedKey[i] ^ 0x36;
+    outer[i] = normalizedKey[i] ^ 0x5c;
+  }
+  inner.set(message, blockSize);
+  outer.set(sha1Bytes(inner), blockSize);
+  return sha1Bytes(outer);
+}
+
+export function decodeBase32(secret: string): Uint8Array {
+  const clean = (secret || '').toUpperCase().replace(/[^A-Z2-7]/g, '');
+  if (!clean) return new Uint8Array(0);
+  const bytes: number[] = [];
+  let bits = 0;
+  let value = 0;
+  for (let i = 0; i < clean.length; i += 1) {
+    const idx = BASE32_ALPHABET.indexOf(clean[i]);
+    if (idx === -1) continue;
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      bits -= 8;
+      bytes.push((value >>> bits) & 0xff);
+    }
+  }
+  return new Uint8Array(bytes);
+}
+
+function constantTimeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+/**
+ * Generates an RFC 6238 HMAC-SHA1 6-digit TOTP code for a Base32 secret at a given timestamp.
+ */
+export function generateTotpCode(
+  secret: string,
+  nowMs = Date.now(),
+  periodSec = TOTP_PERIOD_SECONDS,
+): string {
+  const key = decodeBase32(secret);
+  if (key.length === 0) return '';
+  const counter = Math.floor(Math.max(0, nowMs) / 1000 / periodSec);
+  const counterBuf = new Uint8Array(8);
+  const dv = new DataView(counterBuf.buffer);
+  dv.setUint32(0, Math.floor(counter / 0x100000000), false);
+  dv.setUint32(4, counter >>> 0, false);
+
+  const digest = hmacSha1(key, counterBuf);
+  const offset = digest[19] & 0x0f;
+  const binary =
+    ((digest[offset] & 0x7f) << 24) |
+    ((digest[offset + 1] & 0xff) << 16) |
+    ((digest[offset + 2] & 0xff) << 8) |
+    (digest[offset + 3] & 0xff);
+  return String(binary % 1_000_000).padStart(6, '0');
+}
+
+export function getTotpRemainingSeconds(
+  nowMs = Date.now(),
+  periodSec = TOTP_PERIOD_SECONDS,
+): number {
+  const elapsed = Math.floor(Math.max(0, nowMs) / 1000) % periodSec;
+  return periodSec - elapsed;
+}
+
+export function buildOtpAuthUri(
+  secret: string,
+  accountLabel: string,
+  issuer = 'Google OS',
+): string {
+  const cleanSecret = (secret || '').toUpperCase().replace(/[^A-Z2-7]/g, '');
+  const safeAccount = (accountLabel || 'conta@workspace.os').trim();
+  const label = `${encodeURIComponent(issuer)}:${encodeURIComponent(safeAccount)}`;
+  return `otpauth://totp/${label}?secret=${cleanSecret}&issuer=${encodeURIComponent(issuer)}&algorithm=SHA1&digits=6&period=${TOTP_PERIOD_SECONDS}`;
+}
+
+export function derivePreviewTotpCode(secret: string, nowMs = Date.now()): string {
+  return generateTotpCode(secret, nowMs);
+}
+
+export function verifyTotpCode(
+  secret: string,
+  code: string,
+  nowMs = Date.now(),
+  skewWindows = 1,
+): boolean {
   const clean = code.trim();
   if (!isValidSixDigitCode(clean)) return false;
-  return clean === derivePreviewTotpCode(secret, windowStep);
+  if (decodeBase32(secret).length === 0) return false;
+  const stepMs = TOTP_PERIOD_SECONDS * 1000;
+  for (let offset = -skewWindows; offset <= skewWindows; offset += 1) {
+    const candidate = generateTotpCode(secret, nowMs + offset * stepMs);
+    if (candidate && constantTimeEqual(clean, candidate)) {
+      return true;
+    }
+  }
+  return false;
 }
 
-export function generateBackupCodes(seedText = '', count = 6, rotation = 0): string[] {
-  const codes: string[] = [];
-  let acc = (982451 + rotation * 7919) >>> 0;
-  for (let i = 0; i < seedText.length; i++) {
-    acc = (acc * 31 + seedText.charCodeAt(i)) % 100000000;
+export function generateBackupCodes(_seedText = '', count = 6, _rotation = 0): string[] {
+  const cryptoObj = globalThis.crypto;
+  if (!cryptoObj || typeof cryptoObj.getRandomValues !== 'function') {
+    throw new Error('Gerador criptográfico seguro indisponível neste ambiente.');
   }
-  for (let i = 0; i < count; i++) {
-    acc = (acc * 1664525 + 1013904223) >>> 0;
-    const partA = String((acc >>> 16) % 10000).padStart(4, '0');
-    const partB = String((acc & 0xffff) % 10000).padStart(4, '0');
-    codes.push(`${partA}-${partB}`);
+  const codes = new Set<string>();
+  const buf = new Uint32Array(2);
+  while (codes.size < count) {
+    cryptoObj.getRandomValues(buf);
+    const partA = String(buf[0] % 10000).padStart(4, '0');
+    const partB = String(buf[1] % 10000).padStart(4, '0');
+    codes.add(`${partA}-${partB}`);
   }
-  return codes;
+  return Array.from(codes);
 }
 
 export function calculateSecurityScore(checklist: SecurityChecklistItem[]): {
@@ -167,7 +340,7 @@ export function filterAuditLogs(
 }
 
 export function auditLogsToCsv(logs: AuditLog[]): string {
-  const esc = (val: string) => `"${String(val ?? '').replace(/"/g, '""')}"`;
+  const esc = (val: string) => `"${sanitizeCsvCell(String(val ?? '')).replace(/"/g, '""')}"`;
   const header = ['id', 'timestamp', 'action', 'status', 'ipAddress', 'details'].join(',');
   const rows = logs.map((l) =>
     [l.id, l.timestamp, l.action, l.status, l.ipAddress, l.details].map(esc).join(',')
@@ -319,7 +492,7 @@ export function permissionsToCsv(
   driveRows: DrivePermissionEntry[],
   workspacePerms: SharedPermission[]
 ): string {
-  const esc = (val: string) => `"${String(val ?? '').replace(/"/g, '""')}"`;
+  const esc = (val: string) => `"${sanitizeCsvCell(String(val ?? '')).replace(/"/g, '""')}"`;
   const header = ['origem', 'recurso', 'colaborador', 'nivel', 'expiracao'].join(',');
   const rows = [
     ...driveRows.map((r) =>

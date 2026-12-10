@@ -51,21 +51,29 @@ test('parseUserSettings merges stored partial settings with safe defaults and su
 });
 
 test('computeWorkspaceStorageStats calculates accurate storage breakdown and percentage by plan', () => {
+  const emptyStats = computeWorkspaceStorageStats([], 0, 15);
+  assert.equal(emptyStats.totalUsedGb, 0);
+  assert.equal(emptyStats.percentUsed, 0);
+
   const stats15 = computeWorkspaceStorageStats(
     [
-      { type: 'doc', sizeBytes: 10 * 1024 * 1024 },
-      { type: 'pdf', sizeBytes: 50 * 1024 * 1024 },
-      { type: 'image', sizeBytes: 100 * 1024 * 1024, trashed: true },
+      { type: 'doc', sizeBytes: 1024 * 1024 * 1024 },
+      { type: 'pdf', sizeBytes: 2 * 1024 * 1024 * 1024 },
+      { type: 'image', sizeBytes: 5 * 1024 * 1024 * 1024, trashed: true },
     ],
     10,
     15
   );
   assert.equal(stats15.planGb, 15);
   assert.equal(stats15.categories.length, 4);
-  assert.ok(stats15.totalUsedGb > 10 && stats15.totalUsedGb < 15);
-  assert.ok(stats15.percentUsed > 50 && stats15.percentUsed <= 100);
+  assert.equal(stats15.totalUsedGb, 3.01);
+  assert.equal(stats15.percentUsed, 20);
 
-  const stats100 = computeWorkspaceStorageStats([], 10, 100);
+  const stats100 = computeWorkspaceStorageStats(
+    [{ type: 'pdf', sizeBytes: 3 * 1024 * 1024 * 1024 }],
+    0,
+    100
+  );
   assert.ok(stats100.percentUsed < stats15.percentUsed);
 });
 

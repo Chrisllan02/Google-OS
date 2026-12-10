@@ -1,0 +1,14 @@
+{
+  "name": "google-os-desktop",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Aplicativo desktop Electron para o Google OS com janela nativa do Google Meet embutida",
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "dev": "GOOGLE_OS_URL=http://localhost:3000 electron ."
+  },
+  "devDependencies": {
+    "electron": "^33.2.0"
+  }
+}

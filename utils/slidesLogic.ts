@@ -909,11 +909,29 @@ export function isSafeSlideImageUrl(url: string): boolean {
   if (!trimmed) return false;
   if (/^https?:\/\/\S+$/i.test(trimmed)) return true;
   if (/^data:image\/(png|jpeg|jpg|gif|webp|svg\+xml)(;|,)/i.test(trimmed)) {
-    // Reject embedded script tags inside SVG data URIs
+    // Reject embedded scripts, event handlers, foreignObject, or external refs inside SVG data URIs (UTF-8 or Base64)
     if (/svg\+xml/i.test(trimmed)) {
       try {
-        const decoded = decodeURIComponent(trimmed);
-        if (/<script\b|on\w+\s*=|javascript:/i.test(decoded)) return false;
+        const commaIdx = trimmed.indexOf(',');
+        if (commaIdx === -1) return false;
+        const header = trimmed.slice(0, commaIdx).toLowerCase();
+        const payload = trimmed.slice(commaIdx + 1);
+        let decoded = '';
+        if (header.includes(';base64')) {
+          decoded =
+            typeof atob === 'function'
+              ? atob(payload.replace(/\s+/g, ''))
+              : Buffer.from(payload.replace(/\s+/g, ''), 'base64').toString('utf8');
+        } else {
+          decoded = decodeURIComponent(payload);
+        }
+        if (
+          /<(script|foreignObject|iframe|object|embed|link)\b|(?:[\s/]+)on[a-z0-9_-]+\s*=|javascript\s*:|vbscript\s*:|data\s*:\s*text\/html/i.test(
+            decoded,
+          )
+        ) {
+          return false;
+        }
       } catch {
         return false;
       }

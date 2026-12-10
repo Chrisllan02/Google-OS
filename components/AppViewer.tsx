@@ -4,6 +4,7 @@ import type {
   AppOpenPayload,
   AuroraSettings,
   CalendarEvent,
+  ChatSpace,
   CloudUserProfile,
   DashboardData,
   EmailItem,
@@ -11,6 +12,8 @@ import type {
   TaskItem,
 } from '../utils/GASBridge';
 
+const UnifiedHubApp = lazy(() => import('./apps/UnifiedHubApp'));
+const ChatApp = lazy(() => import('./apps/ChatApp'));
 const MailApp = lazy(() => import('./apps/MailApp'));
 const DriveApp = lazy(() => import('./apps/DriveApp'));
 const DocsApp = lazy(() => import('./apps/DocsApp'));
@@ -24,6 +27,7 @@ const SettingsApp = lazy(() => import('./apps/SettingsApp'));
 const CalendarApp = lazy(() => import('./apps/CalendarApp'));
 const SecurityApp = lazy(() => import('./apps/SecurityApp'));
 const PermissionsApp = lazy(() => import('./apps/PermissionsApp'));
+const FormsApp = lazy(() => import('./apps/FormsApp'));
 
 interface AppViewerProps {
   type: string;
@@ -35,6 +39,8 @@ interface AppViewerProps {
   onUpdateNotes?: (notes: NoteItem[]) => void;
   onUpdateEvents?: (events: CalendarEvent[]) => void;
   onUpdateEmails?: (emails: EmailItem[]) => void;
+  onUpdateChatSpaces?: (spaces: ChatSpace[]) => void;
+  onRefreshDashboard?: () => Promise<void> | void;
   showToast?: (msg: string) => void;
   toggleTheme?: () => void;
   isDarkMode?: boolean;
@@ -48,6 +54,8 @@ interface AppViewerProps {
   onSignInGoogle?: () => void;
   onSignOutGoogle?: () => void;
   onSyncGoogleWorkspace?: () => void;
+  selectedOrgId?: 'all' | string;
+  onSelectOrg?: (orgId: 'all' | string) => void;
 }
 
 export default function AppViewer({
@@ -60,6 +68,8 @@ export default function AppViewer({
   onUpdateNotes,
   onUpdateEvents,
   onUpdateEmails,
+  onUpdateChatSpaces,
+  onRefreshDashboard,
   showToast,
   toggleTheme,
   isDarkMode,
@@ -73,6 +83,8 @@ export default function AppViewer({
   onSignInGoogle,
   onSignOutGoogle,
   onSyncGoogleWorkspace,
+  selectedOrgId,
+  onSelectOrg,
 }: AppViewerProps) {
   const glassContainer = isDarkMode
     ? 'glass-app-shell text-white'
@@ -80,6 +92,33 @@ export default function AppViewer({
 
   const renderApp = () => {
     switch (type) {
+      case 'unified':
+        return (
+          <UnifiedHubApp
+            onClose={onClose}
+            data={data}
+            onOpenApp={onOpenApp}
+            onUpdateEmails={onUpdateEmails}
+            onUpdateEvents={onUpdateEvents}
+            onUpdateChatSpaces={onUpdateChatSpaces}
+            onRefreshDashboard={onRefreshDashboard}
+            showToast={showToast}
+            isDarkMode={isDarkMode}
+            selectedOrgId={selectedOrgId}
+            onSelectOrg={onSelectOrg}
+          />
+        );
+      case 'chat':
+        return (
+          <ChatApp
+            onClose={onClose}
+            data={data}
+            onUpdateChatSpaces={onUpdateChatSpaces}
+            onRefreshDashboard={onRefreshDashboard}
+            showToast={showToast}
+            isDarkMode={isDarkMode}
+          />
+        );
       case 'mail':
         return (
           <MailApp
@@ -91,6 +130,9 @@ export default function AppViewer({
             onUpdateEmails={onUpdateEmails}
             showToast={showToast}
             isDarkMode={isDarkMode}
+            cloudUser={cloudUser}
+            hasWorkspaceToken={hasWorkspaceToken}
+            onSignInGoogle={onSignInGoogle}
           />
         );
       case 'drive':
@@ -112,6 +154,7 @@ export default function AppViewer({
             onOpenApp={onOpenApp}
             onUpdateEvents={onUpdateEvents}
             onUpdateTasks={onUpdateTasks}
+            onRefreshDashboard={onRefreshDashboard}
             showToast={showToast}
             isDarkMode={isDarkMode}
           />
@@ -236,6 +279,16 @@ export default function AppViewer({
             onOpenApp={onOpenApp}
           />
         );
+      case 'forms':
+        return (
+          <FormsApp
+            onClose={onClose}
+            showToast={showToast}
+            isDarkMode={isDarkMode}
+            hasWorkspaceToken={hasWorkspaceToken}
+            onSignInGoogle={onSignInGoogle}
+          />
+        );
       default:
         return null;
     }
@@ -243,7 +296,7 @@ export default function AppViewer({
 
   return (
     <div
-      className={`fixed top-2 left-2 right-2 bottom-24 sm:top-4 sm:left-4 sm:right-4 sm:bottom-28 z-50 flex flex-col ${glassContainer} rounded-[20px] sm:rounded-[24px] animate-in zoom-in duration-300 font-sans overflow-hidden`}
+      className={`fixed top-2 left-2 right-2 bottom-24 sm:top-3.5 sm:left-3.5 sm:right-3.5 sm:bottom-[104px] z-50 flex flex-col ${glassContainer} rounded-[22px] sm:rounded-[26px] apple-window-enter font-sans overflow-hidden`}
     >
       <Suspense fallback={<GoogleLoader darkMode={isDarkMode} />}>
         {renderApp()}

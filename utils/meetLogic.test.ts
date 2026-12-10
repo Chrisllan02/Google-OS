@@ -5,6 +5,7 @@ import {
   generateDeterministicMeetCode,
   formatLocalDateInput,
   normalizeMeetingCode,
+  buildMeetHostPeerId,
   formatCallDuration,
   computeGridColumns,
   filterUpcomingMeetMeetings,
@@ -15,6 +16,7 @@ import {
   markQuestionAnswered,
   resolveSpotlightParticipant,
   formatMeetingSummaryHtml,
+  sanitizeMeetPeerMessage,
   type MeetPoll,
   type MeetQuestion,
 } from './meetLogic';
@@ -33,6 +35,10 @@ test('generateMeetingCode, generateDeterministicMeetCode, and normalizeMeetingCo
   assert.equal(normalizeMeetingCode('https://meet.google.com/abc-defg-hij?authuser=0'), 'abc-defg-hij');
   assert.equal(normalizeMeetingCode('  spr-plan-13  '), 'spr-plan-13');
   assert.equal(normalizeMeetingCode(''), '');
+
+  assert.equal(buildMeetHostPeerId('https://meet.google.com/AbC-DeFg-HiJ?authuser=0'), 'googleos-meet-abc-defg-hij');
+  assert.equal(buildMeetHostPeerId('spr-plan-13!@#'), 'googleos-meet-spr-plan-13');
+  assert.equal(buildMeetHostPeerId('   '), '');
 
   assert.equal(formatLocalDateInput(new Date(2026, 10, 5, 23, 55, 0)), '2026-11-05');
 });
@@ -173,3 +179,40 @@ test('formatMeetingSummaryHtml builds structured HTML and escapes untrusted cont
   assert.ok(html.includes('Aprovar release?'));
   assert.ok(html.includes('Deploy hoje?'));
 });
+
+test('generateMeetingCode uses random non-repeating codes by default and sanitizeMeetPeerMessage rejects invalid payloads', () => {
+  const generated = new Set(Array.from({ length: 12 }, () => generateMeetingCode()));
+  assert.ok(generated.size >= 10);
+  generated.forEach((code) => assert.match(code, /^[a-z]{3}-[a-z]{4}-[a-z]{3}$/));
+
+  assert.deepEqual(sanitizeMeetPeerMessage({ type: 'knock', name: '  Ana  ' }), {
+    type: 'knock',
+    name: 'Ana',
+  });
+  assert.equal(sanitizeMeetPeerMessage({ type: 'chat', message: '   ' }), null);
+  assert.equal(sanitizeMeetPeerMessage({ type: 'unknown_cmd', data: 123 }), null);
+  assert.equal(sanitizeMeetPeerMessage(null), null);
+
+  const longChat = sanitizeMeetPeerMessage({ type: 'chat', senderName: 'X'.repeat(200), message: 'A'.repeat(2000) });
+  assert.equal(longChat?.type, 'chat');
+  if (longChat?.type === 'chat') {
+    assert.equal(longChat.senderName?.length, 80);
+    assert.equal(longChat.message.length, 1000);
+  }
+});
+
+test('isOfficialMeetUrl and buildOfficialMeetUrl validate official Google Meet links and reject unsafe inputs', async () => {
+  const { isOfficialMeetUrl, buildOfficialMeetUrl } = await import('./meetLogic');
+
+  assert.equal(isOfficialMeetUrl('https://meet.google.com/abc-defg-hij'), true);
+  assert.equal(isOfficialMeetUrl('http://meet.google.com/abc-defg-hij'), false);
+  assert.equal(isOfficialMeetUrl('https://meet.google.com.evil.com/abc-defg-hij'), false);
+  assert.equal(isOfficialMeetUrl('javascript:alert(1)'), false);
+
+  assert.equal(buildOfficialMeetUrl('abc-defg-hij'), 'https://meet.google.com/abc-defg-hij');
+  assert.equal(buildOfficialMeetUrl('https://meet.google.com/abc-defg-hij?authuser=0'), 'https://meet.google.com/abc-defg-hij');
+  assert.equal(buildOfficialMeetUrl('https://evil.example/abc-defg-hij'), null);
+  assert.equal(buildOfficialMeetUrl('javascript:alert(1)'), null);
+  assert.equal(buildOfficialMeetUrl('   '), null);
+});
+

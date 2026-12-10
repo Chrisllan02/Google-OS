@@ -130,7 +130,7 @@ export function computeWorkspaceStorageStats(
 
   for (const f of files) {
     if (f.trashed) continue;
-    const mb = typeof f.sizeBytes === 'number' && f.sizeBytes > 0 ? f.sizeBytes / (1024 * 1024) : 1.5;
+    const mb = typeof f.sizeBytes === 'number' && f.sizeBytes > 0 ? f.sizeBytes / (1024 * 1024) : 0;
     if (f.type === 'doc' || f.type === 'sheet' || f.type === 'slide') {
       docsMb += mb;
     } else if (f.type === 'image' || f.type === 'video') {
@@ -140,11 +140,10 @@ export function computeWorkspaceStorageStats(
     }
   }
 
-  // Baseline realistic workspace sync footprint + items
-  const driveGb = Number((driveMb / 1024 + 4.2).toFixed(2));
-  const docsGb = Number((docsMb / 1024 + 2.8).toFixed(2));
-  const mediaGb = Number((mediaMb / 1024 + 3.1).toFixed(2));
-  const gmailGb = Number((Math.max(1, emailsCount) * 0.14).toFixed(2));
+  const driveGb = Number((driveMb / 1024).toFixed(2));
+  const docsGb = Number((docsMb / 1024).toFixed(2));
+  const mediaGb = Number((mediaMb / 1024).toFixed(2));
+  const gmailGb = Number((Math.max(0, emailsCount) * 0.001).toFixed(2));
 
   const totalUsedGb = Number((driveGb + docsGb + mediaGb + gmailGb).toFixed(2));
   const safePlan = Math.max(1, planGb);

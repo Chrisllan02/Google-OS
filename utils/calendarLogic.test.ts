@@ -162,3 +162,190 @@ test('suggestAvailableSlots, exportEventsToICS, and parseICSContent handle OOO, 
   assert.equal(imported[1].isAllDay, true);
 });
 
+test('parseAllDayDateRange and toGoogleAllDayDateRange handle Google exclusive end.date without next-day spill', async () => {
+  const {
+    parseAllDayDateRange,
+    toGoogleAllDayDateRange,
+    formatLocalDateKey,
+  } = await import('./calendarLogic');
+
+  // 1-day Google Calendar all-day event: start=2026-12-08, end=2026-12-09 (exclusive)
+  const singleDay = parseAllDayDateRange('2026-12-08', '2026-12-09');
+  const singleEvent: EnrichedCalendarEvent = {
+    id: 'gcal_allday_1',
+    title: 'Aniversário',
+    start: singleDay.startIso,
+    end: singleDay.endIso,
+    isAllDay: true,
+    calendarId: 'primary',
+  };
+
+  assert.equal(formatLocalDateKey(new Date(singleDay.startIso)), '2026-12-08');
+  assert.equal(formatLocalDateKey(new Date(singleDay.endIso)), '2026-12-08');
+
+  const onDec8 = expandEventsForDay([singleEvent], new Date(2026, 11, 8, 12, 0), [], false);
+  const onDec9 = expandEventsForDay([singleEvent], new Date(2026, 11, 9, 12, 0), [], false);
+  assert.equal(onDec8.length, 1);
+  assert.equal(onDec9.length, 0, '1-day all-day event must NOT spill into the next day');
+
+  // Round-trip back to Google API exclusive end date
+  const backToGoogle = toGoogleAllDayDateRange(singleDay.startIso, singleDay.endIso);
+  assert.deepEqual(backToGoogle, { startDate: '2026-12-08', endDate: '2026-12-09' });
+
+  // 3-day all-day event: Dec 8..10 -> Google exclusive end=2026-12-11
+  const multiDay = parseAllDayDateRange('2026-12-08', '2026-12-11');
+  const multiEv: EnrichedCalendarEvent = {
+    id: 'gcal_allday_3',
+    title: 'Conferência',
+    start: multiDay.startIso,
+    end: multiDay.endIso,
+    isAllDay: true,
+    calendarId: 'primary',
+  };
+  assert.equal(expandEventsForDay([multiEv], new Date(2026, 11, 8, 12, 0), [], false).length, 1);
+  assert.equal(expandEventsForDay([multiEv], new Date(2026, 11, 10, 12, 0), [], false).length, 1);
+  assert.equal(expandEventsForDay([multiEv], new Date(2026, 11, 11, 12, 0), [], false).length, 0);
+  assert.deepEqual(toGoogleAllDayDateRange(multiDay.startIso, multiDay.endIso), {
+    startDate: '2026-12-08',
+    endDate: '2026-12-11',
+  });
+});
+
+test('biweekly recurrence, UNTIL boundary, and recurringEventId non-double-expansion work accurately', async () => {
+  const { parseRRuleToRecurrence, buildRRuleFromRecurrence } = await import('./calendarLogic');
+
+  const rrule = buildRRuleFromRecurrence('biweekly', '2026-12-22');
+  assert.deepEqual(rrule, ['RRULE:FREQ=WEEKLY;INTERVAL=2;UNTIL=20261222T235959Z']);
+  assert.deepEqual(parseRRuleToRecurrence(rrule), { rule: 'biweekly', until: '2026-12-22' });
+
+  const biweeklyEv: EnrichedCalendarEvent = {
+    id: 'ev_biweekly',
+    title: '1:1 Quinzenal',
+    start: new Date(2026, 11, 1, 15, 0).toISOString(),
+    end: new Date(2026, 11, 1, 15, 45).toISOString(),
+    calendarId: 'primary',
+    recurrenceRule: 'biweekly',
+    recurrenceUntil: '2026-12-20',
+  };
+
+  // Day +7 must NOT match, Day +14 MUST match, Day +28 is past UNTIL so must NOT match
+  assert.equal(expandEventsForDay([biweeklyEv], new Date(2026, 11, 8, 12, 0), [], false).length, 0);
+  assert.equal(expandEventsForDay([biweeklyEv], new Date(2026, 11, 15, 12, 0), [], false).length, 1);
+  assert.equal(expandEventsForDay([biweeklyEv], new Date(2026, 11, 29, 12, 0), [], false).length, 0);
+
+  // Google singleEvents=true instance (has recurringEventId) must NOT expand onto future days
+  const singleInstanceEv: EnrichedCalendarEvent = {
+    id: 'g_inst_1',
+    recurringEventId: 'g_master_1',
+    title: 'Instância Google',
+    start: new Date(2026, 11, 1, 10, 0).toISOString(),
+    end: new Date(2026, 11, 1, 10, 30).toISOString(),
+    calendarId: 'primary',
+    recurrence: ['RRULE:FREQ=DAILY'],
+  };
+  assert.equal(expandEventsForDay([singleInstanceEv], new Date(2026, 11, 2, 12, 0), [], false).length, 0);
+});
+
+test('deduplicateCalendarEvents, colorId mapping, timezone formatting, and createDemoCalendarBundle work cleanly', async () => {
+  const {
+    deduplicateCalendarEvents,
+    getBaseCalendarEventId,
+    mapGoogleColorIdToHex,
+    mapHexToGoogleColorId,
+    formatTimezoneShortGmt,
+    formatHourInTimeZone,
+    createDemoCalendarBundle,
+  } = await import('./calendarLogic');
+
+  assert.equal(getBaseCalendarEventId('ev_1_occ_2026-12-08'), 'ev_1');
+  assert.equal(getBaseCalendarEventId('ev_1_span_2026-12-09'), 'ev_1');
+
+  assert.equal(mapGoogleColorIdToHex('7'), '#039BE5');
+  assert.equal(mapHexToGoogleColorId('#33B679'), '2');
+
+  const deduped = deduplicateCalendarEvents([
+    {
+      id: 'dup1',
+      title: 'Later',
+      start: '2026-12-08T15:00:00.000Z',
+      end: '2026-12-08T16:00:00.000Z',
+      calendarId: 'primary',
+    },
+    {
+      id: 'dup1',
+      title: 'Later (updated)',
+      start: '2026-12-08T15:00:00.000Z',
+      end: '2026-12-08T16:00:00.000Z',
+      calendarId: 'primary',
+      meetLink: 'https://meet.google.com/abc-defg-hij',
+    },
+    {
+      id: 'early1',
+      title: 'Earlier',
+      start: '2026-12-08T09:00:00.000Z',
+      end: '2026-12-08T10:00:00.000Z',
+      calendarId: 'primary',
+    },
+  ]);
+  assert.equal(deduped.length, 2);
+  assert.equal(deduped[0].id, 'early1');
+  assert.equal(deduped[1].meetLink, 'https://meet.google.com/abc-defg-hij');
+
+  assert.ok(formatTimezoneShortGmt('America/New_York').length > 0);
+  assert.match(formatHourInTimeZone(10, new Date(2026, 11, 8), 'UTC'), /^\d{2}:\d{2}$/);
+
+  const demo = createDemoCalendarBundle(new Date(2026, 11, 8, 10, 0).getTime());
+  assert.ok(demo.calendars.length >= 3);
+  assert.ok(demo.events.length >= 8);
+  assert.ok(demo.events.every((e) => e.id.startsWith('demo_ev_') && e.isDemo === true));
+  assert.ok(demo.events.some((e) => e.entryType === 'focusTime'));
+  assert.ok(demo.events.some((e) => e.entryType === 'outOfOffice'));
+  assert.ok(demo.events.some((e) => e.recurrenceRule === 'biweekly'));
+  assert.ok(demo.events.some((e) => (e.attachments?.length || 0) > 0));
+});
+
+test('getCalendarEventKey produces unique React keys when same recurring event ID appears in multiple calendars or accounts', async () => {
+  const { deduplicateCalendarEvents, expandEventsForDay, getCalendarEventKey } = await import('./calendarLogic');
+  const sharedRecurringId = 'tcco0719qniev7ul75732p02u4_20261209T150000Z';
+  const sameDayStart = '2026-12-09T15:00:00.000Z';
+  const sameDayEnd = '2026-12-09T16:00:00.000Z';
+
+  const events = deduplicateCalendarEvents([
+    {
+      id: sharedRecurringId,
+      title: 'Reunião Semanal',
+      start: sameDayStart,
+      end: sameDayEnd,
+      calendarId: 'conta1@gmail.com::primary',
+      accountId: 'conta1@gmail.com',
+    },
+    {
+      id: sharedRecurringId,
+      title: 'Reunião Semanal',
+      start: sameDayStart,
+      end: sameDayEnd,
+      calendarId: 'conta2@empresa.com::primary',
+      accountId: 'conta2@empresa.com',
+    },
+    {
+      id: sharedRecurringId,
+      title: 'Reunião Semanal (duplicada na mesma agenda)',
+      start: sameDayStart,
+      end: sameDayEnd,
+      calendarId: 'conta1@gmail.com::primary',
+      accountId: 'conta1@gmail.com',
+    },
+  ]);
+
+  assert.equal(events.length, 2);
+  const keys = events.map((ev) => getCalendarEventKey(ev));
+  assert.equal(new Set(keys).size, 2);
+  assert.notEqual(keys[0], keys[1]);
+
+  const expanded = expandEventsForDay([...events, events[0]], new Date('2026-12-09T12:00:00.000Z'), [], false);
+  assert.equal(expanded.length, 2);
+  assert.equal(new Set(expanded.map((ev) => getCalendarEventKey(ev))).size, 2);
+});
+
+
+

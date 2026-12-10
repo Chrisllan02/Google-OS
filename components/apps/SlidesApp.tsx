@@ -50,6 +50,7 @@ import {
   Lock,
   Send,
   RotateCcw,
+  CloudUpload,
 } from 'lucide-react';
 import { GoogleIcons } from '../GoogleIcons';
 import { decodeBase64Utf8, encodeBase64Utf8 } from '../../utils/sanitize';
@@ -183,7 +184,7 @@ const SlideThumbnailView: React.FC<{ slide: SlidePage }> = ({ slide }) => (
                   el.type === 'shape' && el.style.textAlign === 'center' ? 'center' : 'flex-start',
               }}
             >
-              {el.type === 'image' && el.imageUrl ? (
+              {el.type === 'image' && el.imageUrl && isSafeSlideImageUrl(el.imageUrl) ? (
                 <img
                   src={el.imageUrl}
                   alt={el.content || 'Imagem do slide'}
@@ -217,6 +218,7 @@ export default function SlidesApp({
   const [title, setTitle] = useState<string>(initialTitle);
   const [isStarred, setIsStarred] = useState<boolean>(() => Boolean((data?.activeFile as { isStarred?: boolean } | undefined)?.isStarred ?? false));
   const [saveState, setSaveState] = useState<'saved' | 'saving'>('saved');
+  const [syncingCloud, setSyncingCloud] = useState<boolean>(false);
 
   const [bundle, setBundle] = useState<SlideDeckBundle>(() => createBlankDeck(initialTitle));
   const [activeSlideIdx, setActiveSlideIdx] = useState<number>(0);
@@ -373,10 +375,29 @@ export default function SlidesApp({
       if (!mounted) return;
       if (res.success && res.data) {
         try {
-          const decoded = decodeBase64Utf8(res.data);
-          const parsed = JSON.parse(decoded);
+          const trimmed = res.data.trim();
+          const rawJson = trimmed.startsWith('{') || trimmed.startsWith('[') ? trimmed : decodeBase64Utf8(trimmed);
+          const parsed = JSON.parse(rawJson);
           if (parsed && Array.isArray(parsed.slides) && parsed.slides.length > 0) {
             setBundle(parsed);
+            setActiveSlideIdx(0);
+            setSelectedElementId(null);
+            setEditingElementId(null);
+            setUndoStack([]);
+            setRedoStack([]);
+            return;
+          }
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            const baseDeck = createBlankDeck(title);
+            const remotePages: SlidePage[] = parsed.map((s: SlidePage, idx: number) => ({
+              id: s.id || `remote-slide-${idx + 1}`,
+              background: s.background || '#FFFFFF',
+              layout: s.layout || 'blank',
+              notes: s.notes || '',
+              transition: s.transition || 'fade',
+              elements: Array.isArray(s.elements) ? s.elements : [],
+            }));
+            setBundle({ ...baseDeck, slides: remotePages });
             setActiveSlideIdx(0);
             setSelectedElementId(null);
             setEditingElementId(null);
@@ -399,6 +420,21 @@ export default function SlidesApp({
       mounted = false;
     };
   }, [activeDeckId]);
+
+  const handleSyncSlidesToGoogle = useCallback(async () => {
+    if (!bridge.isRemoteDriveFile(activeDeckId) || syncingCloud) return;
+    setSyncingCloud(true);
+    try {
+      const ok = await bridge.syncSlidesToGoogle(activeDeckId, bundleRef.current.slides, title);
+      if (ok) {
+        showToast?.('Apresentação salva diretamente no Google Slides');
+      }
+    } catch {
+      showToast?.('Não foi possível salvar no Google Slides. Verifique sua conexão.');
+    } finally {
+      setSyncingCloud(false);
+    }
+  }, [activeDeckId, syncingCloud, title, showToast]);
 
   // Persist deck changes automatically to GASBridge
   const scheduleSave = useCallback(
@@ -1052,7 +1088,7 @@ export default function SlidesApp({
         }}
       >
         {el.type === 'image' ? (
-          el.imageUrl ? (
+          el.imageUrl && isSafeSlideImageUrl(el.imageUrl) ? (
             <img
               src={el.imageUrl}
               alt={el.content || 'Imagem do slide'}
@@ -1392,6 +1428,21 @@ export default function SlidesApp({
                 </div>
               )}
             </div>
+
+            {bridge.isRemoteDriveFile(activeDeckId) && (
+              <button
+                type="button"
+                data-testid="slides-cloud-sync-btn"
+                disabled={syncingCloud}
+                onClick={handleSyncSlidesToGoogle}
+                aria-label="Salvar no Google Slides"
+                title="Gravar slides diretamente no Google Slides"
+                className="flex items-center gap-1.5 px-2.5 sm:px-3.5 py-1.5 rounded-full bg-[#F9AB00] hover:bg-[#E37400] text-[#202124] text-xs font-semibold whitespace-nowrap shrink-0 transition-colors disabled:opacity-60"
+              >
+                <CloudUpload size={14} />
+                <span className="hidden md:inline">{syncingCloud ? 'Salvando...' : 'Salvar no Slides'}</span>
+              </button>
+            )}
 
             <button
               type="button"

@@ -107,10 +107,11 @@ export function createSlidingWindowRateLimiter(
   return {
     isLimited(key: string, now = Date.now()): boolean {
       opsSinceSweep += 1;
-      if (opsSinceSweep >= sweepInterval || hits.size > maxKeys) {
+      const isNewKey = !hits.has(key);
+      if (opsSinceSweep >= sweepInterval || (isNewKey && hits.size >= maxKeys)) {
         opsSinceSweep = 0;
         pruneAll(now);
-        while (hits.size >= maxKeys) {
+        while (hits.size >= (isNewKey ? maxKeys : maxKeys + 1)) {
           const oldestKey = hits.keys().next().value;
           if (oldestKey === undefined) break;
           hits.delete(oldestKey);

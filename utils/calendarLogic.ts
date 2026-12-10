@@ -1,20 +1,45 @@
-import type { CalendarEvent, TaskItem } from './GASBridge';
+import type { CalendarEvent, CalendarListEntry, TaskItem } from './GASBridge';
 
 export type CalendarViewMode = 'day' | 'fourDays' | 'week' | 'month' | 'year' | 'schedule';
 
 export type CalendarEntryType = 'event' | 'focusTime' | 'outOfOffice' | 'task';
 
-export type CalendarRecurrenceRule = 'none' | 'daily' | 'weekdays' | 'weekly' | 'monthly' | 'yearly';
+export type CalendarRecurrenceRule =
+  | 'none'
+  | 'daily'
+  | 'weekdays'
+  | 'weekly'
+  | 'biweekly'
+  | 'monthly'
+  | 'yearly';
+
+export interface CalendarAttachment {
+  id: string;
+  name: string;
+  type: string;
+  url?: string;
+}
+
+export interface CalendarGuestPermissions {
+  canModify?: boolean;
+  canInviteOthers?: boolean;
+  canSeeOtherGuests?: boolean;
+}
 
 export interface EnrichedCalendarEvent extends CalendarEvent {
   entryType?: CalendarEntryType;
   recurrenceRule?: CalendarRecurrenceRule;
+  recurrenceUntil?: string;
+  recurringEventId?: string;
   autoDeclineMeetings?: boolean;
   notificationMinutes?: number;
   visibility?: 'default' | 'public' | 'private';
   busyStatus?: 'busy' | 'free';
   linkedTaskId?: string;
-  attachments?: Array<{ id: string; name: string; type: string }>;
+  colorId?: string;
+  attachments?: CalendarAttachment[];
+  guestPermissions?: CalendarGuestPermissions;
+  isDemo?: boolean;
 }
 
 export interface PositionedCalendarEvent extends EnrichedCalendarEvent {
@@ -24,19 +49,37 @@ export interface PositionedCalendarEvent extends EnrichedCalendarEvent {
   totalCols: number;
 }
 
-export const CALENDAR_EVENT_COLORS: Array<{ id: string; name: string; hex: string }> = [
-  { id: 'peacock', name: 'Pavão (Padrão)', hex: '#039BE5' },
-  { id: 'blueberry', name: 'Mirtilo', hex: '#2563EB' },
-  { id: 'sage', name: 'Sálvia', hex: '#33B679' },
-  { id: 'basil', name: 'Manjericão', hex: '#0B8043' },
-  { id: 'banana', name: 'Banana', hex: '#F6BF26' },
-  { id: 'tangerine', name: 'Tangerina', hex: '#F4511E' },
-  { id: 'tomato', name: 'Tomate', hex: '#D50000' },
-  { id: 'flamingo', name: 'Flamingo', hex: '#E67C73' },
-  { id: 'lavender', name: 'Lavanda', hex: '#7986CB' },
-  { id: 'grape', name: 'Uva', hex: '#8E24AA' },
-  { id: 'graphite', name: 'Grafite', hex: '#616161' },
+export const CALENDAR_EVENT_COLORS: Array<{ id: string; googleColorId: string; name: string; hex: string }> = [
+  { id: 'peacock', googleColorId: '7', name: 'Pavão (Padrão)', hex: '#039BE5' },
+  { id: 'blueberry', googleColorId: '9', name: 'Mirtilo', hex: '#2563EB' },
+  { id: 'sage', googleColorId: '2', name: 'Sálvia', hex: '#33B679' },
+  { id: 'basil', googleColorId: '10', name: 'Manjericão', hex: '#0B8043' },
+  { id: 'banana', googleColorId: '5', name: 'Banana', hex: '#F6BF26' },
+  { id: 'tangerine', googleColorId: '6', name: 'Tangerina', hex: '#F4511E' },
+  { id: 'tomato', googleColorId: '11', name: 'Tomate', hex: '#D50000' },
+  { id: 'flamingo', googleColorId: '4', name: 'Flamingo', hex: '#E67C73' },
+  { id: 'lavender', googleColorId: '1', name: 'Lavanda', hex: '#7986CB' },
+  { id: 'grape', googleColorId: '3', name: 'Uva', hex: '#8E24AA' },
+  { id: 'graphite', googleColorId: '8', name: 'Grafite', hex: '#616161' },
 ];
+
+const GOOGLE_COLOR_ID_TO_HEX = new Map<string, string>(
+  CALENDAR_EVENT_COLORS.map((c) => [c.googleColorId, c.hex]),
+);
+
+const HEX_TO_GOOGLE_COLOR_ID = new Map<string, string>(
+  CALENDAR_EVENT_COLORS.map((c) => [c.hex.toUpperCase(), c.googleColorId]),
+);
+
+export function mapGoogleColorIdToHex(colorId?: string, fallback = '#039BE5'): string {
+  if (!colorId) return fallback;
+  return GOOGLE_COLOR_ID_TO_HEX.get(String(colorId).trim()) || fallback;
+}
+
+export function mapHexToGoogleColorId(hex?: string): string | undefined {
+  if (!hex) return undefined;
+  return HEX_TO_GOOGLE_COLOR_ID.get(hex.trim().toUpperCase());
+}
 
 export function isSameDay(a: Date, b: Date): boolean {
   return (
@@ -44,6 +87,84 @@ export function isSameDay(a: Date, b: Date): boolean {
     a.getMonth() === b.getMonth() &&
     a.getDate() === b.getDate()
   );
+}
+
+export function formatLocalDateKey(date: Date): string {
+  const yyyy = date.getFullYear();
+  const mm = String(date.getMonth() + 1).padStart(2, '0');
+  const dd = String(date.getDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+export function getBaseCalendarEventId(eventId: string): string {
+  if (!eventId) return '';
+  if (eventId.includes('_occ_')) return eventId.split('_occ_')[0];
+  if (eventId.includes('_span_')) return eventId.split('_span_')[0];
+  return eventId;
+}
+
+function parseYmdParts(ymd: string): [number, number, number] | null {
+  const match = ymd.trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+/**
+ * Converts Google Calendar / RFC 5545 all-day date strings (where endDate is exclusive)
+ * into local inclusive start (00:00:00.000) and end (23:59:59.999) ISO timestamps.
+ */
+export function parseAllDayDateRange(
+  startDateStr: string,
+  exclusiveEndDateStr?: string,
+): { startIso: string; endIso: string } {
+  const startParts = parseYmdParts(startDateStr);
+  if (!startParts) {
+    const fallbackStart = new Date();
+    fallbackStart.setHours(0, 0, 0, 0);
+    const fallbackEnd = new Date(fallbackStart);
+    fallbackEnd.setHours(23, 59, 59, 999);
+    return { startIso: fallbackStart.toISOString(), endIso: fallbackEnd.toISOString() };
+  }
+
+  const [sy, sm, sd] = startParts;
+  const startDate = new Date(sy, sm - 1, sd, 0, 0, 0, 0);
+
+  let endDate = new Date(sy, sm - 1, sd, 23, 59, 59, 999);
+  const endParts = exclusiveEndDateStr ? parseYmdParts(exclusiveEndDateStr) : null;
+  if (endParts) {
+    const [ey, em, ed] = endParts;
+    // Google Calendar & ICS use exclusive end date; subtract 1 day for inclusive end-of-day
+    const inclusiveEnd = new Date(ey, em - 1, ed - 1, 23, 59, 59, 999);
+    if (inclusiveEnd.getTime() >= startDate.getTime()) {
+      endDate = inclusiveEnd;
+    }
+  }
+
+  return { startIso: startDate.toISOString(), endIso: endDate.toISOString() };
+}
+
+/**
+ * Converts local inclusive start/end ISO strings for an all-day event into
+ * Google Calendar / RFC 5545 YYYY-MM-DD dates with an exclusive endDate (+1 day).
+ */
+export function toGoogleAllDayDateRange(
+  startIso: string,
+  endIso: string,
+): { startDate: string; endDate: string } {
+  const start = new Date(startIso);
+  const rawEnd = new Date(endIso);
+  const safeStart = Number.isNaN(start.getTime()) ? new Date() : start;
+  const safeEnd = Number.isNaN(rawEnd.getTime()) || rawEnd.getTime() < safeStart.getTime() ? safeStart : rawEnd;
+
+  const startLocal = new Date(safeStart.getFullYear(), safeStart.getMonth(), safeStart.getDate());
+  const endLocal = new Date(safeEnd.getFullYear(), safeEnd.getMonth(), safeEnd.getDate());
+  // Exclusive end date is inclusive end date + 1 day
+  const exclusiveEnd = new Date(endLocal.getFullYear(), endLocal.getMonth(), endLocal.getDate() + 1);
+
+  return {
+    startDate: formatLocalDateKey(startLocal),
+    endDate: formatLocalDateKey(exclusiveEnd),
+  };
 }
 
 export function formatLocalGmtOffset(date = new Date()): string {
@@ -55,21 +176,144 @@ export function formatLocalGmtOffset(date = new Date()): string {
   return mm > 0 ? `GMT${sign}${hh}:${String(mm).padStart(2, '0')}` : `GMT${sign}${hh}`;
 }
 
+export function formatTimezoneShortGmt(timeZone: string, date = new Date()): string {
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      timeZoneName: 'shortOffset',
+    }).formatToParts(date);
+    const tzPart = parts.find((p) => p.type === 'timeZoneName')?.value;
+    if (tzPart) return tzPart;
+  } catch {
+    // Fallback below
+  }
+  return timeZone.split('/').pop()?.replace(/_/g, ' ') || 'UTC';
+}
+
+export function formatHourInTimeZone(hour: number, baseDate: Date, timeZone: string): string {
+  const probe = new Date(baseDate);
+  probe.setHours(hour, 0, 0, 0);
+  try {
+    return new Intl.DateTimeFormat('pt-BR', {
+      timeZone,
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).format(probe);
+  } catch {
+    return `${String(hour).padStart(2, '0')}:00`;
+  }
+}
+
+const RECURRENCE_TO_RRULE: Record<Exclude<CalendarRecurrenceRule, 'none'>, string> = {
+  daily: 'FREQ=DAILY',
+  weekdays: 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR',
+  weekly: 'FREQ=WEEKLY',
+  biweekly: 'FREQ=WEEKLY;INTERVAL=2',
+  monthly: 'FREQ=MONTHLY',
+  yearly: 'FREQ=YEARLY',
+};
+
+export function parseRRuleToRecurrence(
+  recurrence?: string[],
+): { rule: CalendarRecurrenceRule; until?: string } {
+  if (!recurrence || recurrence.length === 0) return { rule: 'none' };
+  const rawLine = recurrence.find((line) => line.toUpperCase().includes('FREQ=')) || recurrence[0];
+  if (!rawLine) return { rule: 'none' };
+
+  const normalized = rawLine.toUpperCase().replace(/^RRULE:/, '');
+  let rule: CalendarRecurrenceRule = 'none';
+
+  if (normalized.includes('BYDAY=MO,TU,WE,TH,FR')) {
+    rule = 'weekdays';
+  } else if (normalized.includes('FREQ=DAILY')) {
+    rule = 'daily';
+  } else if (normalized.includes('FREQ=WEEKLY')) {
+    rule = /INTERVAL=2\b/.test(normalized) ? 'biweekly' : 'weekly';
+  } else if (normalized.includes('FREQ=MONTHLY')) {
+    rule = 'monthly';
+  } else if (normalized.includes('FREQ=YEARLY')) {
+    rule = 'yearly';
+  }
+
+  let until: string | undefined;
+  const untilMatch = normalized.match(/UNTIL=(\d{4})(\d{2})(\d{2})/);
+  if (untilMatch) {
+    until = `${untilMatch[1]}-${untilMatch[2]}-${untilMatch[3]}`;
+  }
+
+  return { rule, until };
+}
+
+export function buildRRuleFromRecurrence(
+  rule?: CalendarRecurrenceRule,
+  untilDate?: string,
+): string[] | undefined {
+  if (!rule || rule === 'none') return undefined;
+  let rrule = RECURRENCE_TO_RRULE[rule];
+  if (untilDate) {
+    const parts = parseYmdParts(untilDate);
+    if (parts) {
+      const [y, m, d] = parts;
+      const yyyymmdd = `${y}${String(m).padStart(2, '0')}${String(d).padStart(2, '0')}`;
+      rrule = `${rrule};UNTIL=${yyyymmdd}T235959Z`;
+    }
+  }
+  return [`RRULE:${rrule}`];
+}
+
+export function getCalendarEventKey(
+  ev: Pick<CalendarEvent, 'id' | 'calendarId' | 'accountId' | 'start'>,
+): string {
+  const acc = (ev.accountId || '').trim().toLowerCase();
+  const cal = (ev.calendarId || 'primary').trim() || 'primary';
+  const baseId = (ev.id || '').trim() || `ev_${ev.start || 'unknown'}`;
+  const hasAccPrefix = Boolean(acc) && cal.toLowerCase().startsWith(`${acc}::`);
+  return acc && !hasAccPrefix ? `${acc}::${cal}::${baseId}` : `${cal}::${baseId}`;
+}
+
+export function deduplicateCalendarEvents<T extends CalendarEvent>(events: T[]): T[] {
+  const byKey = new Map<string, T>();
+  for (const ev of events) {
+    if (!ev || !ev.id) continue;
+    const key = getCalendarEventKey(ev);
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, ev);
+      continue;
+    }
+    // Merge keeping richer metadata
+    byKey.set(key, {
+      ...existing,
+      ...ev,
+      guests: ev.guests && ev.guests.length > 0 ? ev.guests : existing.guests,
+      meetLink: ev.meetLink || existing.meetLink,
+      description: ev.description || existing.description,
+    });
+  }
+  return Array.from(byKey.values()).sort(
+    (a, b) => new Date(a.start).getTime() - new Date(b.start).getTime(),
+  );
+}
+
 export function expandEventsForDay(
   events: EnrichedCalendarEvent[],
   targetDay: Date,
   tasks: TaskItem[] = [],
-  includeTasks = true
+  includeTasks = true,
 ): EnrichedCalendarEvent[] {
   const result: EnrichedCalendarEvent[] = [];
   const targetStart = new Date(targetDay);
   targetStart.setHours(0, 0, 0, 0);
   const targetEnd = new Date(targetDay);
   targetEnd.setHours(23, 59, 59, 999);
+  const targetDateKey = formatLocalDateKey(targetStart);
 
   for (const ev of events) {
     const evStart = new Date(ev.start);
     const evEnd = new Date(ev.end);
+    if (Number.isNaN(evStart.getTime()) || Number.isNaN(evEnd.getTime())) continue;
+
     const evDayStart = new Date(evStart);
     evDayStart.setHours(0, 0, 0, 0);
 
@@ -82,10 +326,10 @@ export function expandEventsForDay(
     if (evStart.getTime() < targetStart.getTime() && evEnd.getTime() > targetStart.getTime()) {
       const clampedStart = new Date(targetStart);
       const clampedEnd = evEnd.getTime() > targetEnd.getTime() ? new Date(targetEnd) : evEnd;
-      const spansWholeDay = ev.isAllDay || evEnd.getTime() >= targetEnd.getTime();
+      const spansWholeDay = Boolean(ev.isAllDay) || evEnd.getTime() >= targetEnd.getTime();
       result.push({
         ...ev,
-        id: `${ev.id}_span_${targetStart.toISOString().slice(0, 10)}`,
+        id: `${ev.id}_span_${targetDateKey}`,
         start: clampedStart.toISOString(),
         end: clampedEnd.toISOString(),
         isAllDay: spansWholeDay,
@@ -93,9 +337,22 @@ export function expandEventsForDay(
       continue;
     }
 
-    // Check recurrence rules for dates after initial event start
-    const rule = ev.recurrenceRule || 'none';
+    // Skip client-side recurrence expansion for instances already expanded by Google (singleEvents=true)
+    if (ev.recurringEventId) continue;
+
+    const parsedFallback = !ev.recurrenceRule && ev.recurrence ? parseRRuleToRecurrence(ev.recurrence) : null;
+    const rule = ev.recurrenceRule || parsedFallback?.rule || 'none';
+    const untilStr = ev.recurrenceUntil || parsedFallback?.until;
+
     if (rule !== 'none' && targetStart.getTime() > evDayStart.getTime()) {
+      if (untilStr) {
+        const untilParts = parseYmdParts(untilStr);
+        if (untilParts) {
+          const untilEnd = new Date(untilParts[0], untilParts[1] - 1, untilParts[2], 23, 59, 59, 999);
+          if (targetStart.getTime() > untilEnd.getTime()) continue;
+        }
+      }
+
       const diffDays = Math.round((targetStart.getTime() - evDayStart.getTime()) / 86400000);
       let matches = false;
 
@@ -106,6 +363,8 @@ export function expandEventsForDay(
         matches = dow >= 1 && dow <= 5;
       } else if (rule === 'weekly') {
         matches = diffDays % 7 === 0;
+      } else if (rule === 'biweekly') {
+        matches = diffDays % 14 === 0;
       } else if (rule === 'monthly') {
         matches = targetDay.getDate() === evStart.getDate();
       } else if (rule === 'yearly') {
@@ -115,16 +374,27 @@ export function expandEventsForDay(
       }
 
       if (matches) {
-        const durationMs = Math.max(30 * 60000, evEnd.getTime() - evStart.getTime());
-        const occStart = new Date(targetDay);
-        occStart.setHours(evStart.getHours(), evStart.getMinutes(), 0, 0);
-        const occEnd = new Date(occStart.getTime() + durationMs);
-        result.push({
-          ...ev,
-          id: `${ev.id}_occ_${targetDay.toISOString().slice(0, 10)}`,
-          start: occStart.toISOString(),
-          end: occEnd.toISOString(),
-        });
+        if (ev.isAllDay) {
+          const occStart = new Date(targetStart);
+          const occEnd = new Date(targetEnd);
+          result.push({
+            ...ev,
+            id: `${ev.id}_occ_${targetDateKey}`,
+            start: occStart.toISOString(),
+            end: occEnd.toISOString(),
+          });
+        } else {
+          const durationMs = Math.max(30 * 60000, evEnd.getTime() - evStart.getTime());
+          const occStart = new Date(targetDay);
+          occStart.setHours(evStart.getHours(), evStart.getMinutes(), 0, 0);
+          const occEnd = new Date(occStart.getTime() + durationMs);
+          result.push({
+            ...ev,
+            id: `${ev.id}_occ_${targetDateKey}`,
+            start: occStart.toISOString(),
+            end: occEnd.toISOString(),
+          });
+        }
       }
     }
   }
@@ -133,7 +403,7 @@ export function expandEventsForDay(
     for (const t of tasks) {
       if (!t.date) continue;
       const tDate = new Date(t.date);
-      if (!isSameDay(tDate, targetDay)) continue;
+      if (Number.isNaN(tDate.getTime()) || !isSameDay(tDate, targetDay)) continue;
 
       const start = new Date(targetDay);
       if (t.time) {
@@ -159,7 +429,15 @@ export function expandEventsForDay(
     }
   }
 
-  return result;
+  const seenKeys = new Set<string>();
+  const uniqueResult: EnrichedCalendarEvent[] = [];
+  for (const item of result) {
+    const key = getCalendarEventKey(item);
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    uniqueResult.push(item);
+  }
+  return uniqueResult;
 }
 
 export function arrangeEventsForDay(events: EnrichedCalendarEvent[]): PositionedCalendarEvent[] {
@@ -171,6 +449,7 @@ export function arrangeEventsForDay(events: EnrichedCalendarEvent[]): Positioned
       startDate: new Date(e.start),
       endDate: new Date(e.end),
     }))
+    .filter((e) => !Number.isNaN(e.startDate.getTime()) && !Number.isNaN(e.endDate.getTime()))
     .sort((a, b) => a.startDate.getTime() - b.startDate.getTime() || b.endDate.getTime() - a.endDate.getTime());
 
   if (timed.length === 0) return [];
@@ -230,7 +509,7 @@ export function filterCalendarEvents(
   options: {
     visibleCalendarIds: Set<string>;
     searchQuery?: string;
-  }
+  },
 ): EnrichedCalendarEvent[] {
   const { visibleCalendarIds, searchQuery = '' } = options;
   const q = searchQuery.trim().toLowerCase();
@@ -244,6 +523,7 @@ export function filterCalendarEvents(
         ev.title || '',
         ev.description || '',
         ev.location || '',
+        ...(ev.attachments || []).map((a) => a.name),
         ...(ev.guests || []).map((g) => `${g.name || ''} ${g.email || ''}`),
       ]
         .join(' ')
@@ -259,19 +539,16 @@ export function findConflictingEvents(
   events: EnrichedCalendarEvent[],
   candidateStart: Date,
   candidateEnd: Date,
-  excludeEventId?: string | null
+  excludeEventId?: string | null,
 ): EnrichedCalendarEvent[] {
   const dayEvents = expandEventsForDay(events, candidateStart, [], false);
   const startMs = candidateStart.getTime();
   const endMs = candidateEnd.getTime();
+  const normalizedExclude = excludeEventId ? getBaseCalendarEventId(excludeEventId) : null;
 
   return dayEvents.filter((ev) => {
-    const baseId = ev.id.includes('_occ_')
-      ? ev.id.split('_occ_')[0]
-      : ev.id.includes('_span_')
-      ? ev.id.split('_span_')[0]
-      : ev.id;
-    if (excludeEventId && (ev.id === excludeEventId || baseId === excludeEventId)) return false;
+    const baseId = getBaseCalendarEventId(ev.id);
+    if (normalizedExclude && (ev.id === excludeEventId || baseId === normalizedExclude)) return false;
     if (ev.busyStatus === 'free') return false;
     if (ev.isAllDay) {
       return ev.entryType === 'outOfOffice';
@@ -285,11 +562,11 @@ export function findConflictingEvents(
 export function suggestAvailableSlots(
   events: EnrichedCalendarEvent[],
   targetDay: Date,
-  durationMinutes = 45
+  durationMinutes = 45,
 ): Array<{ start: string; end: string; label: string }> {
   const dayEvents = expandEventsForDay(events, targetDay, [], false);
   const hasAllDayOoo = dayEvents.some(
-    (ev) => ev.isAllDay && ev.entryType === 'outOfOffice' && ev.busyStatus !== 'free'
+    (ev) => ev.isAllDay && ev.entryType === 'outOfOffice' && ev.busyStatus !== 'free',
   );
   if (hasAllDayOoo) return [];
 
@@ -325,47 +602,42 @@ export function suggestAvailableSlots(
   return suggestions;
 }
 
-const RECURRENCE_TO_RRULE: Record<Exclude<CalendarRecurrenceRule, 'none'>, string> = {
-  daily: 'FREQ=DAILY',
-  weekdays: 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR',
-  weekly: 'FREQ=WEEKLY',
-  monthly: 'FREQ=MONTHLY',
-  yearly: 'FREQ=YEARLY',
-};
-
 export function exportEventsToICS(events: EnrichedCalendarEvent[]): string {
   const formatICSDate = (iso: string) =>
     new Date(iso).toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
-  const formatICSDateOnly = (iso: string) => {
-    const d = new Date(iso);
-    const yyyy = d.getFullYear();
-    const mm = String(d.getMonth() + 1).padStart(2, '0');
-    const dd = String(d.getDate()).padStart(2, '0');
-    return `${yyyy}${mm}${dd}`;
-  };
 
   const lines = [
     'BEGIN:VCALENDAR',
     'VERSION:2.0',
-    'PRODID:-//Google Workspace OS//Calendar 100%//PT',
+    'PRODID:-//Workspace OS//Calendar//PT',
     'CALSCALE:GREGORIAN',
   ];
 
   for (const ev of events) {
     lines.push('BEGIN:VEVENT', `UID:${ev.id}@workspace.os`, `DTSTAMP:${formatICSDate(new Date().toISOString())}`);
     if (ev.isAllDay) {
-      lines.push(`DTSTART;VALUE=DATE:${formatICSDateOnly(ev.start)}`, `DTEND;VALUE=DATE:${formatICSDateOnly(ev.end)}`);
+      const { startDate, endDate } = toGoogleAllDayDateRange(ev.start, ev.end);
+      lines.push(
+        `DTSTART;VALUE=DATE:${startDate.replace(/-/g, '')}`,
+        `DTEND;VALUE=DATE:${endDate.replace(/-/g, '')}`,
+      );
     } else {
       lines.push(`DTSTART:${formatICSDate(ev.start)}`, `DTEND:${formatICSDate(ev.end)}`);
     }
-    if (ev.recurrenceRule && ev.recurrenceRule !== 'none') {
-      lines.push(`RRULE:${RECURRENCE_TO_RRULE[ev.recurrenceRule]}`);
+    const rrules =
+      ev.recurrenceRule && ev.recurrenceRule !== 'none'
+        ? buildRRuleFromRecurrence(ev.recurrenceRule, ev.recurrenceUntil)
+        : ev.recurrence;
+    if (rrules && rrules.length > 0) {
+      for (const r of rrules) {
+        lines.push(r.startsWith('RRULE:') ? r : `RRULE:${r}`);
+      }
     }
     lines.push(
       `SUMMARY:${(ev.title || 'Evento').replace(/\r?\n/g, ' ')}`,
       `DESCRIPTION:${(ev.description || '').replace(/\r?\n/g, ' ')}`,
       `LOCATION:${(ev.location || 'Google Meet').replace(/\r?\n/g, ' ')}`,
-      'END:VEVENT'
+      'END:VEVENT',
     );
   }
 
@@ -378,7 +650,7 @@ export function parseICSContent(icsText: string): EnrichedCalendarEvent[] {
   const blocks = icsText.split('BEGIN:VEVENT').slice(1);
   const parsed: EnrichedCalendarEvent[] = [];
 
-  const parseICSDate = (raw: string): { iso: string; isDateOnly: boolean } => {
+  const parseICSDate = (raw: string): { iso: string; isDateOnly: boolean; ymd?: string } => {
     const isDateOnly = raw.includes('VALUE=DATE') && !raw.includes('VALUE=DATE-TIME');
     const clean = raw.trim().replace(/^.*:/, '');
     const m = clean.match(/^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})Z?)?/);
@@ -386,7 +658,11 @@ export function parseICSContent(icsText: string): EnrichedCalendarEvent[] {
     const [, y, mo, d, hh, mm, ss] = m;
     const dateOnlyFlag = isDateOnly || !hh;
     if (dateOnlyFlag) {
-      return { iso: new Date(Number(y), Number(mo) - 1, Number(d), 0, 0, 0).toISOString(), isDateOnly: true };
+      return {
+        iso: new Date(Number(y), Number(mo) - 1, Number(d), 0, 0, 0).toISOString(),
+        isDateOnly: true,
+        ymd: `${y}-${mo}-${d}`,
+      };
     }
     if (clean.endsWith('Z')) {
       return { iso: new Date(`${y}-${mo}-${d}T${hh}:${mm}:${ss}.000Z`).toISOString(), isDateOnly: false };
@@ -406,8 +682,11 @@ export function parseICSContent(icsText: string): EnrichedCalendarEvent[] {
     let location = '';
     let dtStart = new Date().toISOString();
     let dtEnd = new Date(Date.now() + 3600000).toISOString();
+    let startYmd: string | undefined;
+    let endYmd: string | undefined;
     let isAllDay = false;
     let recurrenceRule: CalendarRecurrenceRule = 'none';
+    let recurrenceUntil: string | undefined;
 
     for (const line of lines) {
       if (line.startsWith('SUMMARY:')) summary = line.slice('SUMMARY:'.length).trim();
@@ -416,18 +695,23 @@ export function parseICSContent(icsText: string): EnrichedCalendarEvent[] {
       else if (line.startsWith('DTSTART')) {
         const res = parseICSDate(line);
         dtStart = res.iso;
+        startYmd = res.ymd;
         if (res.isDateOnly) isAllDay = true;
       } else if (line.startsWith('DTEND')) {
         const res = parseICSDate(line);
         dtEnd = res.iso;
+        endYmd = res.ymd;
       } else if (line.startsWith('RRULE:')) {
-        const ruleVal = line.slice('RRULE:'.length).toUpperCase();
-        if (ruleVal.includes('BYDAY=MO,TU,WE,TH,FR')) recurrenceRule = 'weekdays';
-        else if (ruleVal.includes('FREQ=DAILY')) recurrenceRule = 'daily';
-        else if (ruleVal.includes('FREQ=WEEKLY')) recurrenceRule = 'weekly';
-        else if (ruleVal.includes('FREQ=MONTHLY')) recurrenceRule = 'monthly';
-        else if (ruleVal.includes('FREQ=YEARLY')) recurrenceRule = 'yearly';
+        const parsedRule = parseRRuleToRecurrence([line]);
+        recurrenceRule = parsedRule.rule;
+        recurrenceUntil = parsedRule.until;
       }
+    }
+
+    if (isAllDay && startYmd) {
+      const range = parseAllDayDateRange(startYmd, endYmd);
+      dtStart = range.startIso;
+      dtEnd = range.endIso;
     }
 
     parsed.push({
@@ -439,6 +723,8 @@ export function parseICSContent(icsText: string): EnrichedCalendarEvent[] {
       end: dtEnd,
       isAllDay,
       recurrenceRule,
+      recurrenceUntil,
+      recurrence: buildRRuleFromRecurrence(recurrenceRule, recurrenceUntil),
       calendarId: 'primary',
       color: '#039BE5',
       entryType: 'event',
@@ -448,3 +734,225 @@ export function parseICSContent(icsText: string): EnrichedCalendarEvent[] {
   return parsed;
 }
 
+export function createDemoCalendarBundle(nowMs = Date.now()): {
+  calendars: CalendarListEntry[];
+  events: EnrichedCalendarEvent[];
+} {
+  const base = new Date(nowMs);
+  const makeLocal = (dayOffset: number, hour: number, minute = 0) => {
+    const d = new Date(base.getFullYear(), base.getMonth(), base.getDate() + dayOffset, hour, minute, 0, 0);
+    return d.toISOString();
+  };
+  const makeAllDay = (startOffset: number, spanDays = 1) => {
+    const s = new Date(base.getFullYear(), base.getMonth(), base.getDate() + startOffset, 0, 0, 0, 0);
+    const e = new Date(base.getFullYear(), base.getMonth(), base.getDate() + startOffset + Math.max(0, spanDays - 1), 23, 59, 59, 999);
+    return { start: s.toISOString(), end: e.toISOString() };
+  };
+
+  const calendars: CalendarListEntry[] = [
+    {
+      id: 'primary',
+      name: 'Agenda principal',
+      color: '#2563EB',
+      checked: true,
+      accessRole: 'owner',
+      accountId: 'produto@empresa.com',
+      accountEmail: 'produto@empresa.com',
+      accountColor: '#2563EB',
+    },
+    {
+      id: 'cal_projetos',
+      name: 'Projetos & Produto',
+      color: '#059669',
+      checked: true,
+      accessRole: 'owner',
+      accountId: 'consultoria@studio.dev',
+      accountEmail: 'consultoria@studio.dev',
+      accountColor: '#059669',
+    },
+    {
+      id: 'cal_equipe',
+      name: 'Equipe & Feriados',
+      color: '#8E24AA',
+      checked: true,
+      accessRole: 'reader',
+      accountId: 'produto@empresa.com',
+      accountEmail: 'produto@empresa.com',
+      accountColor: '#2563EB',
+    },
+  ];
+
+  const offsite = makeAllDay(1, 2);
+  const ooo = makeAllDay(3, 1);
+
+  const events: EnrichedCalendarEvent[] = [
+    {
+      id: 'demo_ev_daily',
+      title: 'Daily Standup — Produto',
+      start: makeLocal(0, 9, 0),
+      end: makeLocal(0, 9, 30),
+      calendarId: 'primary',
+      color: '#039BE5',
+      colorId: '7',
+      entryType: 'event',
+      recurrenceRule: 'weekdays',
+      recurrence: ['RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR'],
+      location: 'Google Meet',
+      meetLink: 'https://meet.google.com/prd-dly-stnd',
+      description: 'Alinhamento rápido de entregas do dia, bloqueios e prioridades do sprint.',
+      notificationMinutes: 10,
+      busyStatus: 'busy',
+      visibility: 'default',
+      guests: [
+        { email: 'ana.costa@workspace.local', name: 'Ana Costa', responseStatus: 'accepted' },
+        { email: 'rafael.lima@workspace.local', name: 'Rafael Lima', responseStatus: 'accepted' },
+        { email: 'juliana.melo@workspace.local', name: 'Juliana Melo', responseStatus: 'tentative' },
+      ],
+      guestPermissions: { canInviteOthers: true, canSeeOtherGuests: true },
+      isDemo: true,
+    },
+    {
+      id: 'demo_ev_roadmap',
+      title: 'Revisão de Roadmap Q4',
+      start: makeLocal(0, 10, 30),
+      end: makeLocal(0, 11, 30),
+      calendarId: 'cal_projetos',
+      color: '#33B679',
+      colorId: '2',
+      entryType: 'event',
+      location: 'Sala Paulista + Google Meet',
+      meetLink: 'https://meet.google.com/rdm-q4-plan',
+      description: 'Priorização de entregas da Agenda, Drive e integrações do trimestre.',
+      notificationMinutes: 15,
+      busyStatus: 'busy',
+      visibility: 'default',
+      guests: [
+        { email: 'ana.costa@workspace.local', name: 'Ana Costa', responseStatus: 'accepted', organizer: true },
+        { email: 'marcos.silva@workspace.local', name: 'Marcos Silva', responseStatus: 'needsAction' },
+      ],
+      attachments: [
+        { id: 'doc_roadmap_q4', name: 'Roadmap_Q4_Produto.gdoc', type: 'document' },
+      ],
+      guestPermissions: { canInviteOthers: true, canSeeOtherGuests: true },
+      isDemo: true,
+    },
+    {
+      id: 'demo_ev_overlap',
+      title: 'Sync rápido de Design',
+      start: makeLocal(0, 11, 0),
+      end: makeLocal(0, 11, 45),
+      calendarId: 'primary',
+      color: '#F4511E',
+      colorId: '6',
+      entryType: 'event',
+      location: 'Google Meet',
+      meetLink: 'https://meet.google.com/dsn-sync-ui',
+      description: 'Revisão de espaçamento mobile e acessibilidade dos novos controles.',
+      notificationMinutes: 10,
+      busyStatus: 'busy',
+      guests: [
+        { email: 'juliana.melo@workspace.local', name: 'Juliana Melo', responseStatus: 'accepted' },
+      ],
+      isDemo: true,
+    },
+    {
+      id: 'demo_ev_focus',
+      title: 'Tempo de foco — Arquitetura',
+      start: makeLocal(0, 14, 0),
+      end: makeLocal(0, 16, 0),
+      calendarId: 'primary',
+      color: '#2563EB',
+      colorId: '9',
+      entryType: 'focusTime',
+      autoDeclineMeetings: true,
+      busyStatus: 'busy',
+      notificationMinutes: 5,
+      description: 'Bloco protegido para revisão de código e documentação técnica.',
+      isDemo: true,
+    },
+    {
+      id: 'demo_ev_1on1',
+      title: '1:1 Liderança & Carreira',
+      start: makeLocal(1, 15, 0),
+      end: makeLocal(1, 15, 45),
+      calendarId: 'primary',
+      color: '#8E24AA',
+      colorId: '3',
+      entryType: 'event',
+      recurrenceRule: 'biweekly',
+      recurrence: ['RRULE:FREQ=WEEKLY;INTERVAL=2'],
+      location: 'Google Meet',
+      meetLink: 'https://meet.google.com/one-one-lead',
+      description: 'Feedback quinzenal, metas do mês e próximos desafios.',
+      notificationMinutes: 15,
+      busyStatus: 'busy',
+      visibility: 'private',
+      guests: [
+        { email: 'ana.costa@workspace.local', name: 'Ana Costa', responseStatus: 'accepted' },
+      ],
+      isDemo: true,
+    },
+    {
+      id: 'demo_ev_offsite',
+      title: 'Planejamento Trimestral (2 dias)',
+      start: offsite.start,
+      end: offsite.end,
+      isAllDay: true,
+      calendarId: 'cal_projetos',
+      color: '#0B8043',
+      colorId: '10',
+      entryType: 'event',
+      busyStatus: 'free',
+      location: 'Escritório Central',
+      description: 'Sessões presenciais de alinhamento estratégico e métricas do trimestre.',
+      isDemo: true,
+    },
+    {
+      id: 'demo_ev_demo_review',
+      title: 'Review Semanal com Clientes',
+      start: makeLocal(2, 10, 0),
+      end: makeLocal(2, 11, 0),
+      calendarId: 'cal_equipe',
+      color: '#8E24AA',
+      colorId: '3',
+      entryType: 'event',
+      location: 'Google Meet',
+      meetLink: 'https://meet.google.com/rev-cli-wk',
+      description: 'Demonstração das entregas da semana e coleta de feedback.',
+      notificationMinutes: 30,
+      busyStatus: 'busy',
+      guests: [
+        { email: 'cliente.piloto@empresa.com', name: 'Equipe Piloto', responseStatus: 'accepted' },
+      ],
+      isDemo: true,
+    },
+    {
+      id: 'demo_ev_ooo',
+      title: 'Ausente do escritório (Consulta)',
+      start: ooo.start,
+      end: ooo.end,
+      isAllDay: true,
+      calendarId: 'primary',
+      color: '#D50000',
+      colorId: '11',
+      entryType: 'outOfOffice',
+      autoDeclineMeetings: true,
+      busyStatus: 'busy',
+      description: 'Recusar automaticamente novos convites durante o período.',
+      isDemo: true,
+    },
+  ];
+
+  const eventsWithAccount: EnrichedCalendarEvent[] = events.map((ev) => {
+    const isConsultoria =
+      ev.calendarId === 'cal_projetos' || ev.id === 'demo_ev_overlap';
+    return {
+      ...ev,
+      accountId: isConsultoria ? 'consultoria@studio.dev' : 'produto@empresa.com',
+      accountEmail: isConsultoria ? 'consultoria@studio.dev' : 'produto@empresa.com',
+      accountColor: isConsultoria ? '#059669' : '#2563EB',
+    };
+  });
+
+  return { calendars, events: eventsWithAccount };
+}

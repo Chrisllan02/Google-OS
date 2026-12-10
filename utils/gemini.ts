@@ -6,6 +6,7 @@ import {
   type LocalAIConfig,
 } from './aiConfig';
 import { fetchWithTimeout, RequestTimeoutError } from './perfUtils';
+import { auth } from './firebase';
 
 export type GeminiPayload = {
   task: 'chat' | 'search' | 'generate';
@@ -91,13 +92,24 @@ export async function askGemini(payload: GeminiPayload): Promise<{ text: string;
     return askLocalAI(aiConfig, payload);
   }
 
+  const idToken = await auth.currentUser?.getIdToken().catch(() => null);
+  if (!idToken) {
+    throw new GeminiUnavailableError(
+      'Faça login com sua conta Google para usar o assistente em nuvem ou configure uma IA local nas Configurações.',
+    );
+  }
+
   let res: Response;
   try {
     res = await fetchWithTimeout(
       '/api/gemini',
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'GoogleOS',
+          Authorization: `Bearer ${idToken}`,
+        },
         body: JSON.stringify(payload),
       },
       CLOUD_AI_TIMEOUT_MS,
@@ -109,7 +121,9 @@ export async function askGemini(payload: GeminiPayload): Promise<{ text: string;
     throw new Error('Falha de rede ao consultar o servidor de IA.');
   }
   const json = await res.json().catch(() => ({}));
-  if (res.status === 503) throw new GeminiUnavailableError(json.error ?? 'IA não configurada.');
+  if (res.status === 401 || res.status === 503) {
+    throw new GeminiUnavailableError(json.error ?? 'IA não configurada.');
+  }
   if (!res.ok) throw new Error(json.error ?? 'Não foi possível responder agora.');
   return json;
 }

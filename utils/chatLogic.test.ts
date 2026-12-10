@@ -1,0 +1,80 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  buildNamespacedChatSpaceId,
+  createDemoChatBundle,
+  deduplicateChatSpaces,
+  filterChatSpaces,
+  isConsumerGmailAddress,
+  mergeChatMessages,
+  normalizeGoogleChatMessage,
+  normalizeGoogleChatSpace,
+  parseNamespacedChatSpaceId,
+} from './chatLogic';
+
+test('buildNamespacedChatSpaceId and parseNamespacedChatSpaceId round-trip cleanly', () => {
+  const id = buildNamespacedChatSpaceId('Work@Empresa.com', 'spaces/AAA123');
+  assert.equal(id, 'work@empresa.com::spaces/AAA123');
+  const parsed = parseNamespacedChatSpaceId(id);
+  assert.deepEqual(parsed, { accountId: 'work@empresa.com', spaceName: 'spaces/AAA123' });
+});
+
+test('deduplicateChatSpaces keeps identical space names separate across distinct Google accounts', () => {
+  const accA = normalizeGoogleChatSpace(
+    { name: 'spaces/general', displayName: 'Geral', spaceType: 'SPACE', lastActiveTime: '2026-12-09T10:00:00Z' },
+    { accountId: 'a@empresa.com', accountEmail: 'a@empresa.com', accountColor: '#2563EB' },
+  );
+  const accB = normalizeGoogleChatSpace(
+    { name: 'spaces/general', displayName: 'Geral', spaceType: 'SPACE', lastActiveTime: '2026-12-09T11:00:00Z' },
+    { accountId: 'b@studio.dev', accountEmail: 'b@studio.dev', accountColor: '#059669' },
+  );
+  const accADup = { ...accA, lastMessageTimeMs: accA.lastMessageTimeMs + 5000, lastMessageText: 'Atualizado' };
+
+  const merged = deduplicateChatSpaces([accA, accB, accADup]);
+  assert.equal(merged.length, 2);
+  assert.equal(merged[0].accountId, 'b@studio.dev');
+  assert.equal(merged[1].lastMessageText, 'Atualizado');
+});
+
+test('filterChatSpaces filters accurately by account, spaceType, and search query', () => {
+  const { spaces } = createDemoChatBundle();
+  assert.equal(spaces.length, 4);
+
+  const onlyWork = filterChatSpaces(spaces, { accountId: 'produto@empresa.com' });
+  assert.equal(onlyWork.length, 2);
+  assert.ok(onlyWork.every((s) => s.accountId === 'produto@empresa.com'));
+
+  const onlyDms = filterChatSpaces(spaces, { spaceType: 'DIRECT_MESSAGE' });
+  assert.equal(onlyDms.length, 2);
+  assert.ok(onlyDms.every((s) => s.spaceType === 'DIRECT_MESSAGE'));
+
+  const byQuery = filterChatSpaces(spaces, { query: 'roadmap' });
+  assert.equal(byQuery.length, 1);
+  assert.equal(byQuery[0].displayName, 'Produto & Roadmap Q4');
+});
+
+test('mergeChatMessages deduplicates by id and sorts chronologically', () => {
+  const m1 = normalizeGoogleChatMessage(
+    { name: 'spaces/x/messages/2', text: 'Segunda', createTime: '2026-12-09T10:05:00Z', sender: { displayName: 'Ana' } },
+    'a@corp.com::spaces/x',
+    'spaces/x',
+    { accountId: 'a@corp.com', accountEmail: 'a@corp.com', accountColor: '#2563EB' },
+  );
+  const m2 = normalizeGoogleChatMessage(
+    { name: 'spaces/x/messages/1', text: 'Primeira', createTime: '2026-12-09T10:01:00Z', sender: { displayName: 'Bruno' } },
+    'a@corp.com::spaces/x',
+    'spaces/x',
+    { accountId: 'a@corp.com', accountEmail: 'a@corp.com', accountColor: '#2563EB' },
+  );
+
+  const merged = mergeChatMessages([m1], [m2, m1]);
+  assert.equal(merged.length, 2);
+  assert.equal(merged[0].text, 'Primeira');
+  assert.equal(merged[1].text, 'Segunda');
+});
+
+test('isConsumerGmailAddress distinguishes @gmail.com from Google Workspace domains', () => {
+  assert.equal(isConsumerGmailAddress('chrisllan.santos@gmail.com'), true);
+  assert.equal(isConsumerGmailAddress('USER@GoogleMail.com'), true);
+  assert.equal(isConsumerGmailAddress('ana@empresa.com.br'), false);
+});

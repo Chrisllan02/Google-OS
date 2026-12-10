@@ -121,6 +121,10 @@ test('isSafeSlideImageUrl validates URLs and exportDeckToHtml strips unsafe imag
     isSafeSlideImageUrl('data:image/svg+xml;utf8,%3Csvg%3E%3Cscript%3Ealert(1)%3C/script%3E%3C/svg%3E'),
     false
   );
+  assert.equal(
+    isSafeSlideImageUrl('data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+PC9zdmc+'),
+    false
+  );
 
   const slide = createSlideFromLayout('blank', 'claro-executivo');
   slide.elements.push(

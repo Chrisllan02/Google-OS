@@ -30,6 +30,7 @@ import {
   type SearchDateFilter,
 } from '../../utils/searchLogic';
 import type { AppOpenPayload, DashboardData, EmailItem, GroundingSource } from '../../utils/GASBridge';
+import { getCalendarEventKey } from '../../utils/calendarLogic';
 
 interface SearchAppProps {
   onClose: () => void;
@@ -98,13 +99,18 @@ export default function SearchApp({
   const [recentHistory, setRecentHistory] = useState<string[]>(() => {
     try {
       const raw = localStorage.getItem(SEARCH_HISTORY_KEY);
-      return raw ? JSON.parse(raw) : ['Métricas Q2', 'Design System', 'Sprint'];
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string') : [];
     } catch {
       return [];
     }
   });
 
   const [isSearching, setIsSearching] = useState(false);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
+  const [nextMailPageToken, setNextMailPageToken] = useState<string | undefined>(undefined);
+  const [nextDrivePageToken, setNextDrivePageToken] = useState<string | undefined>(undefined);
   const [workspaceSummary, setWorkspaceSummary] = useState<string | null>(null);
   const [aiResponse, setAiResponse] = useState<string | null>(null);
   const [groundingSources, setGroundingSources] = useState<GroundingSource[]>([]);
@@ -118,17 +124,19 @@ export default function SearchApp({
 
   const refreshLiveDataset = async () => {
     try {
-      const [emails, files, events] = await Promise.all([
+      const [emails, files, events, tasks, notes] = await Promise.all([
         bridge.getEmails(),
         bridge.getAllDriveItems(),
         bridge.getAllEvents(),
+        bridge.getTasks(),
+        bridge.getNotes(),
       ]);
       setLiveDataset({
         emails,
         files,
         events,
-        tasks: data?.tasks || [],
-        notes: data?.notes || [],
+        tasks,
+        notes,
       });
     } catch {
       // Keep initial dataset
@@ -187,11 +195,15 @@ export default function SearchApp({
     };
   }, [liveDataset, localQuery, dateFilter, senderFilter, fileTypeSubfilter]);
 
+  const [isSummarizingWorkspace, setIsSummarizingWorkspace] = useState(false);
+
   const generateWorkspaceSummary = async (query: string) => {
     const total =
       filteredResults.emails.length +
       filteredResults.files.length +
-      filteredResults.events.length;
+      filteredResults.events.length +
+      filteredResults.tasks.length +
+      filteredResults.notes.length;
     if (total === 0) return;
 
     const context = `
@@ -199,26 +211,84 @@ export default function SearchApp({
       Emails found: ${filteredResults.emails.length}
       Files found: ${filteredResults.files.length}
       Events found: ${filteredResults.events.length}
+      Tasks found: ${filteredResults.tasks.length}
+      Notes found: ${filteredResults.notes.length}
     `;
+    setIsSummarizingWorkspace(true);
     try {
       const response = await askGemini({
         task: 'generate',
         prompt: `Act as a personal assistant. Based on this search data, give a 1-sentence summary in Portuguese of what was found. Data: ${context}`,
       });
       setWorkspaceSummary(response.text || null);
-    } catch {
-      // Optional AI summary silently skipped if key absent
+    } catch (err) {
+      setWorkspaceSummary(
+        err instanceof GeminiUnavailableError
+          ? 'Configure uma IA local ou chave Gemini em Configurações → IA e Offline para gerar resumos.'
+          : 'Não foi possível gerar o resumo com IA agora.',
+      );
+    } finally {
+      setIsSummarizingWorkspace(false);
     }
   };
 
+  const mergeUniqueById = <T extends { id: string }>(prev: T[], next: T[]): T[] => {
+    const map = new Map<string, T>();
+    prev.forEach((item) => map.set(item.id, item));
+    next.forEach((item) => map.set(item.id, item));
+    return Array.from(map.values());
+  };
+
   const runWorkspaceSearch = async (query: string) => {
-    if (!query.trim()) return;
+    const trimmed = query.trim();
+    if (!trimmed) return;
     setIsSearching(true);
     setWorkspaceSummary(null);
-    recordSearchQuery(query);
-    await refreshLiveDataset();
-    setIsSearching(false);
-    generateWorkspaceSummary(query);
+    setNextMailPageToken(undefined);
+    setNextDrivePageToken(undefined);
+    recordSearchQuery(trimmed);
+    try {
+      const [remoteRes, tasks, notes] = await Promise.all([
+        bridge.searchAll(trimmed),
+        bridge.getTasks(),
+        bridge.getNotes(),
+      ]);
+      setLiveDataset((prev) => ({
+        emails: mergeUniqueById(prev.emails, remoteRes.emails || []),
+        files: mergeUniqueById(prev.files, remoteRes.files || []),
+        events: mergeUniqueById(prev.events, remoteRes.events || []),
+        tasks,
+        notes,
+      }));
+      setNextMailPageToken(remoteRes.nextMailPageToken);
+      setNextDrivePageToken(remoteRes.nextDrivePageToken);
+    } catch {
+      await refreshLiveDataset();
+    } finally {
+      setIsSearching(false);
+    }
+  };
+
+  const handleLoadMoreRemote = async () => {
+    const trimmed = localQuery.trim();
+    if (!trimmed || (!nextMailPageToken && !nextDrivePageToken)) return;
+    setIsLoadingMore(true);
+    try {
+      const moreRes = await bridge.searchAll(trimmed, {
+        mailPageToken: nextMailPageToken,
+        drivePageToken: nextDrivePageToken,
+      });
+      setLiveDataset((prev) => ({
+        ...prev,
+        emails: mergeUniqueById(prev.emails, moreRes.emails || []),
+        files: mergeUniqueById(prev.files, moreRes.files || []),
+        events: mergeUniqueById(prev.events, moreRes.events || []),
+      }));
+      setNextMailPageToken(moreRes.nextMailPageToken);
+      setNextDrivePageToken(moreRes.nextDrivePageToken);
+    } finally {
+      setIsLoadingMore(false);
+    }
   };
 
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -227,8 +297,13 @@ export default function SearchApp({
     if (mode === 'workspace') {
       if (debounceTimeout.current) clearTimeout(debounceTimeout.current);
       debounceTimeout.current = setTimeout(() => {
-        if (val.trim().length >= 2) recordSearchQuery(val);
-      }, 900);
+        if (val.trim().length >= 2) {
+          void runWorkspaceSearch(val);
+        } else {
+          setNextMailPageToken(undefined);
+          setNextDrivePageToken(undefined);
+        }
+      }, 650);
     }
   };
 
@@ -346,7 +421,7 @@ export default function SearchApp({
                 aria-label="Pesquisar no Workspace ou na Web"
                 placeholder={
                   mode === 'workspace'
-                    ? 'Pesquisar arquivos, e-mails, eventos, tarefas... (ex: from:gabriel, type:sheet)'
+                    ? 'Pesquisar arquivos, e-mails, eventos, tarefas... (ex: type:doc, is:starred)'
                     : 'Perguntar ao Google...'
                 }
                 className="bg-transparent border-none outline-none ml-2.5 w-full min-w-0 text-sm"
@@ -642,7 +717,7 @@ export default function SearchApp({
             {/* Quick Operators Helper */}
             {mode === 'workspace' && (
               <div className="flex flex-wrap items-center justify-center gap-2">
-                {['from:gabriel', 'type:sheet', 'type:slide', 'is:starred', 'is:unread', 'has:attachment'].map((op) => (
+                {['type:doc', 'type:sheet', 'type:slide', 'is:starred', 'is:unread', 'has:attachment'].map((op) => (
                   <button
                     key={op}
                     type="button"
@@ -666,6 +741,27 @@ export default function SearchApp({
             </div>
           ) : (
             <div className="max-w-5xl mx-auto space-y-7 pb-12">
+              {countsByType.all > 0 && !workspaceSummary && (
+                <div className="flex items-center justify-between gap-2">
+                  <span className={`text-xs ${mutedText}`}>
+                    {countsByType.all} resultado(s) encontrado(s) no seu Workspace
+                  </span>
+                  <button
+                    type="button"
+                    disabled={isSummarizingWorkspace}
+                    onClick={() => generateWorkspaceSummary(localQuery)}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-medium transition-colors disabled:opacity-60 ${
+                      isDarkMode
+                        ? 'border-white/15 bg-white/5 hover:bg-white/10 text-blue-300'
+                        : 'border-blue-200 bg-blue-50/70 hover:bg-blue-100/70 text-[#1A73E8]'
+                    }`}
+                  >
+                    {isSummarizingWorkspace ? <Loader2 size={13} className="animate-spin" /> : <Sparkles size={13} />}
+                    <span>Resumir com IA</span>
+                  </button>
+                </div>
+              )}
+
               {workspaceSummary && (
                 <div
                   className={`border p-4 rounded-xl flex items-start gap-3 ${
@@ -689,7 +785,7 @@ export default function SearchApp({
                   <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
                     {filteredResults.events.map((ev) => (
                       <button
-                        key={ev.id}
+                        key={getCalendarEventKey(ev)}
                         type="button"
                         onClick={() => onOpenApp?.('calendar', ev)}
                         className={`${cardClass} p-3.5 rounded-xl border text-left transition-colors flex flex-col gap-1.5`}
@@ -831,6 +927,24 @@ export default function SearchApp({
                     ))}
                   </div>
                 </section>
+              )}
+
+              {(nextMailPageToken || nextDrivePageToken) && (
+                <div className="flex justify-center pt-2">
+                  <button
+                    type="button"
+                    disabled={isLoadingMore}
+                    onClick={handleLoadMoreRemote}
+                    className={`px-4 py-2 rounded-xl border text-xs font-semibold inline-flex items-center gap-2 transition-colors disabled:opacity-60 ${
+                      isDarkMode
+                        ? 'border-white/15 bg-white/5 hover:bg-white/10 text-[#8AB4F8]'
+                        : 'border-gray-200 bg-white hover:border-[#1A73E8] text-[#1A73E8]'
+                    }`}
+                  >
+                    {isLoadingMore && <Loader2 size={13} className="animate-spin" />}
+                    <span>{isLoadingMore ? 'Carregando mais da nuvem...' : 'Carregar mais resultados da nuvem'}</span>
+                  </button>
+                </div>
               )}
 
               {!hasResults && (

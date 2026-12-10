@@ -1,41 +1,298 @@
-import { escapeHtml, encodeBase64Utf8 } from './sanitize';
+import { escapeHtml, isSafeImageUrl, isSafeRasterImageMime } from './sanitize';
 import { makeInitialsAvatar } from './avatars';
-import { getWorkspaceAccessToken } from './firebase';
+import {
+  getConnectedAccountIds,
+  getConnectedAccountsWithStatus,
+  getWorkspaceAccessToken,
+  loadUserWorkspaceStores,
+  persistWorkspaceStore,
+  removeConnectedAccountSession,
+  subscribeConnectedAccounts,
+} from './firebase';
+import {
+  CONNECTED_ACCOUNTS_STORAGE_KEY,
+  DEFAULT_GOOGLE_CAPABILITIES,
+  loadStoredAccounts,
+  mergeConnectedAccounts,
+  normalizeAccountId,
+  pickAccountColor,
+  saveStoredAccounts,
+  serializeAccountsForStorage,
+  upsertAccountRecord,
+  type AccountCapability,
+  type AccountFilter,
+  type AccountProviderId,
+  type ConnectedAccountRecord,
+  type GoogleAccountRecord,
+} from './accountsStore';
+import { getConnector, listConnectors } from './connectorRegistry';
+import { deleteAccountFromNeon, pushMailSnapshotToNeon } from './neonPersistence';
 import { confirmWorkspaceAction } from './workspaceConfirm';
 import {
+  mapPickedDocToDriveItem,
+  mergePickedDriveItems,
+  openGoogleDrivePicker,
+} from './googlePicker';
+import {
+  batchGetGmailThreadsRemote,
+  copyDriveFileRemote,
   createCalendarEventRemote,
   createDriveFileRemote,
+  createDrivePermissionRemote,
+  createGmailFilterRemote,
+  createGmailLabelRemote,
   createGoogleMeetSpaceRemote,
+  createTaskListRemote,
   createTaskRemote,
   deleteCalendarEventRemote,
   deleteDriveFileRemote,
+  deleteDrivePermissionRemote,
+  deleteGmailDraftRemote,
+  deleteGmailFilterRemote,
+  deleteGmailLabelRemote,
+  deleteTaskListRemote,
   deleteTaskRemote,
+  emptyDriveTrashRemote,
+  extractMatrixFromSheetCells,
   fetchCalendarEventsRemote,
+  fetchCalendarListRemote,
+  fetchChatMembersRemote,
+  fetchChatSpaceMessagesRemote,
+  fetchChatSpacesRemote,
   fetchDriveFilesRemote,
+  fetchDrivePermissionsRemote,
+  fetchDriveRevisionsRemote,
+  fetchDriveStorageQuotaRemote,
+  fetchGmailAttachmentRemote,
+  fetchGmailFiltersRemote,
+  fetchGmailFolderMessagesRemote,
+  fetchGmailHistoryRemote,
+  fetchGmailLabelsRemote,
   fetchGmailMessagesRemote,
+  fetchGmailProfileRemote,
+  fetchGmailSystemLabelCountsRemote,
+  fetchGmailThreadAsEmailItemRemote,
+  fetchGmailThreadFullEmailItemRemote,
+  fetchGmailThreadRemote,
+  fetchGmailVacationRemote,
+  fetchGoogleContactsRemote,
   fetchGoogleDocHtmlRemote,
   fetchGoogleSheetGridRemote,
   fetchGoogleSlidesRemote,
+  GOOGLE_CHAT_CONSOLE_CONFIG_URL,
+  GoogleApiAuthError,
+  GoogleChatPermissionError,
+  GoogleChatSetupError,
+  GoogleChatUnsupportedAccountError,
+  isGoogleApiQuotaError,
   fetchTasksAndListsRemote,
+  mapBatchEmailActionToGmailMutation,
+  modifyGmailMessageLabelsRemote,
+  modifyGmailThreadLabelsRemote,
+  moveDriveFileRemote,
+  queryCalendarFreeBusyRemote,
   renameDriveFileRemote,
+  renameTaskListRemote,
+  rsvpCalendarEventRemote,
+  saveGmailDraftRemote,
+  searchCalendarEventsRemote,
+  searchDriveFilesRemote,
+  searchGmailMessagesRemote,
+  sendChatMessageRemote,
   sendGmailMessageRemote,
+  setDriveAnyonePermissionRemote,
+  starDriveFileRemote,
   trashDriveFileRemote,
   trashGmailMessageRemote,
+  trashGmailThreadRemote,
+  untrashGmailMessageRemote,
+  untrashGmailThreadRemote,
   updateCalendarEventRemote,
-  updateGoogleDocTextRemote,
+  updateDriveFileMetadataRemote,
+  updateGmailVacationRemote,
+  updateGoogleDocRichRemote,
+  updateGoogleSheetValuesRemote,
+  updateGoogleSlidesRemote,
+  updateGoogleSpreadsheetMultiTabRemote,
   updateTaskRemote,
+  uploadDriveFileMultipartRemote,
+  createGoogleFormRemote,
+  fetchGoogleFormResponsesRemote,
+  fetchGoogleFormsListRemote,
+  syncGoogleFormRemote,
+  type DriveStorageQuota,
+  type GmailInboxFetchDiagnostics,
+  type GmailVacationSettings,
+  type SheetTabSyncPayload,
 } from './googleWorkspaceApi';
-import type { EmailItem, EmailThreadMessage, MailLabel } from './mailLogic';
-import { isDescendantFolder, type EnrichedDriveItem } from './driveLogic';
+import {
+  buildFormResponse,
+  createEmptyForm,
+  createSeedForms,
+  type FormResponseItem,
+  type WorkspaceFormItem,
+} from './formsLogic';
+import {
+  clearOfflineCache,
+  getOfflineFile,
+  listOfflineFileIds,
+  removeOfflineFile,
+  saveOfflineFile,
+} from './offlineCache';
+import { mapWithConcurrency } from './perfUtils';
+import {
+  applyBatchEmailAction,
+  cleanEmailSnippet,
+  compactEmailsForLocalStorage,
+  computeGmailBackoffMs,
+  createDemoMailBundle,
+  deduplicateAndGroupEmailsByThread,
+  emailBelongsToFolder,
+  formatEmailDateTime,
+  formatEmailFullDateTime,
+  mergeRemoteFolderCounts,
+  parseEmlContent,
+  sanitizeSidebarLabels,
+  type EmailItem,
+  type EmailThreadMessage,
+  type GmailRemoteFolderCounts,
+  type MailAutoFilterRule,
+  type MailLabel,
+} from './mailLogic';
+import {
+  createDemoDriveBundle,
+  deduplicateDriveItems,
+  isDescendantFolder,
+  type EnrichedDriveItem,
+} from './driveLogic';
+import {
+  createDemoCalendarBundle,
+  deduplicateCalendarEvents,
+  getBaseCalendarEventId,
+  type CalendarAttachment,
+  type CalendarEntryType,
+  type CalendarGuestPermissions,
+  type CalendarRecurrenceRule,
+} from './calendarLogic';
 
-export type { EmailItem, EmailThreadMessage, MailLabel };
+import {
+  createDemoChatBundle,
+  deduplicateChatSpaces,
+  isConsumerGmailAddress,
+  mergeChatMessages,
+  normalizeGoogleChatMessage,
+  normalizeGoogleChatSpace,
+  parseNamespacedChatSpaceId,
+  type ChatAccountDiagnostics,
+  type ChatMessage as GoogleChatMessage,
+  type ChatSpace,
+  type ChatSyncMeta,
+} from './chatLogic';
+import {
+  parseNamespacedCalendarId,
+  tagCalendarWithAccount,
+  tagEventWithAccount,
+} from './multiAccountLogic';
+
+export type {
+  AccountCapability,
+  AccountFilter,
+  AccountProviderId,
+  ChatAccountDiagnostics,
+  ChatSpace,
+  ChatSyncMeta,
+  ConnectedAccountRecord,
+  EmailItem,
+  EmailThreadMessage,
+  GmailRemoteFolderCounts,
+  GoogleAccountRecord,
+  GoogleChatMessage,
+  MailLabel,
+};
+
+export interface GmailSyncMeta {
+  connected: boolean;
+  accountEmail: string;
+  lastSyncAt: number | null;
+  historyId: string;
+  folderCounts: GmailRemoteFolderCounts | null;
+  backoffUntilMs?: number | null;
+  backoffAttempt?: number;
+  paused?: boolean;
+  accounts?: ConnectedAccountRecord[];
+  connectedCount?: number;
+  totalAccounts?: number;
+  isDemoMode?: boolean;
+  pendingQueueCount?: number;
+}
+
+export interface GmailSyncResult {
+  emails: EmailItem[];
+  labels: MailLabel[];
+  meta: GmailSyncMeta;
+  changed: boolean;
+  paused?: boolean;
+  error?: string;
+}
+
+interface SnoozeRecord {
+  untilLabel: string;
+  untilMs: number;
+}
+
+interface AccountGmailSyncState {
+  accountId: string;
+  accountEmail: string;
+  historyId: string;
+  lastSyncAt: number | null;
+  folderCounts: GmailRemoteFolderCounts | null;
+  lastFullSyncAt: number;
+  lastCountsSyncAt: number;
+  lastFolderSyncAt: Map<string, number>;
+  backoffAttempt: number;
+  backoffUntilMs: number;
+  countsRefreshInFlight: Promise<void> | null;
+}
+
+interface PendingOutboxEntry {
+  clientQueueId: string;
+  accountId: string;
+  accountEmail: string;
+  to: string;
+  subject: string;
+  body: string;
+  attachments?: EmailAttachment[];
+  cc?: string;
+  bcc?: string;
+  draftId?: string;
+  threadId?: string;
+  inReplyTo?: string;
+  references?: string;
+  localEmailId: string;
+  createdAt: number;
+}
+
+const GMAIL_SYNC_STATE_KEY = 'workspace_gmail_sync_state_v1';
+const GMAIL_OUTBOX_KEY = 'workspace_mail_outbox_v1';
+const GMAIL_DEMO_DISMISSED_KEY = 'workspace_mail_demo_dismissed_v1';
+const GMAIL_COUNTS_REFRESH_TTL_MS = 180_000;
+const GMAIL_FOLDER_SYNC_TTL_MS = 60_000;
+const GMAIL_INBOX_REUSE_TTL_MS = 15_000;
+const GMAIL_MIN_FIRST_PAGE_INBOX = 15;
 
 const REAL_ONLY_MIGRATION_KEY = 'workspace_real_only_v1';
 const USER_SESSION_STORE_KEYS = [
   'workspace_emails_v2',
   'workspace_labels_v2',
+  GMAIL_SYNC_STATE_KEY,
+  GMAIL_OUTBOX_KEY,
+  GMAIL_DEMO_DISMISSED_KEY,
   'workspace_events_v2',
   'workspace_calendars_v2',
+  'workspace_calendar_last_sync_v1',
+  'workspace_chat_spaces_v1',
+  'workspace_chat_messages_v1',
+  'workspace_chat_last_sync_v1',
   'workspace_drive_items_v2',
   'workspace_tasks_v2',
   'workspace_task_lists_v2',
@@ -44,8 +301,53 @@ const USER_SESSION_STORE_KEYS = [
   'workspace_audit_logs',
   'workspace_permissions',
   'workspace_permissions_initialized',
+  'workspace_security',
+  'workspace_mfa_backup_v1',
   'workspace_active_sessions_v1',
+  'workspace_active_sessions_v2',
   'workspace_oauth_apps_v1',
+  'workspace_oauth_apps_v2',
+  'workspace_meet_rooms_v1',
+  'workspace_nickname',
+  'workspace_postit_board_v4',
+  'workspace_mail_settings_v1',
+  'workspace_mail_rules_v1',
+  'workspace_mail_templates_v1',
+  'workspace_mail_snoozed_v1',
+  'workspace_working_locations_v1',
+  'workspace_search_history_v1',
+  'workspace_storage_quota_v1',
+  'workspace_mail_vacation_v1',
+  'workspace_user_settings_v1',
+];
+
+const CLOUD_SYNC_STORE_KEYS = new Set<string>([
+  CONNECTED_ACCOUNTS_STORAGE_KEY,
+  'workspace_notes_v2',
+  'workspace_keep_labels_v2',
+  'workspace_tasks_v2',
+  'workspace_task_lists_v2',
+  'workspace_nickname',
+  'workspace_user_settings_v1',
+  'workspace_mail_settings_v1',
+  'workspace_mail_rules_v1',
+  'workspace_mail_templates_v1',
+  'workspace_mail_snoozed_v1',
+  'workspace_mail_vacation_v1',
+  'workspace_working_locations_v1',
+  'workspace_active_sessions_v2',
+  'workspace_security',
+  'workspace_audit_logs',
+  'workspace_permissions',
+  'workspace_postit_board_v4',
+  'workspace_meet_rooms_v1',
+]);
+
+const USER_SESSION_KEY_PREFIXES = [
+  'workspace_docs_bundle_v2_',
+  'workspace_doc_content_',
+  'workspace_sheet_',
+  'workspace_slide_',
 ];
 
 function createEmptyWorkspaceData(user: CloudUserProfile | null): DashboardData {
@@ -150,6 +452,8 @@ export interface DashboardData {
   labels?: MailLabel[];
   events: CalendarEvent[];
   calendars?: CalendarListEntry[];
+  chatSpaces?: ChatSpace[];
+  chatMessages?: Record<string, GoogleChatMessage[]>;
   files: EnrichedDriveItem[];
   tasks: TaskItem[];
   taskLists?: TaskList[];
@@ -328,6 +632,9 @@ export interface SearchResults {
   emails: EmailItem[];
   files: EnrichedDriveItem[];
   events: CalendarEvent[];
+  nextMailPageToken?: string;
+  nextDrivePageToken?: string;
+  source?: 'remote' | 'local';
   error?: string;
 }
 
@@ -373,10 +680,27 @@ export interface CalendarEvent {
   description?: string;
   location?: string;
   recurrence?: string[];
+  recurrenceRule?: CalendarRecurrenceRule;
+  recurrenceUntil?: string;
+  recurringEventId?: string;
   guests?: EventGuest[];
   meetLink?: string;
   color?: string;
+  colorId?: string;
   timeZone?: string;
+  entryType?: CalendarEntryType;
+  autoDeclineMeetings?: boolean;
+  notificationMinutes?: number;
+  visibility?: 'default' | 'public' | 'private';
+  busyStatus?: 'busy' | 'free';
+  linkedTaskId?: string;
+  attachments?: CalendarAttachment[];
+  guestPermissions?: CalendarGuestPermissions;
+  isDemo?: boolean;
+  accountId?: string;
+  accountEmail?: string;
+  accountColor?: string;
+  rawCalendarId?: string;
 }
 
 export interface EventGuest {
@@ -393,6 +717,10 @@ export interface CalendarListEntry {
   color: string;
   checked: boolean;
   accessRole: 'owner' | 'reader' | 'writer';
+  accountId?: string;
+  accountEmail?: string;
+  accountColor?: string;
+  rawCalendarId?: string;
 }
 
 interface GasScriptRunner {
@@ -417,15 +745,450 @@ interface WindowWithGas extends Window {
 class GASBridge {
   private cloudUser: CloudUserProfile | null = null;
   private storeCache = new Map<string, unknown>();
+  // MFA secret stays strictly in volatile memory (never persisted to localStorage).
+  private mfaSecretInMemory = '';
+  private gmailAccountStates = new Map<string, AccountGmailSyncState>();
+  private gmailDiagnostics = new Map<
+    string,
+    {
+      updatedAt: number;
+      mode: 'full' | 'incremental';
+      inboxLabelTotal?: number;
+      inboxLabelUnread?: number;
+      fetch?: GmailInboxFetchDiagnostics;
+      mergedInboxCount: number;
+      totalStoredCount: number;
+      cacheCompacted?: boolean;
+      lastError?: string;
+    }
+  >();
+  private gmailSyncInFlight: Promise<GmailSyncResult> | null = null;
+  private gmailSyncInFlightForceFull = false;
+  private chatAccountDiagnostics = new Map<string, ChatAccountDiagnostics>();
+  private hydrateInFlight: Promise<DashboardData> | null = null;
+  private lastHydratedAt = 0;
+  private lastHydratedUid = '';
+  private lastHydratedHadToken = false;
+
+  getGmailDiagnostics(): Record<string, unknown> {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of this.gmailDiagnostics.entries()) {
+      out[k] = v;
+    }
+    return out;
+  }
+
+  private recordGmailDiagnostic(
+    accountId: string,
+    patch: {
+      mode?: 'full' | 'incremental';
+      inboxLabelTotal?: number;
+      inboxLabelUnread?: number;
+      fetch?: GmailInboxFetchDiagnostics;
+      mergedInboxCount?: number;
+      totalStoredCount?: number;
+      cacheCompacted?: boolean;
+      lastError?: string;
+    },
+  ): void {
+    const norm = normalizeAccountId(accountId);
+    if (!norm) return;
+    const prev = this.gmailDiagnostics.get(norm);
+    const next = {
+      updatedAt: Date.now(),
+      mode: patch.mode ?? prev?.mode ?? 'full',
+      inboxLabelTotal: patch.inboxLabelTotal ?? prev?.inboxLabelTotal,
+      inboxLabelUnread: patch.inboxLabelUnread ?? prev?.inboxLabelUnread,
+      fetch: patch.fetch ?? prev?.fetch,
+      mergedInboxCount: patch.mergedInboxCount ?? prev?.mergedInboxCount ?? 0,
+      totalStoredCount: patch.totalStoredCount ?? prev?.totalStoredCount ?? 0,
+      cacheCompacted: patch.cacheCompacted ?? prev?.cacheCompacted,
+      lastError: patch.lastError,
+    };
+    this.gmailDiagnostics.set(norm, next);
+    if (typeof window !== 'undefined') {
+      (window as unknown as { __workspaceMailDiag?: Record<string, unknown> }).__workspaceMailDiag =
+        this.getGmailDiagnostics();
+    }
+  }
 
   constructor() {
     this.ensureRealOnlyMigration();
+    this.restorePersistedGmailSyncState();
     if (typeof window !== 'undefined') {
       window.addEventListener('storage', (e) => {
         if (e.key) this.storeCache.delete(e.key);
         else this.storeCache.clear();
       });
     }
+  }
+
+  private getOrCreateAccountState(accountId: string, accountEmail?: string): AccountGmailSyncState {
+    const id = normalizeAccountId(accountId || accountEmail || '');
+    const existing = this.gmailAccountStates.get(id);
+    if (existing) {
+      if (accountEmail && !existing.accountEmail) existing.accountEmail = accountEmail;
+      return existing;
+    }
+    const created: AccountGmailSyncState = {
+      accountId: id,
+      accountEmail: accountEmail || id,
+      historyId: '',
+      lastSyncAt: null,
+      folderCounts: null,
+      lastFullSyncAt: 0,
+      lastCountsSyncAt: 0,
+      lastFolderSyncAt: new Map<string, number>(),
+      backoffAttempt: 0,
+      backoffUntilMs: 0,
+      countsRefreshInFlight: null,
+    };
+    this.gmailAccountStates.set(id, created);
+    return created;
+  }
+
+  private restorePersistedGmailSyncState(): void {
+    const saved = this.readStore<{
+      version?: number;
+      accounts?: Record<
+        string,
+        {
+          accountEmail?: string;
+          historyId?: string;
+          lastSyncAt?: number | null;
+          folderCounts?: GmailRemoteFolderCounts | null;
+        }
+      >;
+      accountEmail?: string;
+      historyId?: string;
+      lastSyncAt?: number | null;
+      folderCounts?: GmailRemoteFolderCounts | null;
+    } | null>(GMAIL_SYNC_STATE_KEY, null);
+    if (!saved) return;
+
+    if (saved.accounts && typeof saved.accounts === 'object') {
+      for (const [rawId, entry] of Object.entries(saved.accounts)) {
+        const id = normalizeAccountId(rawId || entry?.accountEmail || '');
+        if (!id) continue;
+        const st = this.getOrCreateAccountState(id, entry?.accountEmail || id);
+        if (entry?.historyId) st.historyId = entry.historyId;
+        if (typeof entry?.lastSyncAt === 'number') st.lastSyncAt = entry.lastSyncAt;
+        if (entry?.folderCounts) st.folderCounts = entry.folderCounts;
+      }
+      return;
+    }
+
+    // Migrate legacy single-account sync state cleanly
+    const legacyId = normalizeAccountId(saved.accountEmail || '');
+    if (legacyId) {
+      const st = this.getOrCreateAccountState(legacyId, saved.accountEmail || legacyId);
+      if (saved.historyId) st.historyId = saved.historyId;
+      if (typeof saved.lastSyncAt === 'number') st.lastSyncAt = saved.lastSyncAt;
+      if (saved.folderCounts) st.folderCounts = saved.folderCounts;
+    }
+  }
+
+  private persistGmailSyncState(): void {
+    const accounts: Record<
+      string,
+      {
+        accountEmail: string;
+        historyId: string;
+        lastSyncAt: number | null;
+        folderCounts: GmailRemoteFolderCounts | null;
+      }
+    > = {};
+    for (const [id, st] of this.gmailAccountStates.entries()) {
+      if (!id) continue;
+      accounts[id] = {
+        accountEmail: st.accountEmail || id,
+        historyId: st.historyId,
+        lastSyncAt: st.lastSyncAt,
+        folderCounts: st.folderCounts,
+      };
+    }
+    this.writeStoreLocalOnly(GMAIL_SYNC_STATE_KEY, { version: 2, accounts });
+  }
+
+  private recordGmailQuotaBackoff(accountId: string, err: unknown): void {
+    const st = this.getOrCreateAccountState(accountId);
+    st.backoffAttempt += 1;
+    const retryAfterSec =
+      err && typeof err === 'object' && typeof (err as { retryAfterSec?: unknown }).retryAfterSec === 'number'
+        ? (err as { retryAfterSec: number }).retryAfterSec
+        : undefined;
+    const delayMs = computeGmailBackoffMs(st.backoffAttempt, retryAfterSec);
+    st.backoffUntilMs = Date.now() + delayMs;
+  }
+
+  private clearGmailQuotaBackoff(accountId: string): void {
+    const st = this.getOrCreateAccountState(accountId);
+    st.backoffAttempt = 0;
+    st.backoffUntilMs = 0;
+  }
+
+  private isGmailInBackoff(accountId?: string, nowMs = Date.now()): boolean {
+    if (accountId) {
+      const st = this.gmailAccountStates.get(normalizeAccountId(accountId));
+      return Boolean(st && st.backoffUntilMs > nowMs);
+    }
+    for (const st of this.gmailAccountStates.values()) {
+      if (st.backoffUntilMs > nowMs) return true;
+    }
+    return false;
+  }
+
+  private tagEmailWithAccount(
+    email: EmailItem,
+    accountId: string,
+    accountEmail: string,
+    provider: AccountProviderId = 'google',
+  ): EmailItem {
+    const id = normalizeAccountId(accountId || accountEmail);
+    return {
+      ...email,
+      accountId: id || email.accountId,
+      accountEmail: accountEmail || email.accountEmail || id || undefined,
+      provider: email.provider || provider,
+      isDemo: false,
+    };
+  }
+
+  private tagLabelWithAccount(
+    label: MailLabel,
+    accountId: string,
+    provider: AccountProviderId = 'google',
+  ): MailLabel {
+    const id = normalizeAccountId(accountId);
+    return {
+      ...label,
+      accountId: id || label.accountId,
+      provider: label.provider || provider,
+    };
+  }
+
+  private buildCachedByThreadMap(emails: EmailItem[], accountId?: string): Map<string, EmailItem> {
+    const targetAcc = accountId ? normalizeAccountId(accountId) : '';
+    const map = new Map<string, EmailItem>();
+    for (const e of emails) {
+      if (e.isDemo) continue;
+      if (targetAcc) {
+        const eAcc = normalizeAccountId(e.accountId || e.accountEmail || '');
+        if (eAcc && eAcc !== targetAcc) continue;
+      }
+      if (e.threadId) map.set(e.threadId, e);
+      if (e.id && !map.has(e.id)) map.set(e.id, e);
+    }
+    return map;
+  }
+
+  private readPendingOutbox(): PendingOutboxEntry[] {
+    return this.readStore<PendingOutboxEntry[]>(GMAIL_OUTBOX_KEY, []);
+  }
+
+  private writePendingOutbox(entries: PendingOutboxEntry[]): void {
+    this.writeStoreLocalOnly(GMAIL_OUTBOX_KEY, entries);
+  }
+
+  private resolveEmailAccountId(email?: Pick<EmailItem, 'accountId' | 'accountEmail'> | null): string {
+    if (email?.accountId) return normalizeAccountId(email.accountId);
+    if (email?.accountEmail) return normalizeAccountId(email.accountEmail);
+    return '';
+  }
+
+  private resolveAccountEmail(accountId: string): string {
+    const norm = normalizeAccountId(accountId);
+    if (!norm) return this.cloudUser?.email || '';
+    const fromStore = loadStoredAccounts().find((a) => a.id === norm);
+    if (fromStore?.email) return fromStore.email;
+    const fromState = this.gmailAccountStates.get(norm);
+    if (fromState?.accountEmail) return fromState.accountEmail;
+    return norm.includes('@') ? norm : this.cloudUser?.email || '';
+  }
+
+  private resolveAccountTokenStrict(accountId?: string): { accountId: string; accountEmail: string; token: string | null } {
+    const explicit = normalizeAccountId(accountId || '');
+    if (explicit) {
+      return {
+        accountId: explicit,
+        accountEmail: this.resolveAccountEmail(explicit),
+        token: getWorkspaceAccessToken(explicit),
+      };
+    }
+    const connectedIds = getConnectedAccountIds();
+    const fallbackId =
+      connectedIds[0] ||
+      normalizeAccountId(this.cloudUser?.email || '') ||
+      loadStoredAccounts({ capability: 'mail' })[0]?.id ||
+      '';
+    return {
+      accountId: fallbackId,
+      accountEmail: this.resolveAccountEmail(fallbackId),
+      token: fallbackId ? getWorkspaceAccessToken(fallbackId) : null,
+    };
+  }
+
+  getAvailableConnectors(capability?: AccountCapability) {
+    return listConnectors(capability);
+  }
+
+  getConnectedAccounts(filter?: AccountFilter): ConnectedAccountRecord[] {
+    const now = Date.now();
+    const base = getConnectedAccountsWithStatus(filter, now);
+    return base.map((acc) => {
+      if (acc.provider !== 'google') return acc;
+      const st = this.gmailAccountStates.get(acc.id);
+      const isPaused = Boolean(st && st.backoffUntilMs > now);
+      return {
+        ...acc,
+        status: isPaused ? 'paused' : acc.status,
+        lastSyncAt: st?.lastSyncAt ?? acc.lastSyncAt ?? null,
+        backoffUntilMs: isPaused ? st?.backoffUntilMs ?? null : null,
+      };
+    });
+  }
+
+  subscribeConnectedAccounts(
+    cb: (accounts: ConnectedAccountRecord[]) => void,
+    filter?: AccountFilter,
+  ): () => void {
+    return subscribeConnectedAccounts(() => cb(this.getConnectedAccounts(filter)), filter);
+  }
+
+  async connectAccount(
+    providerId: AccountProviderId = 'google',
+    hint?: string,
+  ): Promise<{
+    account: ConnectedAccountRecord;
+    syncResult?: GmailSyncResult;
+  }> {
+    const connector = getConnector(providerId);
+    if (!connector) {
+      throw new Error(`Conector "${providerId}" não está registrado neste aplicativo.`);
+    }
+    const { account } = await connector.connect(hint);
+    if (!account) {
+      throw new Error('Não foi possível concluir a conexão da conta.');
+    }
+    if (providerId === 'google') {
+      const [syncResult] = await Promise.allSettled([
+        account.capabilities.includes('mail')
+          ? this.syncGmailNow({
+              targetAccountId: account.id,
+              forceFull: true,
+              manualRetry: true,
+            })
+          : Promise.resolve(undefined),
+        this.syncCalendarNow(account.id),
+        this.syncChatNow(account.id),
+      ]);
+      return {
+        account,
+        syncResult: syncResult.status === 'fulfilled' ? syncResult.value : undefined,
+      };
+    }
+    return { account };
+  }
+
+  async disconnectAccount(
+    accountId: string,
+  ): Promise<{ emails: EmailItem[]; labels: MailLabel[]; meta: GmailSyncMeta }> {
+    const norm = normalizeAccountId(accountId);
+    const existing = loadStoredAccounts().find((a) => a.id === norm);
+    const connector = existing ? getConnector(existing.provider) : getConnector('google');
+    if (connector) {
+      await connector.disconnect(norm);
+    } else {
+      removeConnectedAccountSession(norm);
+    }
+
+    if (!existing || existing.provider === 'google') {
+      this.gmailAccountStates.delete(norm);
+      this.chatAccountDiagnostics.delete(norm);
+      this.persistGmailSyncState();
+    }
+
+    // Remove only this account's cached emails, labels, calendars, events, chat spaces, and queued outbox entries
+    const storedEmails = this.readStore<EmailItem[]>('workspace_emails_v2', []);
+    const remainingEmails = storedEmails.filter(
+      (e) => normalizeAccountId(e.accountId || e.accountEmail || '') !== norm,
+    );
+    this.writeStoreLocalOnly('workspace_emails_v2', remainingEmails);
+
+    const storedLabels = this.readStore<MailLabel[]>('workspace_labels_v2', []);
+    const remainingLabels = storedLabels.filter(
+      (l) => !l.accountId || normalizeAccountId(l.accountId) !== norm,
+    );
+    this.writeStoreLocalOnly('workspace_labels_v2', remainingLabels);
+
+    const storedCalendars = this.readStore<CalendarListEntry[]>('workspace_calendars_v2', []);
+    if (storedCalendars.length > 0) {
+      const remainingCalendars = storedCalendars.filter(
+        (c) => normalizeAccountId(c.accountId || c.accountEmail || parseNamespacedCalendarId(c.id).accountId) !== norm,
+      );
+      this.writeStoreLocalOnly('workspace_calendars_v2', remainingCalendars);
+    }
+
+    const storedEvents = this.readStore<CalendarEvent[]>('workspace_events_v2', []);
+    if (storedEvents.length > 0) {
+      const remainingEvents = storedEvents.filter(
+        (ev) => normalizeAccountId(ev.accountId || ev.accountEmail || parseNamespacedCalendarId(ev.calendarId).accountId) !== norm,
+      );
+      this.writeStoreLocalOnly('workspace_events_v2', remainingEvents);
+    }
+
+    const storedSpaces = this.readStore<ChatSpace[]>('workspace_chat_spaces_v1', []);
+    if (storedSpaces.length > 0) {
+      const remainingSpaces = storedSpaces.filter(
+        (sp) => normalizeAccountId(sp.accountId || sp.accountEmail || '') !== norm,
+      );
+      this.writeStoreLocalOnly('workspace_chat_spaces_v1', remainingSpaces);
+    }
+
+    const storedChatMessages = this.readStore<Record<string, GoogleChatMessage[]>>('workspace_chat_messages_v1', {});
+    if (Object.keys(storedChatMessages).length > 0) {
+      const nextMessages: Record<string, GoogleChatMessage[]> = {};
+      for (const [spId, list] of Object.entries(storedChatMessages)) {
+        const parsed = parseNamespacedChatSpaceId(spId);
+        if (parsed.accountId !== norm) {
+          nextMessages[spId] = list;
+        }
+      }
+      this.writeStoreLocalOnly('workspace_chat_messages_v1', nextMessages);
+    }
+
+    const remainingOutbox = this.readPendingOutbox().filter(
+      (o) => normalizeAccountId(o.accountId || o.accountEmail || '') !== norm,
+    );
+    this.writePendingOutbox(remainingOutbox);
+    void deleteAccountFromNeon(norm);
+
+    const [emails, labels] = await Promise.all([this.getEmails(), this.getLabels()]);
+    return { emails, labels, meta: this.getGmailSyncMeta() };
+  }
+
+  // Thin compatibility wrappers for Google-specific callers
+  getGoogleAccounts(): GoogleAccountRecord[] {
+    return this.getConnectedAccounts({ provider: 'google' });
+  }
+
+  subscribeGoogleAccounts(cb: (accounts: GoogleAccountRecord[]) => void): () => void {
+    return this.subscribeConnectedAccounts(cb, { provider: 'google' });
+  }
+
+  async addGoogleAccount(loginHint?: string): Promise<{
+    account: GoogleAccountRecord;
+    syncResult: GmailSyncResult;
+  }> {
+    const { account, syncResult } = await this.connectAccount('google', loginHint);
+    return {
+      account,
+      syncResult: syncResult || (await this.syncGmailNow({ targetAccountId: account.id, forceFull: true, manualRetry: true })),
+    };
+  }
+
+  async removeGoogleAccount(accountId: string): Promise<{ emails: EmailItem[]; labels: MailLabel[]; meta: GmailSyncMeta }> {
+    return this.disconnectAccount(accountId);
   }
 
   private ensureRealOnlyMigration(): void {
@@ -458,15 +1221,35 @@ class GASBridge {
 
   clearWorkspaceSessionData(): void {
     this.cloudUser = null;
+    this.mfaSecretInMemory = '';
+    this.gmailAccountStates.clear();
+    this.chatAccountDiagnostics.clear();
+    this.gmailSyncInFlight = null;
+    this.hydrateInFlight = null;
+    this.lastHydratedAt = 0;
+    this.lastHydratedUid = '';
+    this.lastHydratedHadToken = false;
     this.storeCache.clear();
     if (typeof window === 'undefined') return;
     try {
       for (const key of USER_SESSION_STORE_KEYS) {
         localStorage.removeItem(key);
       }
+      const dynamicKeys: string[] = [];
+      for (let i = 0; i < localStorage.length; i += 1) {
+        const k = localStorage.key(i);
+        if (!k) continue;
+        if (USER_SESSION_KEY_PREFIXES.some((prefix) => k.startsWith(prefix))) {
+          dynamicKeys.push(k);
+        }
+      }
+      for (const k of dynamicKeys) {
+        localStorage.removeItem(k);
+      }
     } catch {
       /* ignore storage errors */
     }
+    void clearOfflineCache();
   }
 
   setCloudUser(user: CloudUserProfile | null): void {
@@ -478,47 +1261,141 @@ class GASBridge {
   }
 
   async hydrateFromCloud(user: CloudUserProfile): Promise<DashboardData> {
-    this.cloudUser = user;
-    const token = getWorkspaceAccessToken();
-    this.writeStore('workspace_calendars_v2', [
-      {
-        id: 'primary',
-        name: user.name || user.email || 'Agenda principal',
-        color: '#039BE5',
-        checked: true,
-        accessRole: 'owner',
-      },
-    ]);
-    if (token) {
-      const [emailsRes, driveRes, eventsRes, tasksRes] = await Promise.allSettled([
-        fetchGmailMessagesRemote(token, 25),
-        fetchDriveFilesRemote(token, 40),
-        fetchCalendarEventsRemote(token),
-        fetchTasksAndListsRemote(token),
-      ]);
-      if (emailsRes.status === 'fulfilled') {
-        this.writeStore('workspace_emails_v2', emailsRes.value);
-      }
-      if (driveRes.status === 'fulfilled') {
-        this.writeStore('workspace_drive_items_v2', driveRes.value);
-      }
-      if (eventsRes.status === 'fulfilled') {
-        this.writeStore('workspace_events_v2', eventsRes.value);
-      }
-      if (tasksRes.status === 'fulfilled') {
-        this.writeStore(
-          'workspace_task_lists_v2',
-          tasksRes.value.lists.length > 0 ? tasksRes.value.lists : [{ id: 'default', title: 'Minhas Tarefas' }],
-        );
-        this.writeStore('workspace_tasks_v2', tasksRes.value.tasks);
-      }
-      await this.logAudit(
-        'WORKSPACE_SYNC',
-        `Dados sincronizados diretamente com a conta Google (${user.email}).`,
-        'SUCCESS',
-      );
+    const primaryAccountId = normalizeAccountId(user.email || '');
+    const token = getWorkspaceAccessToken(primaryAccountId || undefined);
+    const hasToken = Boolean(token);
+    if (this.hydrateInFlight) {
+      return this.hydrateInFlight;
     }
-    return this.getInitialData();
+    if (
+      this.lastHydratedUid === user.uid &&
+      this.lastHydratedHadToken === hasToken &&
+      Date.now() - this.lastHydratedAt < 6_000
+    ) {
+      this.cloudUser = user;
+      return this.getInitialData();
+    }
+
+    const run = (async (): Promise<DashboardData> => {
+      this.cloudUser = user;
+      if (user.email) {
+        const nextAccounts = upsertAccountRecord(loadStoredAccounts(), {
+          provider: 'google',
+          identifier: user.email,
+          email: user.email,
+          name: user.name || user.email.split('@')[0],
+          avatar: user.avatar || '',
+          externalId: user.uid,
+          capabilities: [...DEFAULT_GOOGLE_CAPABILITIES],
+        });
+        saveStoredAccounts(nextAccounts);
+      }
+
+      // 1. Hydrate user-owned Firestore stores (connected accounts, tasks, Keep notes, preferences, sessions, audit logs)
+      try {
+        const cloudStores = await loadUserWorkspaceStores(user.uid);
+        for (const [storeKey, value] of Object.entries(cloudStores)) {
+          if (!CLOUD_SYNC_STORE_KEYS.has(storeKey) || value === undefined) continue;
+          if (storeKey === CONNECTED_ACCOUNTS_STORAGE_KEY) {
+            const merged = mergeConnectedAccounts(loadStoredAccounts(), value);
+            saveStoredAccounts(merged);
+            continue;
+          }
+          this.writeStoreLocalOnly(storeKey, value);
+        }
+        const localAccountsAfterHydrate = loadStoredAccounts();
+        if (localAccountsAfterHydrate.length > 0 && !cloudStores[CONNECTED_ACCOUNTS_STORAGE_KEY]) {
+          void persistWorkspaceStore(
+            user.uid,
+            CONNECTED_ACCOUNTS_STORAGE_KEY,
+            serializeAccountsForStorage(localAccountsAfterHydrate),
+          );
+        }
+      } catch {
+        // Firestore optional fallback if offline
+      }
+
+      const existingCalendars = this.readStore<CalendarListEntry[]>('workspace_calendars_v2', []);
+      if (existingCalendars.length === 0) {
+        const defaultCalendars: CalendarListEntry[] = [
+          {
+            id: primaryAccountId ? `${primaryAccountId}::primary` : 'primary',
+            name: user.name || user.email || 'Agenda principal',
+            color: '#039BE5',
+            checked: true,
+            accessRole: 'owner',
+            accountId: primaryAccountId || undefined,
+            accountEmail: user.email || undefined,
+          },
+        ];
+        this.writeStoreLocalOnly('workspace_calendars_v2', defaultCalendars);
+      }
+
+      if (token && primaryAccountId) {
+        const [
+          gmailSyncRes,
+          driveRes,
+          quotaRes,
+          calendarSyncRes,
+          chatSyncRes,
+          tasksRes,
+        ] = await Promise.allSettled([
+          this.syncAccountGmail(primaryAccountId, token, {
+            forceFull: true,
+            refreshLabels: true,
+          }),
+          fetchDriveFilesRemote(token, 100, 2),
+          fetchDriveStorageQuotaRemote(token),
+          this.syncCalendarNow(),
+          this.syncChatNow(),
+          fetchTasksAndListsRemote(token),
+        ]);
+        void gmailSyncRes;
+        void calendarSyncRes;
+        void chatSyncRes;
+
+        if (driveRes.status === 'fulfilled') {
+          const offlineIds = new Set(await listOfflineFileIds().catch(() => []));
+          const enrichedDrive = deduplicateDriveItems(
+            driveRes.value.map((f) => ({
+              ...f,
+              offlineAvailable: offlineIds.has(f.id) || f.offlineAvailable,
+            })),
+          );
+          this.writeStoreLocalOnly('workspace_drive_items_v2', enrichedDrive);
+          this.writeStoreLocalOnly('workspace_drive_last_sync_v1', Date.now());
+        }
+        if (quotaRes.status === 'fulfilled') {
+          this.writeStoreLocalOnly('workspace_storage_quota_v1', quotaRes.value);
+        }
+        if (tasksRes.status === 'fulfilled') {
+          this.writeStoreLocalOnly(
+            'workspace_task_lists_v2',
+            tasksRes.value.lists.length > 0 ? tasksRes.value.lists : [{ id: 'default', title: 'Minhas Tarefas' }],
+          );
+          this.writeStoreLocalOnly('workspace_tasks_v2', tasksRes.value.tasks);
+        }
+        await this.logAudit(
+          'WORKSPACE_SYNC',
+          `Dados sincronizados diretamente com a conta Google (${user.email}).`,
+          'SUCCESS',
+        );
+      }
+
+      this.lastHydratedAt = Date.now();
+      this.lastHydratedUid = user.uid;
+      this.lastHydratedHadToken = hasToken;
+      return this.getInitialData();
+    })();
+
+    this.hydrateInFlight = run;
+    try {
+      return await run;
+    } finally {
+      if (this.hydrateInFlight === run) {
+        this.hydrateInFlight = null;
+      }
+    }
   }
 
   async createRealMeetSpace(): Promise<{ meetingUri: string; meetingCode: string } | null> {
@@ -580,12 +1457,20 @@ class GASBridge {
     const base: DashboardData = createEmptyWorkspaceData(this.cloudUser);
     if (this.hasStoreKey('workspace_task_lists_v2')) base.taskLists = this.readStore<TaskList[]>('workspace_task_lists_v2', base.taskLists || []);
     if (this.hasStoreKey('workspace_tasks_v2')) base.tasks = this.readStore<TaskItem[]>('workspace_tasks_v2', []);
-    if (this.hasStoreKey('workspace_emails_v2')) base.emails = this.readStore<EmailItem[]>('workspace_emails_v2', []);
-    if (this.hasStoreKey('workspace_labels_v2')) base.labels = this.readStore<MailLabel[]>('workspace_labels_v2', []);
+    const [initialEmails, initialLabels] = await Promise.all([this.getEmails(), this.getLabels()]);
+    base.emails = initialEmails;
+    base.labels = initialLabels;
     if (this.hasStoreKey('workspace_notes_v2')) base.notes = this.readStore<NoteItem[]>('workspace_notes_v2', []);
-    if (this.hasStoreKey('workspace_events_v2')) base.events = this.readStore<CalendarEvent[]>('workspace_events_v2', []);
-    if (this.hasStoreKey('workspace_calendars_v2')) base.calendars = this.readStore<CalendarListEntry[]>('workspace_calendars_v2', base.calendars || []);
-    if (this.hasStoreKey('workspace_drive_items_v2')) base.files = this.readStore<EnrichedDriveItem[]>('workspace_drive_items_v2', []);
+    const [initialEvents, initialCalendars, initialChatSpaces] = await Promise.all([
+      this.getAllEvents(),
+      this.getCalendars(),
+      this.getChatSpaces(),
+    ]);
+    base.events = initialEvents;
+    base.calendars = initialCalendars;
+    base.chatSpaces = initialChatSpaces;
+    base.chatMessages = this.getStoredChatMessagesMap();
+    base.files = await this.getAllDriveItems();
     return Promise.resolve(this.normalizeData(base));
   }
 
@@ -603,6 +1488,149 @@ class GASBridge {
   }
 
   // --- CALENDAR ---
+  private shouldUseDemoCalendar(): boolean {
+    const token = getWorkspaceAccessToken();
+    if (token) return false;
+    if (this.readStore<boolean>('workspace_calendar_demo_dismissed_v1', false)) return false;
+    return !this.hasStoreKey('workspace_events_v2');
+  }
+
+  getCalendarSyncMeta(): {
+    connected: boolean;
+    accountEmail: string;
+    connectedCount: number;
+    totalAccounts: number;
+    accounts: ConnectedAccountRecord[];
+    lastSyncAt: number | null;
+    isDemoMode: boolean;
+  } {
+    const accounts = this.getConnectedAccounts({ capability: 'calendar' });
+    const connectedIds = getConnectedAccountIds();
+    const token = getWorkspaceAccessToken();
+    const lastSync = this.readStore<number | null>('workspace_calendar_last_sync_v1', null);
+    return {
+      connected: connectedIds.length > 0 || Boolean(token),
+      accountEmail: accounts.find((a) => a.status === 'connected')?.email || this.cloudUser?.email || '',
+      connectedCount: accounts.filter((a) => a.status === 'connected').length,
+      totalAccounts: accounts.length,
+      accounts,
+      lastSyncAt: typeof lastSync === 'number' && Number.isFinite(lastSync) ? lastSync : null,
+      isDemoMode: connectedIds.length === 0 && !token && this.shouldUseDemoCalendar(),
+    };
+  }
+
+  private resolveCalendarAccountContext(preferredAccountId?: string, calendarId?: string): {
+    accountId: string;
+    accountEmail: string;
+    accountColor: string;
+    rawCalendarId: string;
+    token: string | null;
+  } {
+    const parsed = parseNamespacedCalendarId(calendarId);
+    const accounts = this.getConnectedAccounts({ capability: 'calendar' });
+    const normPreferred = normalizeAccountId(preferredAccountId || parsed.accountId || '');
+    const matched =
+      (normPreferred ? accounts.find((a) => a.id === normPreferred) : undefined) ||
+      accounts.find((a) => a.status === 'connected') ||
+      accounts[0];
+
+    const resolvedId = normPreferred || matched?.id || normalizeAccountId(this.cloudUser?.email || '');
+    const token = resolvedId ? getWorkspaceAccessToken(resolvedId) : getWorkspaceAccessToken();
+    return {
+      accountId: resolvedId,
+      accountEmail: matched?.email || resolvedId || this.cloudUser?.email || '',
+      accountColor: matched?.color || '#039BE5',
+      rawCalendarId: parsed.rawCalendarId || 'primary',
+      token,
+    };
+  }
+
+  async syncCalendarNow(targetAccountId?: string): Promise<{
+    calendars: CalendarListEntry[];
+    events: CalendarEvent[];
+    syncedAt: number;
+    connected: boolean;
+  }> {
+    const connectedIds = getConnectedAccountIds();
+    const normTarget = targetAccountId && targetAccountId !== 'all' ? normalizeAccountId(targetAccountId) : '';
+    const accountsToSync = normTarget
+      ? connectedIds.includes(normTarget)
+        ? [normTarget]
+        : getWorkspaceAccessToken(normTarget)
+        ? [normTarget]
+        : []
+      : connectedIds;
+
+    if (accountsToSync.length === 0) {
+      const [calendars, events] = await Promise.all([this.getCalendars(), this.getAllEvents()]);
+      return { calendars, events, syncedAt: Date.now(), connected: false };
+    }
+
+    const storedAccounts = this.getConnectedAccounts({ capability: 'calendar' });
+    const existingCalendars = this.readStore<CalendarListEntry[]>('workspace_calendars_v2', []);
+    const existingEvents = this.readStore<CalendarEvent[]>('workspace_events_v2', []).filter((e) => !e.isDemo);
+    const checkedByCalId = new Map(existingCalendars.map((c) => [c.id, c.checked]));
+
+    const syncedAccountSet = new Set(accountsToSync);
+    const freshCalendars: CalendarListEntry[] = [];
+    const freshEvents: CalendarEvent[] = [];
+
+    for (const accId of accountsToSync) {
+      const token = getWorkspaceAccessToken(accId);
+      if (!token) continue;
+      const rec = storedAccounts.find((a) => a.id === accId);
+      const accountEmail = rec?.email || accId;
+      const accountColor = rec?.color || pickAccountColor(accId, storedAccounts);
+
+      const remoteCalendars = await fetchCalendarListRemote(token).catch(() => null);
+      const rawCals: CalendarListEntry[] =
+        remoteCalendars && remoteCalendars.length > 0
+          ? remoteCalendars
+          : [
+              {
+                id: 'primary',
+                name: rec?.name || accountEmail || 'Agenda principal',
+                color: accountColor,
+                checked: true,
+                accessRole: 'owner',
+              },
+            ];
+
+      const taggedCals = rawCals.map((cal) => {
+        const tagged = tagCalendarWithAccount(cal, { accountId: accId, accountEmail, accountColor });
+        const prevChecked = checkedByCalId.get(tagged.id);
+        return prevChecked !== undefined ? { ...tagged, checked: prevChecked } : tagged;
+      });
+      freshCalendars.push(...taggedCals);
+
+      const remoteEvents = await fetchCalendarEventsRemote(
+        token,
+        rawCals.map((c) => ({ ...c, checked: true })),
+      ).catch(() => []);
+      const taggedEvents = remoteEvents.map((ev) =>
+        tagEventWithAccount(ev, { accountId: accId, accountEmail, accountColor }),
+      );
+      freshEvents.push(...taggedEvents);
+    }
+
+    const preservedCalendars = existingCalendars.filter((c) => {
+      const acc = normalizeAccountId(c.accountId || c.accountEmail || parseNamespacedCalendarId(c.id).accountId);
+      return acc && !syncedAccountSet.has(acc);
+    });
+    const preservedEvents = existingEvents.filter((ev) => {
+      const acc = normalizeAccountId(ev.accountId || ev.accountEmail || parseNamespacedCalendarId(ev.calendarId).accountId);
+      return acc && !syncedAccountSet.has(acc);
+    });
+
+    const mergedCalendars = [...freshCalendars, ...preservedCalendars];
+    const mergedEvents = deduplicateCalendarEvents([...freshEvents, ...preservedEvents]);
+    const syncedAt = Date.now();
+    this.writeStoreLocalOnly('workspace_calendars_v2', mergedCalendars);
+    this.writeStoreLocalOnly('workspace_events_v2', mergedEvents);
+    this.writeStoreLocalOnly('workspace_calendar_last_sync_v1', syncedAt);
+    return { calendars: mergedCalendars, events: mergedEvents, syncedAt, connected: true };
+  }
+
   async getCalendars(): Promise<CalendarListEntry[]> {
     const runner = this.getGasRunner();
     if (runner) {
@@ -612,6 +1640,9 @@ class GASBridge {
     }
     if (this.hasStoreKey('workspace_calendars_v2')) {
       return Promise.resolve(this.readStore<CalendarListEntry[]>('workspace_calendars_v2', []));
+    }
+    if (this.shouldUseDemoCalendar()) {
+      return Promise.resolve(createDemoCalendarBundle().calendars);
     }
     return Promise.resolve([
       {
@@ -628,10 +1659,18 @@ class GASBridge {
     return Promise.resolve(true);
   }
   async getAllEvents(): Promise<CalendarEvent[]> {
-    return Promise.resolve(this.readStore<CalendarEvent[]>('workspace_events_v2', []));
+    if (this.hasStoreKey('workspace_events_v2')) {
+      return Promise.resolve(
+        deduplicateCalendarEvents(this.readStore<CalendarEvent[]>('workspace_events_v2', [])),
+      );
+    }
+    if (this.shouldUseDemoCalendar()) {
+      return Promise.resolve(createDemoCalendarBundle().events);
+    }
+    return Promise.resolve([]);
   }
   async saveAllEvents(events: CalendarEvent[]): Promise<boolean> {
-    this.writeStore('workspace_events_v2', events);
+    this.writeStore('workspace_events_v2', deduplicateCalendarEvents(events));
     return Promise.resolve(true);
   }
   async getEvents(calendarId: string, start: string, end: string): Promise<CalendarEvent[]> {
@@ -672,6 +1711,7 @@ class GASBridge {
     data: Partial<CalendarEvent>,
   ): Promise<{ success: boolean; id?: string; meetLink?: string; event?: CalendarEvent }> {
     const all = await this.getAllEvents();
+    const ctx = this.resolveCalendarAccountContext(data.accountId || data.accountEmail, data.calendarId);
     const newId = data.id || `ev_${Date.now()}`;
     let newEvent: CalendarEvent = {
       ...data,
@@ -679,139 +1719,1629 @@ class GASBridge {
       title: data.title || 'Novo Evento',
       start: data.start ? new Date(data.start).toISOString() : new Date().toISOString(),
       end: data.end ? new Date(data.end).toISOString() : new Date(Date.now() + 3600000).toISOString(),
-      calendarId: data.calendarId || 'primary',
-      color: data.color || '#039BE5',
+      calendarId: data.calendarId || (ctx.accountId ? `${ctx.accountId}::${ctx.rawCalendarId}` : 'primary'),
+      rawCalendarId: data.rawCalendarId || ctx.rawCalendarId,
+      accountId: data.accountId || ctx.accountId || undefined,
+      accountEmail: data.accountEmail || ctx.accountEmail || undefined,
+      accountColor: data.accountColor || ctx.accountColor || undefined,
+      color: data.color || ctx.accountColor || '#039BE5',
       description: data.description || '',
       location: data.location || '',
       guests: data.guests || [],
       meetLink: data.meetLink,
+      isDemo: false,
     };
-    const token = getWorkspaceAccessToken();
-    if (token) {
+    if (ctx.token) {
       const ok = await confirmWorkspaceAction({
         title: 'Criar evento na Google Agenda?',
-        description: `O evento "${newEvent.title}" será criado na sua conta Google Calendar.`,
+        description: `O evento "${newEvent.title}" será criado na conta ${ctx.accountEmail || 'Google Calendar'}.`,
         confirmLabel: 'Criar evento',
       });
       if (!ok) return { success: false };
-      const remoteEv = await createCalendarEventRemote(token, newEvent);
-      newEvent = { ...newEvent, ...remoteEv };
+      const remoteEv = await createCalendarEventRemote(ctx.token, {
+        ...newEvent,
+        calendarId: ctx.rawCalendarId,
+      });
+      newEvent = tagEventWithAccount(
+        { ...newEvent, ...remoteEv },
+        {
+          accountId: ctx.accountId,
+          accountEmail: ctx.accountEmail,
+          accountColor: ctx.accountColor,
+        },
+      );
     }
-    const next = [newEvent, ...all.filter((e) => e.id !== newEvent.id)];
+    const next = deduplicateCalendarEvents([newEvent, ...all.filter((e) => e.id !== newEvent.id)]);
     this.writeStore('workspace_events_v2', next);
     return Promise.resolve({ success: true, id: newEvent.id, meetLink: newEvent.meetLink, event: newEvent });
   }
-  async checkFreeBusy(_start: string, _end: string, _emails: string[]): Promise<{ success: boolean }> {
-    return Promise.resolve({ success: true });
+  async checkFreeBusy(
+    start: string,
+    end: string,
+    emails: string[],
+  ): Promise<{
+    success: boolean;
+    busyByEmail: Record<string, Array<{ start: string; end: string }>>;
+    hasConflicts: boolean;
+  }> {
+    const token = getWorkspaceAccessToken();
+    const cleanEmails = emails.map((e) => e.trim()).filter((e) => e.includes('@'));
+    if (token && cleanEmails.length > 0) {
+      try {
+        const res = await queryCalendarFreeBusyRemote(token, start, end, cleanEmails);
+        const busyByEmail: Record<string, Array<{ start: string; end: string }>> = {};
+        let hasConflicts = false;
+        for (const email of cleanEmails) {
+          const busy = res.calendars?.[email]?.busy || [];
+          busyByEmail[email] = busy;
+          if (busy.length > 0) hasConflicts = true;
+        }
+        return { success: true, busyByEmail, hasConflicts };
+      } catch {
+        // Fallback to local schedule overlap check if API fails
+      }
+    }
+    const all = await this.getAllEvents();
+    const sMs = new Date(start).getTime();
+    const eMs = new Date(end).getTime();
+    const busyByEmail: Record<string, Array<{ start: string; end: string }>> = {};
+    let hasConflicts = false;
+    for (const email of cleanEmails) {
+      const lower = email.toLowerCase();
+      const overlaps = all
+        .filter((ev) => {
+          const evS = new Date(ev.start).getTime();
+          const evE = new Date(ev.end).getTime();
+          const overlapsTime = evS < eMs && evE > sMs;
+          const involvesGuest =
+            lower === (this.cloudUser?.email || '').toLowerCase() ||
+            lower === (ev.accountEmail || '').toLowerCase() ||
+            (ev.guests || []).some((g) => g.email?.toLowerCase() === lower);
+          return overlapsTime && involvesGuest;
+        })
+        .map((ev) => ({ start: ev.start, end: ev.end }));
+      busyByEmail[email] = overlaps;
+      if (overlaps.length > 0) hasConflicts = true;
+    }
+    return { success: true, busyByEmail, hasConflicts };
   }
   async updateCalendarEvent(
     data: Partial<CalendarEvent>,
   ): Promise<{ success: boolean; event?: CalendarEvent }> {
     const all = await this.getAllEvents();
+    const baseId = data.id ? getBaseCalendarEventId(data.id) : '';
     let updatedEvent: CalendarEvent | undefined;
     const next = all.map((ev) => {
-      if (ev.id !== data.id) return ev;
+      if (ev.id !== data.id && ev.id !== baseId) return ev;
       updatedEvent = {
         ...ev,
         ...data,
+        id: ev.id,
         start: data.start ? new Date(data.start).toISOString() : ev.start,
         end: data.end ? new Date(data.end).toISOString() : ev.end,
       };
       return updatedEvent;
     });
-    const token = getWorkspaceAccessToken();
-    if (token && updatedEvent && !updatedEvent.id.startsWith('ev_')) {
+    const ctx = this.resolveCalendarAccountContext(
+      updatedEvent?.accountId || updatedEvent?.accountEmail || data.accountId,
+      updatedEvent?.calendarId || data.calendarId,
+    );
+    const isLocalOnly = !updatedEvent || updatedEvent.id.startsWith('ev_') || updatedEvent.id.startsWith('demo_');
+    if (ctx.token && updatedEvent && !isLocalOnly) {
       const ok = await confirmWorkspaceAction({
         title: 'Atualizar evento na Google Agenda?',
-        description: `As alterações em "${updatedEvent.title}" serão salvas na sua conta Google Calendar.`,
+        description: `As alterações em "${updatedEvent.title}" serão salvas na conta ${ctx.accountEmail || 'Google Calendar'}.`,
         confirmLabel: 'Atualizar evento',
       });
       if (!ok) return { success: false };
-      await updateCalendarEventRemote(token, updatedEvent);
+      await updateCalendarEventRemote(ctx.token, {
+        ...updatedEvent,
+        calendarId: updatedEvent.rawCalendarId || ctx.rawCalendarId,
+      });
     }
-    this.writeStore('workspace_events_v2', next);
+    this.writeStore('workspace_events_v2', deduplicateCalendarEvents(next));
     return Promise.resolve({ success: true, event: updatedEvent });
   }
-  async deleteCalendarEvent(id: string, _calendarId?: string): Promise<boolean> {
+  async deleteCalendarEvent(id: string, calendarId?: string): Promise<boolean> {
     const all = await this.getAllEvents();
-    const baseId = id.includes('_occ_') ? id.split('_occ_')[0] : id;
+    const baseId = getBaseCalendarEventId(id);
     const target = all.find((ev) => ev.id === id || ev.id === baseId);
-    const token = getWorkspaceAccessToken();
-    if (token && target && !target.id.startsWith('ev_')) {
+    const ctx = this.resolveCalendarAccountContext(
+      target?.accountId || target?.accountEmail,
+      calendarId || target?.calendarId,
+    );
+    const isLocalOnly = !target || target.id.startsWith('ev_') || target.id.startsWith('demo_');
+    if (ctx.token && target && !isLocalOnly) {
       const ok = await confirmWorkspaceAction({
         title: 'Excluir evento da Google Agenda?',
-        description: `O evento "${target.title}" será removido permanentemente da sua conta Google Calendar.`,
+        description: `O evento "${target.title}" será removido permanentemente da conta ${ctx.accountEmail || 'Google Calendar'}.`,
         confirmLabel: 'Excluir evento',
         danger: true,
       });
       if (!ok) return false;
-      await deleteCalendarEventRemote(token, target.id);
+      await deleteCalendarEventRemote(ctx.token, target.id, target.rawCalendarId || ctx.rawCalendarId);
     }
     const next = all.filter((ev) => ev.id !== id && ev.id !== baseId);
+    if (next.length === 0 && !ctx.token) {
+      this.writeStoreLocalOnly('workspace_calendar_demo_dismissed_v1', true);
+    }
     this.writeStore('workspace_events_v2', next);
     return Promise.resolve(true);
   }
   async rsvpEvent(eventId: string, status: 'accepted' | 'declined' | 'tentative'): Promise<boolean> {
     const all = await this.getAllEvents();
-    const baseId = eventId.includes('_occ_') ? eventId.split('_occ_')[0] : eventId;
-    const activeEmail = this.cloudUser?.email || '';
+    const baseId = getBaseCalendarEventId(eventId);
+    const target = all.find((ev) => ev.id === eventId || ev.id === baseId);
+    const ctx = this.resolveCalendarAccountContext(
+      target?.accountId || target?.accountEmail,
+      target?.calendarId,
+    );
+    const activeEmail = ctx.accountEmail || this.cloudUser?.email || '';
     const activeName = this.cloudUser?.name || 'Você';
+
+    const isLocalOnly = !target || target.id.startsWith('ev_') || target.id.startsWith('demo_');
+    if (ctx.token && target && activeEmail && !isLocalOnly) {
+      const label = status === 'accepted' ? 'Sim' : status === 'declined' ? 'Não' : 'Talvez';
+      const ok = await confirmWorkspaceAction({
+        title: `Responder "${label}" no Google Agenda?`,
+        description: `Sua confirmação para "${target.title}" será atualizada na conta ${activeEmail}.`,
+        confirmLabel: 'Enviar resposta',
+      });
+      if (!ok) return false;
+      await rsvpCalendarEventRemote(ctx.token, target.rawCalendarId || ctx.rawCalendarId, target.id, activeEmail, status);
+    }
+
     const next = all.map((ev) => {
       if (ev.id !== eventId && ev.id !== baseId) return ev;
       const existingGuests = ev.guests || [];
       const hasSelf = activeEmail ? existingGuests.some((g) => g.email === activeEmail) : false;
       const guests = hasSelf
         ? existingGuests.map((g) => (g.email === activeEmail ? { ...g, responseStatus: status } : g))
-        : [{ name: activeName, email: activeEmail, responseStatus: status }, ...existingGuests];
+        : [{ name: activeName, email: activeEmail || 'voce@workspace.local', responseStatus: status }, ...existingGuests];
       return { ...ev, guests };
     });
     this.writeStore('workspace_events_v2', next);
     return Promise.resolve(true);
   }
 
+  // --- GOOGLE CHAT (MULTI-ACCOUNT UNIFIED) ---
+  private getStoredChatMessagesMap(): Record<string, GoogleChatMessage[]> {
+    if (this.hasStoreKey('workspace_chat_messages_v1')) {
+      return this.readStore<Record<string, GoogleChatMessage[]>>('workspace_chat_messages_v1', {});
+    }
+    if (getConnectedAccountIds().length === 0) {
+      return createDemoChatBundle().messagesBySpace;
+    }
+    return {};
+  }
+
+  getChatSyncMeta(): ChatSyncMeta {
+    const accounts = this.getConnectedAccounts({ capability: 'chat' });
+    const connectedIds = getConnectedAccountIds();
+    const lastSync = this.readStore<number | null>('workspace_chat_last_sync_v1', null);
+    const storedSpaces = this.readStore<ChatSpace[]>('workspace_chat_spaces_v1', []);
+    const isDemoMode =
+      connectedIds.length === 0 &&
+      (storedSpaces.length === 0 || storedSpaces.every((s) => s.isDemo === true));
+
+    const diagnostics: ChatAccountDiagnostics[] = accounts.map((acc) => {
+      const recorded = this.chatAccountDiagnostics.get(acc.id);
+      if (recorded) return recorded;
+      if (acc.status !== 'connected') {
+        return {
+          accountId: acc.id,
+          accountEmail: acc.email,
+          status: 'disconnected',
+          message: 'Reconecte esta conta Google para atualizar conversas.',
+        };
+      }
+      if (isConsumerGmailAddress(acc.email)) {
+        return {
+          accountId: acc.id,
+          accountEmail: acc.email,
+          status: 'consumer_account_unsupported',
+          message: 'A API do Google Chat aceita apenas contas corporativas do Google Workspace (contas @gmail.com pessoais não são suportadas).',
+        };
+      }
+      return {
+        accountId: acc.id,
+        accountEmail: acc.email,
+        status: 'connected',
+      };
+    });
+
+    return {
+      connected: connectedIds.length > 0,
+      connectedAccounts: accounts.filter((a) => a.status === 'connected').length,
+      totalAccounts: accounts.length,
+      lastSyncAt: typeof lastSync === 'number' && Number.isFinite(lastSync) ? lastSync : null,
+      isDemoMode,
+      accountDiagnostics: diagnostics,
+    };
+  }
+
+  async getChatSpaces(): Promise<ChatSpace[]> {
+    if (this.hasStoreKey('workspace_chat_spaces_v1')) {
+      const stored = this.readStore<ChatSpace[]>('workspace_chat_spaces_v1', []);
+      return Promise.resolve(deduplicateChatSpaces(stored));
+    }
+    if (getConnectedAccountIds().length === 0) {
+      const demo = createDemoChatBundle();
+      return Promise.resolve(demo.spaces);
+    }
+    return Promise.resolve([]);
+  }
+
+  async getChatMessages(spaceId: string): Promise<GoogleChatMessage[]> {
+    const map = this.getStoredChatMessagesMap();
+    const local = map[spaceId] || [];
+    const parsed = parseNamespacedChatSpaceId(spaceId);
+    const token = parsed.accountId ? getWorkspaceAccessToken(parsed.accountId) : null;
+    if (!token || !parsed.spaceName || parsed.spaceName.includes('demo_')) {
+      return Promise.resolve(local);
+    }
+    const accounts = this.getConnectedAccounts({ capability: 'chat' });
+    const rec = accounts.find((a) => a.id === parsed.accountId);
+    try {
+      const remoteMsgs = await fetchChatSpaceMessagesRemote(token, parsed.spaceName, 30);
+      const normalized = remoteMsgs.map((m) =>
+        normalizeGoogleChatMessage(m, spaceId, parsed.spaceName, {
+          accountId: parsed.accountId,
+          accountEmail: rec?.email || parsed.accountId,
+          accountColor: rec?.color || '#2563EB',
+          currentUserName: rec?.name,
+        }),
+      );
+      const merged = mergeChatMessages(local, normalized);
+      map[spaceId] = merged;
+      this.writeStoreLocalOnly('workspace_chat_messages_v1', map);
+      return merged;
+    } catch {
+      return local;
+    }
+  }
+
+  async markChatSpaceRead(spaceId: string): Promise<ChatSpace[]> {
+    const spaces = await this.getChatSpaces();
+    const next = spaces.map((sp) => (sp.id === spaceId ? { ...sp, unreadCount: 0 } : sp));
+    this.writeStoreLocalOnly('workspace_chat_spaces_v1', next);
+    return next;
+  }
+
+  async syncChatNow(targetAccountId?: string): Promise<{
+    spaces: ChatSpace[];
+    messagesBySpace: Record<string, GoogleChatMessage[]>;
+    meta: ChatSyncMeta;
+  }> {
+    const connectedIds = getConnectedAccountIds();
+    const normTarget = targetAccountId && targetAccountId !== 'all' ? normalizeAccountId(targetAccountId) : '';
+    const accountsToSync = normTarget
+      ? connectedIds.includes(normTarget) || Boolean(getWorkspaceAccessToken(normTarget))
+        ? [normTarget]
+        : []
+      : connectedIds;
+
+    if (accountsToSync.length === 0) {
+      const spaces = await this.getChatSpaces();
+      const messagesBySpace = this.getStoredChatMessagesMap();
+      return { spaces, messagesBySpace, meta: this.getChatSyncMeta() };
+    }
+
+    const storedAccounts = this.getConnectedAccounts({ capability: 'chat' });
+    const existingSpaces = this.readStore<ChatSpace[]>('workspace_chat_spaces_v1', []).filter((s) => !s.isDemo);
+    const messagesMap: Record<string, GoogleChatMessage[]> = {
+      ...this.readStore<Record<string, GoogleChatMessage[]>>('workspace_chat_messages_v1', {}),
+    };
+    const freshSpaces: ChatSpace[] = [];
+    const syncedSet = new Set(accountsToSync);
+
+    for (const accId of accountsToSync) {
+      const token = getWorkspaceAccessToken(accId);
+      const rec = storedAccounts.find((a) => a.id === accId);
+      const accountEmail = rec?.email || accId;
+      const accountColor = rec?.color || pickAccountColor(accId, storedAccounts);
+      if (!token) continue;
+
+      if (isConsumerGmailAddress(accountEmail)) {
+        this.chatAccountDiagnostics.set(accId, {
+          accountId: accId,
+          accountEmail,
+          status: 'consumer_account_unsupported',
+          message: 'Contas pessoais @gmail.com não têm acesso à API do Google Chat. Conecte uma conta corporativa do Google Workspace para sincronizar o Chat.',
+        });
+        continue;
+      }
+
+      try {
+        const remoteSpaces = await fetchChatSpacesRemote(token, 30);
+        this.chatAccountDiagnostics.set(accId, {
+          accountId: accId,
+          accountEmail,
+          status: 'connected',
+        });
+
+        for (const rawSpace of remoteSpaces.slice(0, 15)) {
+          let fallbackName: string | undefined;
+          if (!rawSpace.displayName && rawSpace.name) {
+            const members = await fetchChatMembersRemote(token, rawSpace.name, 5).catch(() => []);
+            const otherNames = members
+              .map((m) => m.member?.displayName)
+              .filter((n): n is string => Boolean(n) && n.toLowerCase() !== (rec?.name || '').toLowerCase());
+            if (otherNames.length > 0) fallbackName = otherNames.slice(0, 2).join(', ');
+          }
+
+          const space = normalizeGoogleChatSpace(
+            rawSpace,
+            { accountId: accId, accountEmail, accountColor },
+            fallbackName,
+          );
+
+          if (rawSpace.name) {
+            const rawMsgs = await fetchChatSpaceMessagesRemote(token, rawSpace.name, 15).catch(() => []);
+            if (rawMsgs.length > 0) {
+              const normalizedMsgs = rawMsgs.map((m) =>
+                normalizeGoogleChatMessage(m, space.id, space.spaceName, {
+                  accountId: accId,
+                  accountEmail,
+                  accountColor,
+                  currentUserName: rec?.name,
+                }),
+              );
+              const mergedMsgs = mergeChatMessages(messagesMap[space.id] || [], normalizedMsgs);
+              messagesMap[space.id] = mergedMsgs;
+              const latest = mergedMsgs[mergedMsgs.length - 1];
+              if (latest) {
+                space.lastMessageText = latest.text;
+                space.lastMessageSender = latest.senderName;
+                space.lastMessageTimeMs = latest.timestampMs;
+              }
+            }
+          }
+          freshSpaces.push(space);
+        }
+      } catch (err) {
+        if (err instanceof GoogleChatSetupError) {
+          this.chatAccountDiagnostics.set(accId, {
+            accountId: accId,
+            accountEmail,
+            status: 'needs_chat_config',
+            message: err.message,
+            setupUrl: err.setupUrl || GOOGLE_CHAT_CONSOLE_CONFIG_URL,
+          });
+        } else if (err instanceof GoogleChatPermissionError) {
+          this.chatAccountDiagnostics.set(accId, {
+            accountId: accId,
+            accountEmail,
+            status: 'needs_chat_permission',
+            message: err.message,
+            setupUrl: err.setupUrl || GOOGLE_CHAT_CONSOLE_CONFIG_URL,
+          });
+        } else if (err instanceof GoogleChatUnsupportedAccountError) {
+          this.chatAccountDiagnostics.set(accId, {
+            accountId: accId,
+            accountEmail,
+            status: 'consumer_account_unsupported',
+            message: err.message,
+          });
+        } else {
+          this.chatAccountDiagnostics.set(accId, {
+            accountId: accId,
+            accountEmail,
+            status: 'disconnected',
+            message: err instanceof Error ? err.message : 'Falha ao sincronizar Google Chat.',
+          });
+        }
+      }
+    }
+
+    const preservedSpaces = existingSpaces.filter((s) => !syncedSet.has(normalizeAccountId(s.accountId)));
+    const mergedSpaces = deduplicateChatSpaces([...freshSpaces, ...preservedSpaces]);
+    this.writeStoreLocalOnly('workspace_chat_spaces_v1', mergedSpaces);
+    this.writeStoreLocalOnly('workspace_chat_messages_v1', messagesMap);
+    this.writeStoreLocalOnly('workspace_chat_last_sync_v1', Date.now());
+    return { spaces: mergedSpaces, messagesBySpace: messagesMap, meta: this.getChatSyncMeta() };
+  }
+
+  async sendChatMessage(
+    spaceId: string,
+    text: string,
+  ): Promise<{ success: boolean; message?: GoogleChatMessage; spaces: ChatSpace[]; messages: GoogleChatMessage[] }> {
+    const cleanText = (text || '').trim();
+    const spaces = await this.getChatSpaces();
+    const messagesMap = this.getStoredChatMessagesMap();
+    const existingList = messagesMap[spaceId] || [];
+    const targetSpace = spaces.find((s) => s.id === spaceId);
+    if (!cleanText || !targetSpace) {
+      return { success: false, spaces, messages: existingList };
+    }
+
+    const parsed = parseNamespacedChatSpaceId(spaceId);
+    const token =
+      !targetSpace.isDemo && parsed.accountId ? getWorkspaceAccessToken(parsed.accountId) : null;
+
+    let createdMessage: GoogleChatMessage;
+    if (token && !targetSpace.isDemo) {
+      const ok = await confirmWorkspaceAction({
+        title: 'Enviar mensagem no Google Chat?',
+        description: `A mensagem será enviada no espaço "${targetSpace.displayName}" pela conta ${targetSpace.accountEmail}.`,
+        confirmLabel: 'Enviar mensagem',
+      });
+      if (!ok) {
+        return { success: false, spaces, messages: existingList };
+      }
+      const remote = await sendChatMessageRemote(token, targetSpace.spaceName, cleanText);
+      createdMessage = normalizeGoogleChatMessage(remote, spaceId, targetSpace.spaceName, {
+        accountId: targetSpace.accountId,
+        accountEmail: targetSpace.accountEmail,
+        accountColor: targetSpace.accountColor,
+        currentUserName: 'Você',
+      });
+      createdMessage.isFromMe = true;
+    } else {
+      const now = Date.now();
+      createdMessage = {
+        id: `local_chat_${now}_${Math.random().toString(36).slice(2, 6)}`,
+        spaceId,
+        spaceName: targetSpace.spaceName,
+        accountId: targetSpace.accountId,
+        accountEmail: targetSpace.accountEmail,
+        accountColor: targetSpace.accountColor,
+        senderName: 'Você',
+        senderEmail: targetSpace.accountEmail,
+        senderInit: 'VC',
+        isFromMe: true,
+        text: cleanText,
+        createTimeIso: new Date(now).toISOString(),
+        timestampMs: now,
+        isDemo: targetSpace.isDemo,
+      };
+    }
+
+    const nextMessages = mergeChatMessages(existingList, [createdMessage]);
+    messagesMap[spaceId] = nextMessages;
+    const nextSpaces = deduplicateChatSpaces(
+      spaces.map((sp) =>
+        sp.id === spaceId
+          ? {
+              ...sp,
+              lastMessageText: createdMessage.text,
+              lastMessageSender: 'Você',
+              lastMessageTimeMs: createdMessage.timestampMs,
+              unreadCount: 0,
+            }
+          : sp,
+      ),
+    );
+    this.writeStoreLocalOnly('workspace_chat_messages_v1', messagesMap);
+    this.writeStoreLocalOnly('workspace_chat_spaces_v1', nextSpaces);
+    return { success: true, message: createdMessage, spaces: nextSpaces, messages: nextMessages };
+  }
+
+  async syncAllConnectedChannels(): Promise<DashboardData> {
+    await Promise.allSettled([
+      this.syncGmailNow({ forceFull: false, manualRetry: true }),
+      this.syncCalendarNow(),
+      this.syncChatNow(),
+    ]);
+    return this.getInitialData();
+  }
+
   // --- MAIL & CONTACTS ---
+  private readSnoozeMap(): Record<string, SnoozeRecord> {
+    return this.readStore<Record<string, SnoozeRecord>>('workspace_mail_snoozed_v1', {});
+  }
+
+  private writeSnoozeMap(map: Record<string, SnoozeRecord>): void {
+    this.writeStoreLocalOnly('workspace_mail_snoozed_v1', map);
+  }
+
+  private applySnoozeMetadata(emails: EmailItem[]): EmailItem[] {
+    const snoozeMap = this.readSnoozeMap();
+    const now = Date.now();
+    return emails.map((e) => {
+      const key = e.threadId || e.id;
+      const rec = snoozeMap[key] || snoozeMap[e.id];
+      if (!rec) return e;
+      if (now >= rec.untilMs) return e;
+      if (e.folder === 'trash' || e.folder === 'spam' || e.folder === 'inbox') return e;
+      return {
+        ...e,
+        folder: 'snoozed',
+        snoozedUntil: rec.untilLabel,
+        snoozedUntilMs: rec.untilMs,
+      };
+    });
+  }
+
+  private computeSnoozeSchedule(until: string): SnoozeRecord {
+    const now = new Date();
+    if (until === 'today') {
+      const target = new Date(now);
+      target.setHours(18, 0, 0, 0);
+      if (target.getTime() <= now.getTime()) {
+        target.setTime(now.getTime() + 2 * 60 * 60 * 1000);
+      }
+      return { untilLabel: 'Hoje, 18:00', untilMs: target.getTime() };
+    }
+    if (until === 'tomorrow') {
+      const target = new Date(now);
+      target.setDate(target.getDate() + 1);
+      target.setHours(8, 0, 0, 0);
+      return { untilLabel: 'Amanhã, 08:00', untilMs: target.getTime() };
+    }
+    if (until === 'nextWeek') {
+      const target = new Date(now);
+      const day = target.getDay();
+      const daysUntilMon = day === 0 ? 1 : 8 - day;
+      target.setDate(target.getDate() + daysUntilMon);
+      target.setHours(8, 0, 0, 0);
+      return { untilLabel: 'Seg, 08:00', untilMs: target.getTime() };
+    }
+    const parsed = Date.parse(until);
+    if (Number.isFinite(parsed) && parsed > now.getTime()) {
+      return { untilLabel: formatEmailDateTime(parsed), untilMs: parsed };
+    }
+    return { untilLabel: until || 'Amanhã, 08:00', untilMs: now.getTime() + 24 * 60 * 60 * 1000 };
+  }
+
+  private aggregateFolderCountsForView(
+    selectedAccountId?: string,
+  ): GmailRemoteFolderCounts | null {
+    const rawStored = this.readStore<EmailItem[]>('workspace_emails_v2', []);
+    const realEmails = rawStored.filter((e) => !e.isDemo);
+    const normFilter =
+      selectedAccountId && selectedAccountId !== 'all'
+        ? normalizeAccountId(selectedAccountId)
+        : '';
+
+    if (normFilter) {
+      const st = this.gmailAccountStates.get(normFilter);
+      if (!st?.folderCounts) return null;
+      const accEmails = realEmails.filter(
+        (e) => normalizeAccountId(e.accountId || e.accountEmail || '') === normFilter,
+      );
+      const localUnread = accEmails.filter((e) => emailBelongsToFolder(e, 'inbox') && !e.read).length;
+      const localDrafts = accEmails.filter((e) => emailBelongsToFolder(e, 'drafts')).length;
+      return {
+        ...st.folderCounts,
+        inboxUnread: Math.max(st.folderCounts.inboxUnread ?? 0, localUnread),
+        drafts: Math.max(st.folderCounts.drafts ?? 0, localDrafts),
+      };
+    }
+
+    const accounts = this.getConnectedAccounts({ capability: 'mail' });
+    const accountIds = new Set<string>(accounts.map((a) => a.id));
+    for (const id of this.gmailAccountStates.keys()) {
+      if (id) accountIds.add(id);
+    }
+    if (accountIds.size === 0) return null;
+
+    let anyRemote = false;
+    let inboxTotal = 0;
+    let inboxUnread = 0;
+    let starred = 0;
+    let important = 0;
+    let sent = 0;
+    let drafts = 0;
+    let spam = 0;
+    let trash = 0;
+    let allCount = 0;
+
+    for (const accId of accountIds) {
+      const st = this.gmailAccountStates.get(accId);
+      const accEmails = realEmails.filter((e) => {
+        const eAcc = normalizeAccountId(e.accountId || e.accountEmail || '');
+        return eAcc === accId || (!eAcc && accountIds.size === 1);
+      });
+      const localInboxTotal = accEmails.filter((e) => emailBelongsToFolder(e, 'inbox')).length;
+      const localInboxUnread = accEmails.filter((e) => emailBelongsToFolder(e, 'inbox') && !e.read).length;
+      const localStarred = accEmails.filter((e) => emailBelongsToFolder(e, 'starred')).length;
+      const localImportant = accEmails.filter((e) => emailBelongsToFolder(e, 'important')).length;
+      const localSent = accEmails.filter((e) => emailBelongsToFolder(e, 'sent')).length;
+      const localDrafts = accEmails.filter((e) => emailBelongsToFolder(e, 'drafts')).length;
+      const localSpam = accEmails.filter((e) => emailBelongsToFolder(e, 'spam')).length;
+      const localTrash = accEmails.filter((e) => emailBelongsToFolder(e, 'trash')).length;
+      const localAll = accEmails.filter((e) => emailBelongsToFolder(e, 'all')).length;
+
+      if (st?.folderCounts) {
+        anyRemote = true;
+        inboxTotal += Math.max(st.folderCounts.inboxTotal ?? 0, localInboxTotal);
+        inboxUnread += Math.max(st.folderCounts.inboxUnread ?? 0, localInboxUnread);
+        starred += st.folderCounts.starred ?? localStarred;
+        important += st.folderCounts.important ?? localImportant;
+        sent += Math.max(st.folderCounts.sent ?? 0, localSent);
+        drafts += Math.max(st.folderCounts.drafts ?? 0, localDrafts);
+        spam += st.folderCounts.spam ?? localSpam;
+        trash += st.folderCounts.trash ?? localTrash;
+        allCount += st.folderCounts.all ?? localAll;
+      } else {
+        inboxTotal += localInboxTotal;
+        inboxUnread += localInboxUnread;
+        starred += localStarred;
+        important += localImportant;
+        sent += localSent;
+        drafts += localDrafts;
+        spam += localSpam;
+        trash += localTrash;
+        allCount += localAll;
+      }
+    }
+
+    if (!anyRemote) return null;
+    return {
+      inboxTotal,
+      inboxUnread,
+      starred,
+      important,
+      sent,
+      drafts,
+      spam,
+      trash,
+      all: allCount,
+    };
+  }
+
+  getGmailSyncMeta(selectedAccountId?: string): GmailSyncMeta {
+    const now = Date.now();
+    const accounts = this.getConnectedAccounts({ capability: 'mail' });
+    const connectedIds = getConnectedAccountIds();
+    const normFilter =
+      selectedAccountId && selectedAccountId !== 'all'
+        ? normalizeAccountId(selectedAccountId)
+        : '';
+
+    const scopedStates = normFilter
+      ? [this.gmailAccountStates.get(normFilter)].filter((s): s is AccountGmailSyncState => Boolean(s))
+      : Array.from(this.gmailAccountStates.values());
+
+    let latestSyncAt: number | null = null;
+    let maxBackoffUntil: number | null = null;
+    let maxBackoffAttempt = 0;
+    for (const st of scopedStates) {
+      if (typeof st.lastSyncAt === 'number' && (latestSyncAt === null || st.lastSyncAt > latestSyncAt)) {
+        latestSyncAt = st.lastSyncAt;
+      }
+      if (st.backoffUntilMs > now && (maxBackoffUntil === null || st.backoffUntilMs > maxBackoffUntil)) {
+        maxBackoffUntil = st.backoffUntilMs;
+        maxBackoffAttempt = Math.max(maxBackoffAttempt, st.backoffAttempt);
+      }
+    }
+
+    const connected = normFilter
+      ? Boolean(getWorkspaceAccessToken(normFilter))
+      : connectedIds.length > 0;
+    const primaryAccountEmail = normFilter
+      ? this.resolveAccountEmail(normFilter)
+      : accounts.find((a) => a.status === 'connected')?.email ||
+        accounts[0]?.email ||
+        this.cloudUser?.email ||
+        '';
+    const rawStored = this.readStore<EmailItem[]>('workspace_emails_v2', []);
+    const isDemoMode =
+      connectedIds.length === 0 &&
+      (rawStored.length === 0 || rawStored.every((e) => e.isDemo === true));
+    const pendingOutboxCount = this.readPendingOutbox().length;
+    const pendingDraftsCount = rawStored.filter((e) => e.folder === 'drafts' && e.localPendingSync).length;
+
+    return {
+      connected,
+      accountEmail: primaryAccountEmail,
+      lastSyncAt: latestSyncAt,
+      historyId: normFilter ? this.gmailAccountStates.get(normFilter)?.historyId || '' : '',
+      folderCounts: this.aggregateFolderCountsForView(selectedAccountId),
+      backoffUntilMs: maxBackoffUntil,
+      backoffAttempt: maxBackoffAttempt,
+      paused: Boolean(maxBackoffUntil && maxBackoffUntil > now),
+      accounts,
+      connectedCount: connectedIds.length,
+      totalAccounts: accounts.length,
+      isDemoMode,
+      pendingQueueCount: pendingOutboxCount + pendingDraftsCount,
+    };
+  }
+
+  private async refreshGmailCountsBackground(accountId: string, token: string): Promise<void> {
+    const norm = normalizeAccountId(accountId);
+    if (!norm) return;
+    const st = this.getOrCreateAccountState(norm);
+    if (this.isGmailInBackoff(norm)) return;
+    if (Date.now() - st.lastCountsSyncAt < 25_000) return;
+    if (st.countsRefreshInFlight) return st.countsRefreshInFlight;
+
+    const run = (async () => {
+      try {
+        const counts = await fetchGmailSystemLabelCountsRemote(token);
+        st.folderCounts = mergeRemoteFolderCounts(st.folderCounts, counts);
+        st.lastCountsSyncAt = Date.now();
+        st.lastSyncAt = Date.now();
+        this.persistGmailSyncState();
+      } catch (err) {
+        if (isGoogleApiQuotaError(err)) {
+          this.recordGmailQuotaBackoff(norm, err);
+        }
+      }
+    })();
+
+    st.countsRefreshInFlight = run;
+    try {
+      await run;
+    } finally {
+      if (st.countsRefreshInFlight === run) {
+        st.countsRefreshInFlight = null;
+      }
+    }
+  }
+
+  private async flushPendingGmailQueue(accountId: string, token: string): Promise<boolean> {
+    const norm = normalizeAccountId(accountId);
+    if (!norm || !token || this.isGmailInBackoff(norm)) return false;
+    const accountEmail = this.resolveAccountEmail(norm);
+    let anySynced = false;
+
+    // 1. Flush queued offline outgoing emails idempotently for this exact account (or unassigned 'local')
+    const outbox = this.readPendingOutbox();
+    const matchingOutbox = outbox.filter((entry) => {
+      const entryAcc = normalizeAccountId(entry.accountId || entry.accountEmail || '');
+      return entryAcc === norm || !entryAcc || entryAcc === 'local';
+    });
+
+    if (matchingOutbox.length > 0) {
+      const completedIds = new Set<string>();
+      const storedEmails = this.readStore<EmailItem[]>('workspace_emails_v2', []);
+      let nextEmails = [...storedEmails];
+
+      for (const entry of matchingOutbox) {
+        try {
+          const remoteSent = await sendGmailMessageRemote(token, {
+            to: entry.to,
+            subject: entry.subject || '(Sem assunto)',
+            body: entry.body,
+            cc: entry.cc,
+            bcc: entry.bcc,
+            threadId: entry.threadId && this.isRemoteGoogleId(entry.threadId) ? entry.threadId : undefined,
+            inReplyTo: entry.inReplyTo,
+            references: entry.references,
+            attachments: entry.attachments || [],
+          });
+          if (entry.draftId && this.isRemoteGoogleId(entry.draftId)) {
+            await deleteGmailDraftRemote(token, entry.draftId).catch(() => undefined);
+          }
+          completedIds.add(entry.clientQueueId);
+          anySynced = true;
+          nextEmails = nextEmails.map((em) => {
+            if (em.clientQueueId === entry.clientQueueId || String(em.id) === String(entry.localEmailId)) {
+              return {
+                ...em,
+                id: remoteSent.id || em.id,
+                threadId: remoteSent.threadId || em.threadId,
+                messageIds: remoteSent.id ? [remoteSent.id] : em.messageIds,
+                accountId: norm,
+                accountEmail,
+                queuedForSend: false,
+                localPendingSync: false,
+                isDemo: false,
+                folder: 'sent',
+                rawLabelIds: Array.from(new Set([...(em.rawLabelIds || []), 'SENT'])),
+              };
+            }
+            return em;
+          });
+        } catch (err) {
+          if (isGoogleApiQuotaError(err)) {
+            this.recordGmailQuotaBackoff(norm, err);
+            break;
+          }
+        }
+      }
+
+      if (completedIds.size > 0) {
+        this.writePendingOutbox(outbox.filter((o) => !completedIds.has(o.clientQueueId)));
+        this.writeStoreLocalOnly('workspace_emails_v2', deduplicateAndGroupEmailsByThread(nextEmails));
+      }
+    }
+
+    // 2. Sync local offline drafts belonging to this account without duplicating
+    if (!this.isGmailInBackoff(norm)) {
+      const storedEmails = this.readStore<EmailItem[]>('workspace_emails_v2', []);
+      const pendingDrafts = storedEmails.filter((e) => {
+        if (e.folder !== 'drafts' || !e.localPendingSync) return false;
+        const eAcc = normalizeAccountId(e.accountId || e.accountEmail || '');
+        return eAcc === norm || !eAcc || eAcc === 'local';
+      });
+
+      if (pendingDrafts.length > 0) {
+        let nextEmails = [...storedEmails];
+        let draftsUpdated = false;
+        for (const draft of pendingDrafts) {
+          try {
+            const remote = await saveGmailDraftRemote(token, {
+              draftId: draft.draftId && this.isRemoteGoogleId(draft.draftId) ? draft.draftId : undefined,
+              to: draft.to || '',
+              subject: draft.subject || '(Sem assunto)',
+              body: draft.body || '',
+              cc: draft.cc,
+              bcc: draft.bcc,
+              threadId: draft.threadId && this.isRemoteGoogleId(draft.threadId) ? draft.threadId : undefined,
+            });
+            const newDraftId = remote.id || draft.draftId || draft.id;
+            const newMsgId = remote.message?.id || newDraftId;
+            const newThreadId = remote.message?.threadId || draft.threadId || newDraftId;
+            nextEmails = nextEmails.map((em) =>
+              String(em.id) === String(draft.id)
+                ? {
+                    ...em,
+                    id: newMsgId,
+                    threadId: newThreadId,
+                    draftId: newDraftId,
+                    messageIds: [newMsgId],
+                    accountId: norm,
+                    accountEmail,
+                    localPendingSync: false,
+                    isDemo: false,
+                    rawLabelIds: ['DRAFT'],
+                  }
+                : em,
+            );
+            draftsUpdated = true;
+            anySynced = true;
+          } catch (err) {
+            if (isGoogleApiQuotaError(err)) {
+              this.recordGmailQuotaBackoff(norm, err);
+              break;
+            }
+          }
+        }
+        if (draftsUpdated) {
+          this.writeStoreLocalOnly('workspace_emails_v2', deduplicateAndGroupEmailsByThread(nextEmails));
+        }
+      }
+    }
+
+    return anySynced;
+  }
+
+  private async syncAccountGmail(
+    accountId: string,
+    token: string,
+    options?: {
+      forceFull?: boolean;
+      activeFolder?: string;
+      manualRetry?: boolean;
+      refreshLabels?: boolean;
+    },
+  ): Promise<{ changed: boolean; paused: boolean }> {
+    const norm = normalizeAccountId(accountId);
+    if (!norm || !token) return { changed: false, paused: false };
+    const st = this.getOrCreateAccountState(norm, this.resolveAccountEmail(norm));
+
+    if (this.isGmailInBackoff(norm) && !options?.manualRetry) {
+      return { changed: false, paused: true };
+    }
+
+    const storedRaw = this.readStore<EmailItem[]>('workspace_emails_v2', []);
+    // Strip demo placeholders when syncing a real account
+    const allRealEmails = storedRaw.filter((e) => !e.isDemo);
+    const knownAccountIds = new Set(this.getConnectedAccounts({ capability: 'mail' }).map((a) => a.id));
+    const belongsToThisAccount = (e: EmailItem): boolean => {
+      const eAcc = normalizeAccountId(e.accountId || e.accountEmail || '');
+      if (eAcc) return eAcc === norm;
+      // Legacy untagged cached emails belong to the sole account when only 1 account exists
+      return knownAccountIds.size <= 1;
+    };
+
+    const accountEmails = allRealEmails.filter(belongsToThisAccount).map((e) =>
+      this.tagEmailWithAccount(e, norm, st.accountEmail || norm),
+    );
+    const otherAccountEmails = allRealEmails.filter((e) => !belongsToThisAccount(e));
+    const cachedByThreadId = this.buildCachedByThreadMap(accountEmails, norm);
+
+    // Flush any queued offline sends / drafts for this account first
+    const queueFlushed = await this.flushPendingGmailQueue(norm, token);
+
+    if (this.isGmailInBackoff(norm) && !options?.manualRetry) {
+      return { changed: queueFlushed, paused: true };
+    }
+
+    try {
+      // Auto-unsnooze elapsed snoozed threads belonging to this account
+      const snoozeMap = this.readSnoozeMap();
+      const now = Date.now();
+      let snoozeChanged = false;
+      for (const em of accountEmails) {
+        const key = em.threadId || em.id;
+        const rec = snoozeMap[key] || snoozeMap[em.id];
+        if (rec && now >= rec.untilMs) {
+          delete snoozeMap[key];
+          delete snoozeMap[em.id];
+          snoozeChanged = true;
+          if (this.isRemoteGoogleId(key)) {
+            await modifyGmailThreadLabelsRemote(token, key, { addLabelIds: ['INBOX'] }).catch(() => undefined);
+          }
+        }
+      }
+      if (snoozeChanged) this.writeSnoozeMap(snoozeMap);
+
+      // Re-read after queue flush in case queued emails were updated
+      const latestStored = this.readStore<EmailItem[]>('workspace_emails_v2', []).filter((e) => !e.isDemo);
+      const latestAccountEmails = latestStored.filter(belongsToThisAccount).map((e) =>
+        this.tagEmailWithAccount(e, norm, st.accountEmail || norm),
+      );
+      const latestOtherEmails = latestStored.filter((e) => !belongsToThisAccount(e));
+
+      // CRITICAL GUARD against 1-conversation cache regression:
+      // 1. If we haven't completed a full first-page sync in this session yet and have fewer than 15 cached inbox threads,
+      //    NEVER trust a stale persisted inboxTotal or historyId — force a complete first-page fetch.
+      // 2. Even after a full sync in this session, if cachedInboxCount < min(15, remoteInboxTotal), force a full fetch.
+      const cachedInboxCount = latestAccountEmails.filter((e) => emailBelongsToFolder(e, 'inbox')).length;
+      const hasFreshSessionFullSync = st.lastFullSyncAt > 0;
+      const expectedMinInbox = hasFreshSessionFullSync
+        ? Math.min(
+            GMAIL_MIN_FIRST_PAGE_INBOX,
+            typeof st.folderCounts?.inboxTotal === 'number' ? st.folderCounts.inboxTotal : GMAIL_MIN_FIRST_PAGE_INBOX,
+          )
+        : GMAIL_MIN_FIRST_PAGE_INBOX;
+      const isInboxCacheIncomplete =
+        cachedInboxCount < expectedMinInbox ||
+        (cachedInboxCount <= 1 && Date.now() - st.lastFullSyncAt > 30_000);
+
+      // 1. Incremental sync via historyId ONLY when inbox cache is complete and not forceFull
+      if (!options?.forceFull && st.historyId && !isInboxCacheIncomplete) {
+        const history = await fetchGmailHistoryRemote(token, st.historyId);
+        if (!history.expired) {
+          st.historyId = history.historyId || st.historyId;
+          this.clearGmailQuotaBackoff(norm);
+          const hasDelta =
+            history.changedThreadIds.length > 0 ||
+            history.deletedMessageIds.length > 0 ||
+            snoozeChanged ||
+            queueFlushed;
+
+          if (hasDelta) {
+            const affectedEntries = history.changedThreadIds.slice(0, 30).map((id) => ({ id }));
+            const { items: rawUpdatedThreads, deletedThreadIds } =
+              affectedEntries.length > 0
+                ? await batchGetGmailThreadsRemote(token, affectedEntries, {
+                    format: 'metadata',
+                    cachedByThreadId,
+                  })
+                : { items: [] as EmailItem[], deletedThreadIds: [] as string[] };
+            const updatedThreads = rawUpdatedThreads.map((t) =>
+              this.tagEmailWithAccount(t, norm, st.accountEmail || norm),
+            );
+
+            const deletedThreads = new Set<string>(deletedThreadIds);
+            const deletedMsgSet = new Set(history.deletedMessageIds);
+            const updatedThreadSet = new Set(updatedThreads.map((t) => t.threadId || t.id));
+            const keptThisAccount = latestAccountEmails.filter((e) => {
+              if (e.queuedForSend || e.localPendingSync) return true;
+              const tid = e.threadId || e.id;
+              if (deletedThreads.has(tid) || updatedThreadSet.has(tid)) return false;
+              if (deletedMsgSet.size > 0) {
+                const ids = e.messageIds?.length ? e.messageIds : [e.id];
+                if (ids.every((mId) => deletedMsgSet.has(mId))) return false;
+              }
+              return true;
+            });
+
+            // MERGE deltas into existing cache — NEVER drop other threads or other accounts!
+            const merged = this.applySnoozeMetadata(
+              deduplicateAndGroupEmailsByThread([...updatedThreads, ...keptThisAccount, ...latestOtherEmails]),
+            );
+            this.writeStoreLocalOnly('workspace_emails_v2', merged);
+
+            if (Date.now() - st.lastCountsSyncAt > GMAIL_COUNTS_REFRESH_TTL_MS || !st.folderCounts) {
+              const [counts, fetchedLabels] = await Promise.all([
+                fetchGmailSystemLabelCountsRemote(token).catch((err) => {
+                  if (isGoogleApiQuotaError(err)) throw err;
+                  return st.folderCounts;
+                }),
+                fetchGmailLabelsRemote(token).catch((err) => {
+                  if (isGoogleApiQuotaError(err)) throw err;
+                  return null;
+                }),
+              ]);
+              if (counts) {
+                st.folderCounts = mergeRemoteFolderCounts(st.folderCounts, counts);
+                st.lastCountsSyncAt = Date.now();
+              }
+              if (fetchedLabels) {
+                this.mergeAccountLabels(norm, fetchedLabels);
+              }
+            } else if (st.folderCounts) {
+              const accInboxUnread = merged.filter(
+                (e) =>
+                  normalizeAccountId(e.accountId || e.accountEmail || '') === norm &&
+                  emailBelongsToFolder(e, 'inbox') &&
+                  !e.read,
+              ).length;
+              // Never clobber remote inboxUnread downward using a partial local cache
+              if (accInboxUnread > (st.folderCounts.inboxUnread ?? 0)) {
+                st.folderCounts = {
+                  ...st.folderCounts,
+                  inboxUnread: accInboxUnread,
+                };
+              }
+            }
+
+            st.lastSyncAt = Date.now();
+            this.persistGmailSyncState();
+            return { changed: true, paused: false };
+          }
+
+          st.lastSyncAt = Date.now();
+          this.persistGmailSyncState();
+          return { changed: false, paused: false };
+        }
+      }
+
+      // 2. First-page full metadata sync (initial load, incomplete cache recovery, forceFull, or expired historyId)
+      const profile = await fetchGmailProfileRemote(token);
+      if (profile?.historyId) st.historyId = profile.historyId;
+      if (profile?.emailAddress) {
+        st.accountEmail = profile.emailAddress;
+        const nextAccounts = upsertAccountRecord(loadStoredAccounts(), {
+          provider: 'google',
+          identifier: profile.emailAddress,
+          email: profile.emailAddress,
+          name: profile.emailAddress.split('@')[0],
+          capabilities: [...DEFAULT_GOOGLE_CAPABILITIES],
+          lastSyncAt: Date.now(),
+        });
+        saveStoredAccounts(nextAccounts);
+      }
+      const resolvedEmail = st.accountEmail || norm;
+
+      const existingLabels = this.readStore<MailLabel[]>('workspace_labels_v2', []);
+      const accountHasLabels = existingLabels.some((l) => normalizeAccountId(l.accountId || '') === norm);
+      const shouldFetchLabels = Boolean(options?.forceFull || options?.refreshLabels) || !accountHasLabels;
+      const shouldFetchCounts =
+        Boolean(options?.forceFull) ||
+        !st.folderCounts ||
+        isInboxCacheIncomplete ||
+        Date.now() - st.lastCountsSyncAt > GMAIL_COUNTS_REFRESH_TTL_MS;
+
+      // Fetch lightweight remote counts & labels BEFORE inbox threads so:
+      // (a) we avoid a simultaneous quota burst, and
+      // (b) we know live counts.inboxTotal to validate the first page fetch.
+      const [fetchedLabels, counts] = await Promise.all([
+        shouldFetchLabels
+          ? fetchGmailLabelsRemote(token).catch((err) => {
+              if (isGoogleApiQuotaError(err)) throw err;
+              return null;
+            })
+          : Promise.resolve(null),
+        shouldFetchCounts
+          ? fetchGmailSystemLabelCountsRemote(token, { profileThreadsTotal: profile?.threadsTotal }).catch((err) => {
+              if (isGoogleApiQuotaError(err)) throw err;
+              return st.folderCounts;
+            })
+          : Promise.resolve(st.folderCounts),
+      ]);
+
+      if (counts) {
+        st.folderCounts = mergeRemoteFolderCounts(st.folderCounts, counts);
+        st.lastCountsSyncAt = Date.now();
+      }
+      if (fetchedLabels) {
+        this.mergeAccountLabels(norm, fetchedLabels);
+      }
+
+      let fetchDiag: GmailInboxFetchDiagnostics | undefined;
+      const rawBaseEmails = await fetchGmailMessagesRemote(token, 25, {
+        cachedByThreadId,
+        forceRefresh: Boolean(options?.forceFull || isInboxCacheIncomplete),
+        expectedInboxTotal: st.folderCounts?.inboxTotal,
+        onDiagnostics: (diag) => {
+          fetchDiag = diag;
+        },
+      });
+
+      const rawExtraEmails =
+        options?.activeFolder &&
+        !['inbox', 'all', 'snoozed', 'scheduled'].includes(options.activeFolder)
+          ? await fetchGmailFolderMessagesRemote(token, options.activeFolder, 25, { cachedByThreadId }).catch((err) => {
+              if (isGoogleApiQuotaError(err)) throw err;
+              return [] as EmailItem[];
+            })
+          : ([] as EmailItem[]);
+
+      const baseEmails = rawBaseEmails.map((e) => this.tagEmailWithAccount(e, norm, resolvedEmail));
+      const extraEmails = rawExtraEmails.map((e) => this.tagEmailWithAccount(e, norm, resolvedEmail));
+
+      // Guard against overwriting a healthy cached inbox with an unexpectedly tiny/empty response
+      const remoteSaysInboxHasMore = (st.folderCounts?.inboxTotal ?? 0) > 1;
+      const suspiciouslyIncompleteFetch =
+        baseEmails.length <= 1 && cachedInboxCount > baseEmails.length && remoteSaysInboxHasMore;
+
+      const preservedAccountEmails = suspiciouslyIncompleteFetch
+        ? latestAccountEmails
+        : latestAccountEmails.filter((e) => {
+            if (e.queuedForSend || e.localPendingSync) return true;
+            if (emailBelongsToFolder(e, 'inbox')) return false;
+            if (
+              options?.activeFolder &&
+              options.activeFolder !== 'inbox' &&
+              emailBelongsToFolder(e, options.activeFolder) &&
+              extraEmails.length > 0
+            ) {
+              return false;
+            }
+            return true;
+          });
+
+      const merged = this.applySnoozeMetadata(
+        deduplicateAndGroupEmailsByThread([
+          ...extraEmails,
+          ...baseEmails,
+          ...preservedAccountEmails,
+          ...latestOtherEmails,
+        ]),
+      );
+
+      // Ensure inboxUnread is accurate even if system label counts were partially unavailable
+      const mergedAccInbox = merged.filter(
+        (e) =>
+          normalizeAccountId(e.accountId || e.accountEmail || '') === norm &&
+          emailBelongsToFolder(e, 'inbox'),
+      );
+      const mergedAccInboxUnread = mergedAccInbox.filter((e) => !e.read).length;
+      if (st.folderCounts) {
+        st.folderCounts = {
+          ...st.folderCounts,
+          inboxUnread: Math.max(st.folderCounts.inboxUnread ?? 0, mergedAccInboxUnread),
+        };
+      }
+
+      const syncedAt = Date.now();
+      st.lastSyncAt = syncedAt;
+      st.lastFullSyncAt = syncedAt;
+      st.lastFolderSyncAt.set('inbox', syncedAt);
+      if (options?.activeFolder) {
+        st.lastFolderSyncAt.set(options.activeFolder, syncedAt);
+      }
+      this.clearGmailQuotaBackoff(norm);
+      this.writeStoreLocalOnly('workspace_emails_v2', merged);
+      this.persistGmailSyncState();
+      this.recordGmailDiagnostic(norm, {
+        mode: 'full',
+        inboxLabelTotal: st.folderCounts?.inboxTotal,
+        inboxLabelUnread: st.folderCounts?.inboxUnread,
+        fetch: fetchDiag,
+        mergedInboxCount: mergedAccInbox.length,
+        totalStoredCount: merged.length,
+      });
+
+      // Mirror synced account snapshot to Neon Postgres serverless in background (non-blocking)
+      const accThreadsForNeon = merged
+        .filter((e) => !e.isDemo && normalizeAccountId(e.accountId || e.accountEmail || '') === norm)
+        .slice(0, 40);
+      const accLabelsForNeon = this.readStore<MailLabel[]>('workspace_labels_v2', []).filter(
+        (l) => !l.accountId || normalizeAccountId(l.accountId) === norm,
+      );
+      void pushMailSnapshotToNeon({
+        userEmail: this.cloudUser?.email || resolvedEmail,
+        accounts: this.getConnectedAccounts({ capability: 'mail' }),
+        labels: accLabelsForNeon,
+        threads: accThreadsForNeon,
+        syncStates: [
+          {
+            accountId: norm,
+            historyId: st.historyId,
+            lastSyncAt: st.lastSyncAt,
+            lastFullSyncAt: st.lastFullSyncAt,
+            folderCounts: st.folderCounts,
+          },
+        ],
+      });
+
+      return { changed: true, paused: false };
+    } catch (err) {
+      if (isGoogleApiQuotaError(err)) {
+        this.recordGmailQuotaBackoff(norm, err);
+        this.recordGmailDiagnostic(norm, { lastError: 'quota_backoff' });
+        return { changed: queueFlushed, paused: true };
+      }
+      if (err instanceof GoogleApiAuthError) {
+        this.recordGmailDiagnostic(norm, { lastError: 'auth_expired' });
+        return { changed: queueFlushed, paused: false };
+      }
+      this.recordGmailDiagnostic(norm, {
+        lastError: err instanceof Error ? err.message.slice(0, 120) : 'sync_error',
+      });
+      return { changed: queueFlushed, paused: false };
+    }
+  }
+
+  private mergeAccountLabels(accountId: string, fetchedLabels: MailLabel[]): void {
+    const norm = normalizeAccountId(accountId);
+    const existing = this.readStore<MailLabel[]>('workspace_labels_v2', []);
+    const otherLabels = existing.filter((l) => l.accountId && normalizeAccountId(l.accountId) !== norm);
+    const tagged = sanitizeSidebarLabels(fetchedLabels).map((l) => this.tagLabelWithAccount(l, norm));
+    this.writeStoreLocalOnly('workspace_labels_v2', sanitizeSidebarLabels([...tagged, ...otherLabels]));
+  }
+
+  async syncGmailNow(options?: {
+    forceFull?: boolean;
+    activeFolder?: string;
+    manualRetry?: boolean;
+    targetAccountId?: string;
+  }): Promise<GmailSyncResult> {
+    const wantsForceFull = Boolean(options?.forceFull);
+    if (this.gmailSyncInFlight) {
+      if (!wantsForceFull || this.gmailSyncInFlightForceFull) {
+        return this.gmailSyncInFlight;
+      }
+      // Never silently drop a forceFull sync behind a weaker incremental sync
+      await this.gmailSyncInFlight.catch(() => undefined);
+    }
+
+    const run = (async (): Promise<GmailSyncResult> => {
+      let awaitedHydrate = false;
+      if (this.hydrateInFlight) {
+        awaitedHydrate = true;
+        await this.hydrateInFlight.catch(() => undefined);
+      }
+
+      const targetIds =
+        options?.targetAccountId && options.targetAccountId !== 'all'
+          ? [normalizeAccountId(options.targetAccountId)].filter(Boolean)
+          : getConnectedAccountIds();
+
+      if (targetIds.length === 0) {
+        const [emails, labels] = await Promise.all([this.getEmails(), this.getLabels()]);
+        return {
+          emails,
+          labels,
+          meta: this.getGmailSyncMeta(options?.targetAccountId),
+          changed: false,
+        };
+      }
+
+      const storedReal = this.readStore<EmailItem[]>('workspace_emails_v2', []).filter((e) => !e.isDemo);
+      let anyChanged = false;
+      let anyPaused = false;
+      for (const accId of targetIds) {
+        const token = getWorkspaceAccessToken(accId);
+        if (!token) continue;
+        const st = this.gmailAccountStates.get(accId);
+        const accInboxCount = storedReal.filter((e) => {
+          const eAcc = normalizeAccountId(e.accountId || e.accountEmail || '');
+          return (eAcc === accId || (!eAcc && targetIds.length <= 1)) && emailBelongsToFolder(e, 'inbox');
+        }).length;
+        const expectedMin = Math.min(
+          GMAIL_MIN_FIRST_PAGE_INBOX,
+          typeof st?.folderCounts?.inboxTotal === 'number' ? st.folderCounts.inboxTotal : GMAIL_MIN_FIRST_PAGE_INBOX,
+        );
+        const cacheLooksIncomplete =
+          accInboxCount < expectedMin ||
+          (accInboxCount <= 1 && (st?.folderCounts?.inboxTotal === undefined || st.folderCounts.inboxTotal > 1));
+        const recentlyFullSynced = Boolean(st?.lastFullSyncAt && Date.now() - st.lastFullSyncAt < GMAIL_INBOX_REUSE_TTL_MS);
+        if (
+          !options?.manualRetry &&
+          !cacheLooksIncomplete &&
+          recentlyFullSynced &&
+          (!wantsForceFull || awaitedHydrate)
+        ) {
+          continue;
+        }
+        const res = await this.syncAccountGmail(accId, token, {
+          forceFull: wantsForceFull || cacheLooksIncomplete,
+          activeFolder: options?.activeFolder,
+          manualRetry: options?.manualRetry,
+        });
+        if (res.changed) anyChanged = true;
+        if (res.paused) anyPaused = true;
+      }
+
+      const [emails, labels] = await Promise.all([this.getEmails(), this.getLabels()]);
+      return {
+        emails,
+        labels,
+        meta: this.getGmailSyncMeta(options?.targetAccountId),
+        changed: anyChanged,
+        paused: anyPaused,
+      };
+    })();
+
+    this.gmailSyncInFlight = run;
+    this.gmailSyncInFlightForceFull = wantsForceFull;
+    try {
+      return await run;
+    } finally {
+      if (this.gmailSyncInFlight === run) {
+        this.gmailSyncInFlight = null;
+        this.gmailSyncInFlightForceFull = false;
+      }
+    }
+  }
+
+  async syncGmailFolder(folder: string, selectedAccountId?: string): Promise<{ emails: EmailItem[]; meta: GmailSyncMeta }> {
+    if (this.hydrateInFlight && folder === 'inbox') {
+      await this.hydrateInFlight.catch(() => undefined);
+    }
+    const existing = await this.getEmails();
+    if (folder === 'snoozed' || folder === 'scheduled') {
+      return { emails: existing, meta: this.getGmailSyncMeta(selectedAccountId) };
+    }
+
+    const accountIds =
+      selectedAccountId && selectedAccountId !== 'all'
+        ? [normalizeAccountId(selectedAccountId)].filter(Boolean)
+        : getConnectedAccountIds();
+
+    if (accountIds.length === 0) {
+      return { emails: existing, meta: this.getGmailSyncMeta(selectedAccountId) };
+    }
+
+    const realExisting = existing.filter((e) => !e.isDemo);
+    const fetchedAll: EmailItem[] = [];
+    for (const accId of accountIds) {
+      const token = getWorkspaceAccessToken(accId);
+      if (!token || this.isGmailInBackoff(accId)) continue;
+      const st = this.getOrCreateAccountState(accId, this.resolveAccountEmail(accId));
+      const lastSynced = st.lastFolderSyncAt.get(folder) || 0;
+      const ttl = folder === 'inbox' ? GMAIL_INBOX_REUSE_TTL_MS : GMAIL_FOLDER_SYNC_TTL_MS;
+      if (Date.now() - lastSynced < ttl) continue;
+
+      try {
+        const cachedByThreadId = this.buildCachedByThreadMap(realExisting, accId);
+        const fetched = await fetchGmailFolderMessagesRemote(token, folder, 25, { cachedByThreadId });
+        const accEmail = st.accountEmail || this.resolveAccountEmail(accId);
+        for (const item of fetched) {
+          fetchedAll.push(this.tagEmailWithAccount(item, accId, accEmail));
+        }
+        const now = Date.now();
+        st.lastFolderSyncAt.set(folder, now);
+        st.lastSyncAt = now;
+        this.clearGmailQuotaBackoff(accId);
+      } catch (err) {
+        if (isGoogleApiQuotaError(err)) {
+          this.recordGmailQuotaBackoff(accId, err);
+        }
+      }
+    }
+
+    if (fetchedAll.length > 0) {
+      const merged = this.applySnoozeMetadata(deduplicateAndGroupEmailsByThread([...fetchedAll, ...realExisting]));
+      this.writeStoreLocalOnly('workspace_emails_v2', merged);
+      this.persistGmailSyncState();
+      return { emails: merged, meta: this.getGmailSyncMeta(selectedAccountId) };
+    }
+
+    return { emails: existing, meta: this.getGmailSyncMeta(selectedAccountId) };
+  }
+
+  async searchGmailRemote(query: string, selectedAccountId?: string): Promise<EmailItem[]> {
+    const trimmed = (query || '').trim();
+    if (!trimmed) return [];
+    const accountIds =
+      selectedAccountId && selectedAccountId !== 'all'
+        ? [normalizeAccountId(selectedAccountId)].filter(Boolean)
+        : getConnectedAccountIds();
+    if (accountIds.length === 0) return [];
+
+    const existing = (await this.getEmails()).filter((e) => !e.isDemo);
+    const collected: EmailItem[] = [];
+
+    for (const accId of accountIds) {
+      const token = getWorkspaceAccessToken(accId);
+      if (!token || this.isGmailInBackoff(accId)) continue;
+      const accEmail = this.resolveAccountEmail(accId);
+      const cachedByThreadId = this.buildCachedByThreadMap(existing, accId);
+      try {
+        const res = await searchGmailMessagesRemote(token, trimmed, 25, undefined, { cachedByThreadId });
+        for (const em of res.emails) {
+          collected.push(this.tagEmailWithAccount(em, accId, accEmail));
+        }
+      } catch (err) {
+        if (isGoogleApiQuotaError(err)) {
+          this.recordGmailQuotaBackoff(accId, err);
+        }
+      }
+    }
+
+    if (collected.length > 0) {
+      const merged = this.applySnoozeMetadata(deduplicateAndGroupEmailsByThread([...collected, ...existing]));
+      this.writeStoreLocalOnly('workspace_emails_v2', merged);
+    }
+    return this.applySnoozeMetadata(deduplicateAndGroupEmailsByThread(collected));
+  }
+
+  async importEmlFiles(
+    files: Array<{ name: string; content: string }>,
+    targetAccountId?: string,
+  ): Promise<{ importedCount: number; emails: EmailItem[] }> {
+    if (!files || files.length === 0) {
+      return { importedCount: 0, emails: await this.getEmails() };
+    }
+    const mailAccounts = loadStoredAccounts({ capability: 'mail' });
+    const normAcc =
+      targetAccountId && targetAccountId !== 'all'
+        ? normalizeAccountId(targetAccountId)
+        : normalizeAccountId(this.cloudUser?.email || mailAccounts[0]?.id || 'local');
+    const matchedAccount = mailAccounts.find((a) => a.id === normAcc);
+    const accEmail = normAcc === 'local' ? 'Modo local' : this.resolveAccountEmail(normAcc);
+    const parsed: EmailItem[] = [];
+
+    for (const f of files) {
+      if (!f.content?.trim()) continue;
+      const email = parseEmlContent(f.content, f.name, {
+        id: normAcc || 'local',
+        email: accEmail || undefined,
+        provider: matchedAccount?.provider || 'local',
+      });
+      parsed.push(email);
+    }
+
+    if (parsed.length === 0) {
+      return { importedCount: 0, emails: await this.getEmails() };
+    }
+
+    const existing = await this.getEmails();
+    const merged = this.applySnoozeMetadata(deduplicateAndGroupEmailsByThread([...parsed, ...existing]));
+    this.writeStoreLocalOnly('workspace_emails_v2', merged);
+    return { importedCount: parsed.length, emails: merged };
+  }
+
+  async markEmailReadSilent(email: EmailItem): Promise<EmailItem[]> {
+    const all = await this.getEmails();
+    const emailAcc = this.resolveEmailAccountId(email);
+    const targetIds = new Set([String(email.id), String(email.threadId || email.id)]);
+    const updated = all.map((e) => {
+      const eAcc = this.resolveEmailAccountId(e);
+      if (emailAcc && eAcc && eAcc !== emailAcc) return e;
+      if (!targetIds.has(String(e.id)) && !targetIds.has(String(e.threadId || ''))) return e;
+      const rawLabels = (e.rawLabelIds || []).filter((l) => l !== 'UNREAD');
+      return { ...e, read: true, rawLabelIds: rawLabels.length > 0 ? rawLabels : e.rawLabelIds };
+    });
+    this.writeStoreLocalOnly('workspace_emails_v2', updated);
+
+    const { accountId, token } = this.resolveAccountTokenStrict(emailAcc || undefined);
+    const st = accountId ? this.gmailAccountStates.get(accountId) : undefined;
+    if (!email.read && st?.folderCounts && typeof st.folderCounts.inboxUnread === 'number' && email.folder === 'inbox') {
+      st.folderCounts = {
+        ...st.folderCounts,
+        inboxUnread: Math.max(0, st.folderCounts.inboxUnread - 1),
+      };
+    }
+
+    const targetThreadIds = Array.from(
+      new Set(
+        (email.threadIds && email.threadIds.length > 0 ? email.threadIds : [email.threadId || email.id]).filter(
+          (tid) => this.isRemoteGoogleId(tid),
+        ),
+      ),
+    );
+    if (token && !email.read && !email.isDemo && targetThreadIds.length > 0) {
+      void mapWithConcurrency(targetThreadIds, 4, (tid) =>
+        modifyGmailThreadLabelsRemote(token, tid, { removeLabelIds: ['UNREAD'] }).catch(() =>
+          modifyGmailMessageLabelsRemote(token, email.id, { removeLabelIds: ['UNREAD'] }),
+        ),
+      )
+        .then(() => this.refreshGmailCountsBackground(accountId, token))
+        .catch(() => undefined);
+    }
+    return updated;
+  }
+
   async getEmails(): Promise<EmailItem[]> {
-    return Promise.resolve(this.readStore<EmailItem[]>('workspace_emails_v2', []));
+    const raw = this.readStore<EmailItem[]>('workspace_emails_v2', []);
+    if (raw.length > 0) {
+      return Promise.resolve(this.applySnoozeMetadata(deduplicateAndGroupEmailsByThread(raw)));
+    }
+    // Graceful offline / no-account degradation: never render an empty blank inbox when disconnected
+    const demoDismissed = this.readStore<boolean>(GMAIL_DEMO_DISMISSED_KEY, false);
+    if (getConnectedAccountIds().length === 0 && !demoDismissed) {
+      const demo = createDemoMailBundle();
+      return Promise.resolve(this.applySnoozeMetadata(deduplicateAndGroupEmailsByThread(demo.emails)));
+    }
+    return Promise.resolve([]);
   }
   async saveAllEmails(emails: EmailItem[]): Promise<boolean> {
-    this.writeStore('workspace_emails_v2', emails);
+    const deduped = deduplicateAndGroupEmailsByThread(emails);
+    if (deduped.length === 0) {
+      this.writeStoreLocalOnly(GMAIL_DEMO_DISMISSED_KEY, true);
+    }
+    this.writeStore('workspace_emails_v2', deduped);
     return Promise.resolve(true);
   }
   async getLabels(): Promise<MailLabel[]> {
-    return Promise.resolve(this.readStore<MailLabel[]>('workspace_labels_v2', []));
+    const raw = this.readStore<MailLabel[]>('workspace_labels_v2', []);
+    if (raw.length > 0) {
+      return Promise.resolve(sanitizeSidebarLabels(raw));
+    }
+    const rawEmails = this.readStore<EmailItem[]>('workspace_emails_v2', []);
+    const demoDismissed = this.readStore<boolean>(GMAIL_DEMO_DISMISSED_KEY, false);
+    if (rawEmails.length === 0 && getConnectedAccountIds().length === 0 && !demoDismissed) {
+      return Promise.resolve(sanitizeSidebarLabels(createDemoMailBundle().labels));
+    }
+    return Promise.resolve([]);
   }
   async saveLabels(labels: MailLabel[]): Promise<boolean> {
-    this.writeStore('workspace_labels_v2', labels);
+    this.writeStore('workspace_labels_v2', sanitizeSidebarLabels(labels));
     return Promise.resolve(true);
   }
-  async searchAll(query: string): Promise<SearchResults> {
-    if (!query || !query.trim()) return Promise.resolve({ emails: [], files: [], events: [] });
-    const q = query.trim().toLowerCase();
+  async searchAll(
+    query: string,
+    options?: { mailPageToken?: string; drivePageToken?: string },
+  ): Promise<SearchResults> {
+    const trimmed = (query || '').trim();
+    if (!trimmed) return Promise.resolve({ emails: [], files: [], events: [] });
+    const q = trimmed.toLowerCase();
+    const token = getWorkspaceAccessToken();
+
     const [allEmails, allFiles, allEvents] = await Promise.all([
       this.getEmails(),
       this.getAllDriveItems(),
       this.getAllEvents(),
     ]);
+
+    const localEmails = allEmails.filter(
+      (e) =>
+        (e.subject || '').toLowerCase().includes(q) ||
+        (e.preview || '').toLowerCase().includes(q) ||
+        (e.sender || '').toLowerCase().includes(q) ||
+        (e.accountEmail || '').toLowerCase().includes(q),
+    );
+    const localFiles = allFiles.filter(
+      (f) =>
+        !f.trashed &&
+        ((f.name || '').toLowerCase().includes(q) ||
+          (f.owner || '').toLowerCase().includes(q) ||
+          (f.description || '').toLowerCase().includes(q)),
+    );
+    const localEvents = allEvents.filter(
+      (ev) =>
+        (ev.title || '').toLowerCase().includes(q) ||
+        (ev.description || '').toLowerCase().includes(q) ||
+        (ev.location || '').toLowerCase().includes(q),
+    );
+
+    if (!token) {
+      return { emails: localEmails, files: localFiles, events: localEvents, source: 'local' };
+    }
+
+    const [remoteMail, remoteDrive, remoteEvents] = await Promise.allSettled([
+      searchGmailMessagesRemote(token, trimmed, 15, options?.mailPageToken),
+      searchDriveFilesRemote(token, trimmed, 20, options?.drivePageToken),
+      options?.mailPageToken || options?.drivePageToken
+        ? Promise.resolve([] as CalendarEvent[])
+        : searchCalendarEventsRemote(token, trimmed, 15),
+    ]);
+
+    const mergeById = <T extends { id: string }>(primary: T[], secondary: T[]): T[] => {
+      const map = new Map<string, T>();
+      for (const item of primary) map.set(String(item.id), item);
+      for (const item of secondary) {
+        if (!map.has(String(item.id))) map.set(String(item.id), item);
+      }
+      return Array.from(map.values());
+    };
+
+    const emails =
+      remoteMail.status === 'fulfilled'
+        ? options?.mailPageToken
+          ? remoteMail.value.emails
+          : mergeById(remoteMail.value.emails, localEmails)
+        : localEmails;
+    const files =
+      remoteDrive.status === 'fulfilled'
+        ? options?.drivePageToken
+          ? remoteDrive.value.files
+          : mergeById(remoteDrive.value.files, localFiles)
+        : localFiles;
+    const events =
+      remoteEvents.status === 'fulfilled'
+        ? mergeById(remoteEvents.value, localEvents)
+        : localEvents;
+
     return {
-      emails: allEmails.filter(
-        (e) =>
-          (e.subject || '').toLowerCase().includes(q) ||
-          (e.preview || '').toLowerCase().includes(q) ||
-          (e.sender || '').toLowerCase().includes(q),
-      ),
-      files: allFiles.filter(
-        (f) =>
-          !f.trashed &&
-          ((f.name || '').toLowerCase().includes(q) ||
-            (f.owner || '').toLowerCase().includes(q) ||
-            (f.description || '').toLowerCase().includes(q)),
-      ),
-      events: allEvents.filter(
-        (ev) =>
-          (ev.title || '').toLowerCase().includes(q) ||
-          (ev.description || '').toLowerCase().includes(q) ||
-          (ev.location || '').toLowerCase().includes(q),
-      ),
+      emails,
+      files,
+      events,
+      nextMailPageToken: remoteMail.status === 'fulfilled' ? remoteMail.value.nextPageToken : undefined,
+      nextDrivePageToken: remoteDrive.status === 'fulfilled' ? remoteDrive.value.nextPageToken : undefined,
+      source: 'remote',
     };
   }
   async getEmailsPaged(start: number, limit: number, folder: string, query = ''): Promise<EmailItem[]> {
@@ -833,75 +3363,561 @@ class GASBridge {
     });
     return Promise.resolve(filtered.slice(start, start + limit));
   }
-  async createLabel(name: string, colorClass = 'text-blue-400'): Promise<MailLabel> {
+  async createLabel(name: string, colorClass = 'text-blue-400', accountId?: string): Promise<MailLabel> {
     const labels = await this.getLabels();
-    const newLabel: MailLabel = { id: `label_${Date.now()}`, name: name.trim(), colorClass };
+    const resolved = this.resolveAccountTokenStrict(accountId && accountId !== 'all' ? accountId : undefined);
+    let newLabel: MailLabel = {
+      id: `label_${Date.now()}`,
+      name: name.trim(),
+      colorClass,
+      accountId: resolved.accountId || undefined,
+    };
+    if (resolved.token) {
+      const ok = await confirmWorkspaceAction({
+        title: 'Criar marcador no Gmail?',
+        description: `O marcador "${name.trim()}" será criado na conta ${resolved.accountEmail || 'Google'}.`,
+        confirmLabel: 'Criar marcador',
+      });
+      if (ok) {
+        const remote = await createGmailLabelRemote(resolved.token, name.trim(), colorClass);
+        newLabel = { ...remote, colorClass, accountId: resolved.accountId || undefined };
+      }
+    }
     this.writeStore('workspace_labels_v2', [...labels, newLabel]);
     return Promise.resolve(newLabel);
   }
-  async batchManageEmails(ids: Array<number | string>, action: string): Promise<boolean> {
-    const idSet = new Set(ids.map(String));
-    const all = await this.getEmails();
-    const token = getWorkspaceAccessToken();
-    if (token && (action === 'trash' || action === 'delete_forever')) {
+  async deleteLabel(labelId: string): Promise<boolean> {
+    const labels = await this.getLabels();
+    const target = labels.find((l) => l.id === labelId);
+    const resolved = this.resolveAccountTokenStrict(target?.accountId);
+    if (resolved.token && !labelId.startsWith('label_')) {
       const ok = await confirmWorkspaceAction({
-        title: `Mover ${ids.length} e-mail(s) no Gmail?`,
-        description: `Essa ação enviará ${ids.length} mensagem(ns) para a lixeira da sua conta Gmail.`,
-        confirmLabel: 'Confirmar no Gmail',
+        title: 'Excluir marcador no Gmail?',
+        description: `O marcador "${target?.name || labelId}" será excluído da conta ${resolved.accountEmail || 'Google'}.`,
+        confirmLabel: 'Excluir marcador',
         danger: true,
       });
       if (!ok) return false;
-      await Promise.allSettled(
-        ids.map((id) => trashGmailMessageRemote(token, String(id))),
-      );
+      await deleteGmailLabelRemote(resolved.token, labelId);
     }
-    const updated = all
-      .filter((e) => !(action === 'delete_forever' && idSet.has(String(e.id))))
-      .map((e) => {
-        if (!idSet.has(String(e.id))) return e;
-        if (action === 'archive') return { ...e, folder: 'all' };
-        if (action === 'trash') return { ...e, folder: 'trash' };
-        if (action === 'spam') return { ...e, folder: 'spam' };
-        if (action === 'restore') return { ...e, folder: 'inbox' };
-        if (action === 'read') return { ...e, read: true };
-        if (action === 'unread') return { ...e, read: false };
-        return e;
+    this.writeStore(
+      'workspace_labels_v2',
+      labels.filter((l) => l.id !== labelId),
+    );
+    return true;
+  }
+  async getMailVacationSettings(accountId?: string): Promise<GmailVacationSettings> {
+    const resolved = this.resolveAccountTokenStrict(accountId && accountId !== 'all' ? accountId : undefined);
+    if (resolved.token) {
+      try {
+        const remote = await fetchGmailVacationRemote(resolved.token);
+        this.writeStoreLocalOnly('workspace_mail_vacation_v1', remote);
+        return remote;
+      } catch {
+        // fallback to cached
+      }
+    }
+    return this.readStore<GmailVacationSettings>('workspace_mail_vacation_v1', {
+      enableAutoReply: false,
+      responseSubject: '',
+      responseBodyPlainText: '',
+    });
+  }
+  async saveMailVacationSettings(settings: GmailVacationSettings, accountId?: string): Promise<boolean> {
+    const resolved = this.resolveAccountTokenStrict(accountId && accountId !== 'all' ? accountId : undefined);
+    if (resolved.token) {
+      const ok = await confirmWorkspaceAction({
+        title: 'Atualizar resposta automática de férias no Gmail?',
+        description: settings.enableAutoReply
+          ? `A resposta automática ("${settings.responseSubject || 'Ausente'}") será ativada na conta ${resolved.accountEmail || 'Google'}.`
+          : `A resposta automática de férias será desativada na conta ${resolved.accountEmail || 'Google'}.`,
+        confirmLabel: 'Salvar no Gmail',
       });
+      if (!ok) return false;
+      await updateGmailVacationRemote(resolved.token, settings);
+    }
+    this.writeStore('workspace_mail_vacation_v1', settings);
+    return true;
+  }
+  async getMailAutoFilters(accountId?: string): Promise<MailAutoFilterRule[]> {
+    const cached = this.readStore<MailAutoFilterRule[]>('workspace_mail_rules_v1', []);
+    const resolved = this.resolveAccountTokenStrict(accountId && accountId !== 'all' ? accountId : undefined);
+    if (resolved.token) {
+      try {
+        const remote = await fetchGmailFiltersRemote(resolved.token);
+        if (remote.length > 0) {
+          const localOnly = cached.filter((r) => r.id.startsWith('rule_'));
+          const merged = [...remote, ...localOnly];
+          this.writeStoreLocalOnly('workspace_mail_rules_v1', merged);
+          return merged;
+        }
+      } catch {
+        // fallback to cached rules
+      }
+    }
+    return cached;
+  }
+  async createMailAutoFilter(rule: Omit<MailAutoFilterRule, 'id'>, accountId?: string): Promise<MailAutoFilterRule | null> {
+    const existing = this.readStore<MailAutoFilterRule[]>('workspace_mail_rules_v1', []);
+    const resolved = this.resolveAccountTokenStrict(accountId && accountId !== 'all' ? accountId : undefined);
+    let created: MailAutoFilterRule = { ...rule, id: `rule_${Date.now()}` };
+    if (resolved.token) {
+      const ok = await confirmWorkspaceAction({
+        title: 'Criar filtro automático no Gmail?',
+        description: `O filtro para "${rule.from || rule.to || rule.subject || rule.hasWords || 'mensagens com anexo'}" será criado na conta ${resolved.accountEmail || 'Google'}.`,
+        confirmLabel: 'Criar filtro',
+      });
+      if (!ok) return null;
+      created = await createGmailFilterRemote(resolved.token, rule);
+    }
+    this.writeStore('workspace_mail_rules_v1', [created, ...existing]);
+    return created;
+  }
+  async saveAttachmentToDrive(
+    attachment: { name: string; mimeType?: string; size?: string; data?: string },
+    sourceEmail?: { subject?: string; sender?: string },
+  ): Promise<{ success: boolean; item: EnrichedDriveItem }> {
+    const ext = (attachment.name.split('.').pop() || '').toLowerCase();
+    const mime = (attachment.mimeType || '').toLowerCase();
+    const fileType: 'doc' | 'sheet' | 'slide' | 'pdf' | 'image' =
+      mime.includes('spreadsheet') || ['csv', 'xlsx', 'xls'].includes(ext)
+        ? 'sheet'
+        : mime.includes('presentation') || ['ppt', 'pptx'].includes(ext)
+        ? 'slide'
+        : mime.includes('pdf') || ext === 'pdf'
+        ? 'pdf'
+        : mime.startsWith('image/') || ['png', 'jpg', 'jpeg', 'webp', 'gif'].includes(ext)
+        ? 'image'
+        : 'doc';
+
+    const safeName = (attachment.name || 'anexo-email').trim();
+    if (fileType === 'doc' || fileType === 'sheet' || fileType === 'slide') {
+      const created = await this.createDriveDocument(fileType, safeName);
+      if (attachment.data && fileType === 'doc') {
+        try {
+          const decoded =
+            typeof atob === 'function' ? atob(attachment.data) : Buffer.from(attachment.data, 'base64').toString('utf-8');
+          this.writeStore(
+            `workspace_doc_content_${created.id}`,
+            `<p><strong>Anexo salvo do Gmail</strong>${sourceEmail?.subject ? ` — ${escapeHtml(sourceEmail.subject)}` : ''}</p><pre>${escapeHtml(decoded.slice(0, 20_000))}</pre>`,
+          );
+        } catch {
+          // binary attachment metadata saved
+        }
+      }
+      return { success: true, item: created };
+    }
+
+    const all = await this.getAllDriveItems();
+    const actor = this.cloudUser?.name || 'Você';
+    let item: EnrichedDriveItem = {
+      id: `up_${Date.now()}`,
+      name: safeName,
+      type: fileType,
+      owner: 'eu',
+      date: 'Salvo agora',
+      modifiedIso: new Date().toISOString(),
+      size: attachment.size || '128 KB',
+      sizeBytes: 131072,
+      isStarred: false,
+      webViewLink: '#',
+      versions: [{ id: `v_${Date.now()}`, date: 'Agora mesmo', author: actor, size: attachment.size || '128 KB' }],
+      activityLog: [
+        {
+          id: `act_${Date.now()}`,
+          actor,
+          action: `Salvou anexo do Gmail${sourceEmail?.subject ? ` (${sourceEmail.subject})` : ''}`,
+          timestamp: 'Agora',
+        },
+      ],
+    };
+
+    const token = getWorkspaceAccessToken();
+    if (token && attachment.data) {
+      const ok = await confirmWorkspaceAction({
+        title: 'Salvar anexo no Google Drive?',
+        description: `O anexo "${safeName}" será enviado para o seu Google Drive.`,
+        confirmLabel: 'Salvar no Drive',
+      });
+      if (ok) {
+        const remote = await uploadDriveFileMultipartRemote(token, {
+          name: safeName,
+          mimeType: attachment.mimeType || (fileType === 'pdf' ? 'application/pdf' : 'image/png'),
+          base64Data: attachment.data,
+        });
+        item = { ...item, ...remote };
+      }
+    }
+
+    this.writeStore('workspace_drive_items_v2', [item, ...all]);
+    return { success: true, item };
+  }
+  async deleteMailAutoFilter(filterId: string, accountId?: string): Promise<boolean> {
+    const existing = this.readStore<MailAutoFilterRule[]>('workspace_mail_rules_v1', []);
+    const resolved = this.resolveAccountTokenStrict(accountId && accountId !== 'all' ? accountId : undefined);
+    if (resolved.token && !filterId.startsWith('rule_')) {
+      const ok = await confirmWorkspaceAction({
+        title: 'Remover filtro do Gmail?',
+        description: `Essa regra automática será removida permanentemente da conta ${resolved.accountEmail || 'Google'}.`,
+        confirmLabel: 'Remover filtro',
+        danger: true,
+      });
+      if (!ok) return false;
+      await deleteGmailFilterRemote(resolved.token, filterId);
+    }
+    this.writeStore(
+      'workspace_mail_rules_v1',
+      existing.filter((r) => r.id !== filterId),
+    );
+    return true;
+  }
+  private isRemoteGoogleId(id: string): boolean {
+    const clean = String(id || '').trim();
+    if (clean.length < 6) return false;
+    return !/^(fld_|doc_|sheet_|slide_|up_|drv_|f\d|em_|draft_|ev_|tk_|note_|local_|demo_|eml_)/.test(clean);
+  }
+  isRemoteDriveFile(id: string): boolean {
+    return Boolean(getWorkspaceAccessToken()) && this.isRemoteGoogleId(id);
+  }
+  async batchManageEmails(
+    ids: Array<number | string>,
+    action: string,
+    payload?: string,
+  ): Promise<boolean> {
+    const idSet = new Set(ids.map(String));
+    const all = await this.getEmails();
+    const matchedItems = all.filter(
+      (e) =>
+        idSet.has(String(e.id)) ||
+        (e.threadId ? idSet.has(String(e.threadId)) : false),
+    );
+    const mutation = mapBatchEmailActionToGmailMutation(action, payload);
+
+    // Group remote mutations STRICTLY by owning account so actions NEVER cross accounts!
+    if (mutation.kind !== 'noop') {
+      const remoteGroups = new Map<string, { accountId: string; accountEmail: string; token: string; threadIds: Set<string> }>();
+      for (const item of matchedItems) {
+        if (item.isDemo) continue;
+        const itemAcc = this.resolveEmailAccountId(item);
+        const resolved = this.resolveAccountTokenStrict(itemAcc || undefined);
+        if (!resolved.token) continue;
+        const tids = (item.threadIds && item.threadIds.length > 0 ? item.threadIds : [item.threadId || item.id]).filter(
+          (tid) => this.isRemoteGoogleId(tid),
+        );
+        if (tids.length === 0) continue;
+        const groupKey = resolved.accountId || 'primary';
+        const existingGroup = remoteGroups.get(groupKey) || {
+          accountId: resolved.accountId,
+          accountEmail: resolved.accountEmail,
+          token: resolved.token,
+          threadIds: new Set<string>(),
+        };
+        for (const tid of tids) existingGroup.threadIds.add(tid);
+        remoteGroups.set(groupKey, existingGroup);
+      }
+
+      if (remoteGroups.size > 0) {
+        const totalThreads = Array.from(remoteGroups.values()).reduce((sum, g) => sum + g.threadIds.size, 0);
+        const accountNames = Array.from(remoteGroups.values())
+          .map((g) => g.accountEmail || g.accountId)
+          .filter(Boolean)
+          .join(', ');
+        const accountSuffix = accountNames ? ` (Conta: ${accountNames})` : '';
+
+        const actionMeta: Record<string, { title: string; desc: string; danger?: boolean }> = {
+          trash: {
+            title: `Mover ${totalThreads} conversa(s) para a lixeira do Gmail?`,
+            desc: `Essa ação enviará ${totalThreads} conversa(s) para a lixeira.${accountSuffix}`,
+            danger: true,
+          },
+          delete_forever: {
+            title: `Remover ${totalThreads} conversa(s) no Gmail?`,
+            desc: `Essa ação enviará ${totalThreads} conversa(s) para a lixeira.${accountSuffix}`,
+            danger: true,
+          },
+          archive: {
+            title: `Arquivar ${totalThreads} conversa(s) no Gmail?`,
+            desc: `Remove da Caixa de Entrada mantendo em Todos os e-mails.${accountSuffix}`,
+          },
+          spam: {
+            title: `Denunciar ${totalThreads} conversa(s) como spam no Gmail?`,
+            desc: `Move a(s) conversa(s) para a pasta Spam.${accountSuffix}`,
+            danger: true,
+          },
+          restore: {
+            title: `Restaurar ${totalThreads} conversa(s) para a Entrada do Gmail?`,
+            desc: `Retira da Lixeira/Spam e devolve para a Caixa de Entrada.${accountSuffix}`,
+          },
+          read: {
+            title: `Marcar ${totalThreads} conversa(s) como lida(s) no Gmail?`,
+            desc: `Atualiza o status de leitura diretamente no Gmail.${accountSuffix}`,
+          },
+          unread: {
+            title: `Marcar ${totalThreads} conversa(s) como não lida(s) no Gmail?`,
+            desc: `Atualiza o status de leitura diretamente no Gmail.${accountSuffix}`,
+          },
+          star: {
+            title: `Adicionar estrela no Gmail?`,
+            desc: `Marca ${totalThreads} conversa(s) com estrela.${accountSuffix}`,
+          },
+          unstar: {
+            title: `Remover estrela no Gmail?`,
+            desc: `Remove a estrela de ${totalThreads} conversa(s).${accountSuffix}`,
+          },
+          important: {
+            title: `Marcar como importante no Gmail?`,
+            desc: `Adiciona o marcador Importante em ${totalThreads} conversa(s).${accountSuffix}`,
+          },
+          unimportant: {
+            title: `Remover marcador Importante no Gmail?`,
+            desc: `Remove o marcador Importante de ${totalThreads} conversa(s).${accountSuffix}`,
+          },
+          add_label: {
+            title: `Aplicar marcador no Gmail?`,
+            desc: `Adiciona o marcador selecionado em ${totalThreads} conversa(s).${accountSuffix}`,
+          },
+          remove_label: {
+            title: `Remover marcador no Gmail?`,
+            desc: `Remove o marcador selecionado de ${totalThreads} conversa(s).${accountSuffix}`,
+          },
+        };
+        const meta = actionMeta[action] || {
+          title: `Atualizar ${totalThreads} conversa(s) no Gmail?`,
+          desc: `Essa alteração será sincronizada diretamente com o Gmail.${accountSuffix}`,
+        };
+        const ok = await confirmWorkspaceAction({
+          title: meta.title,
+          description: meta.desc,
+          confirmLabel: 'Confirmar no Gmail',
+          danger: meta.danger,
+        });
+        if (!ok) return false;
+
+        for (const group of remoteGroups.values()) {
+          const tids = Array.from(group.threadIds);
+          await mapWithConcurrency(tids, 5, async (threadId) => {
+            if (mutation.kind === 'trash') {
+              await trashGmailThreadRemote(group.token, threadId).catch(() =>
+                trashGmailMessageRemote(group.token, threadId),
+              );
+            } else if (mutation.kind === 'untrash') {
+              await untrashGmailThreadRemote(group.token, threadId).catch(() =>
+                untrashGmailMessageRemote(group.token, threadId).catch(() => undefined),
+              );
+              await modifyGmailThreadLabelsRemote(group.token, threadId, {
+                addLabelIds: mutation.addLabelIds,
+                removeLabelIds: mutation.removeLabelIds,
+              }).catch(() =>
+                modifyGmailMessageLabelsRemote(group.token, threadId, {
+                  addLabelIds: mutation.addLabelIds,
+                  removeLabelIds: mutation.removeLabelIds,
+                }),
+              );
+            } else if (mutation.kind === 'modify') {
+              await modifyGmailThreadLabelsRemote(group.token, threadId, {
+                addLabelIds: mutation.addLabelIds,
+                removeLabelIds: mutation.removeLabelIds,
+              }).catch(() =>
+                modifyGmailMessageLabelsRemote(group.token, threadId, {
+                  addLabelIds: mutation.addLabelIds,
+                  removeLabelIds: mutation.removeLabelIds,
+                }),
+              );
+            }
+          });
+          void this.refreshGmailCountsBackground(group.accountId, group.token);
+        }
+      }
+    }
+
+    if (['restore', 'trash', 'delete_forever', 'spam', 'archive'].includes(action)) {
+      const snoozeMap = this.readSnoozeMap();
+      let dirty = false;
+      for (const item of matchedItems) {
+        const k1 = item.threadId || item.id;
+        if (snoozeMap[k1]) {
+          delete snoozeMap[k1];
+          dirty = true;
+        }
+        if (snoozeMap[item.id]) {
+          delete snoozeMap[item.id];
+          dirty = true;
+        }
+      }
+      if (dirty) this.writeSnoozeMap(snoozeMap);
+    }
+
+    const structuredPayload =
+      action === 'add_label' || action === 'remove_label'
+        ? payload
+          ? { labelId: payload }
+          : undefined
+        : action === 'snooze'
+        ? payload
+          ? { snoozedUntil: payload }
+          : undefined
+        : undefined;
+
+    const updated = applyBatchEmailAction(
+      all,
+      ids.map(String),
+      action as Parameters<typeof applyBatchEmailAction>[2],
+      structuredPayload,
+    );
+    if (updated.length === 0) {
+      this.writeStoreLocalOnly(GMAIL_DEMO_DISMISSED_KEY, true);
+    }
     this.writeStore('workspace_emails_v2', updated);
     return Promise.resolve(true);
   }
   async snoozeEmail(id: number | string, until: string): Promise<boolean> {
     const all = await this.getEmails();
-    const labelMap: Record<string, string> = {
-      today: 'Hoje, 18:00',
-      tomorrow: 'Amanhã, 08:00',
-      nextWeek: 'Seg, 08:00',
-    };
-    const updated = all.map((e) =>
-      String(e.id) === String(id) ? { ...e, folder: 'snoozed', snoozedUntil: labelMap[until] || until } : e,
-    );
+    const target = all.find((e) => String(e.id) === String(id) || String(e.threadId) === String(id));
+    const schedule = this.computeSnoozeSchedule(until);
+    const emailAcc = this.resolveEmailAccountId(target);
+    const resolved = this.resolveAccountTokenStrict(emailAcc || undefined);
+    const threadId = target?.threadId || String(id);
+
+    if (resolved.token && !target?.isDemo && this.isRemoteGoogleId(threadId)) {
+      const ok = await confirmWorkspaceAction({
+        title: 'Adiar conversa no Gmail?',
+        description: `A conversa sairá da Entrada da conta ${resolved.accountEmail || 'Google'} agora e voltará automaticamente em "${schedule.untilLabel}".`,
+        confirmLabel: 'Adiar conversa',
+      });
+      if (!ok) return false;
+      await modifyGmailThreadLabelsRemote(resolved.token, threadId, { removeLabelIds: ['INBOX'] }).catch(() =>
+        modifyGmailMessageLabelsRemote(resolved.token!, target?.id || threadId, { removeLabelIds: ['INBOX'] }),
+      );
+      void this.refreshGmailCountsBackground(resolved.accountId, resolved.token);
+    }
+
+    const snoozeMap = this.readSnoozeMap();
+    snoozeMap[threadId] = schedule;
+    this.writeSnoozeMap(snoozeMap);
+
+    const updated = all.map((e) => {
+      if (String(e.id) !== String(id) && String(e.threadId) !== String(id)) return e;
+      return {
+        ...e,
+        folder: 'snoozed',
+        snoozedUntil: schedule.untilLabel,
+        snoozedUntilMs: schedule.untilMs,
+        rawLabelIds: (e.rawLabelIds || []).filter((l) => l !== 'INBOX'),
+      };
+    });
     this.writeStore('workspace_emails_v2', updated);
     return Promise.resolve(true);
+  }
+  async unsnoozeEmail(id: number | string): Promise<boolean> {
+    const all = await this.getEmails();
+    const target = all.find((e) => String(e.id) === String(id) || String(e.threadId) === String(id));
+    const threadId = target?.threadId || String(id);
+    const emailAcc = this.resolveEmailAccountId(target);
+    const resolved = this.resolveAccountTokenStrict(emailAcc || undefined);
+
+    if (resolved.token && !target?.isDemo && this.isRemoteGoogleId(threadId)) {
+      await modifyGmailThreadLabelsRemote(resolved.token, threadId, { addLabelIds: ['INBOX'] }).catch(() =>
+        modifyGmailMessageLabelsRemote(resolved.token!, target?.id || threadId, { addLabelIds: ['INBOX'] }),
+      );
+      void this.refreshGmailCountsBackground(resolved.accountId, resolved.token);
+    }
+
+    const snoozeMap = this.readSnoozeMap();
+    delete snoozeMap[threadId];
+    if (target?.id) delete snoozeMap[target.id];
+    this.writeSnoozeMap(snoozeMap);
+
+    const updated = all.map((e) => {
+      if (String(e.id) !== String(id) && String(e.threadId) !== String(id)) return e;
+      const nextRaw = Array.from(new Set([...(e.rawLabelIds || []), 'INBOX']));
+      return {
+        ...e,
+        folder: 'inbox',
+        snoozedUntil: undefined,
+        snoozedUntilMs: undefined,
+        rawLabelIds: nextRaw,
+      };
+    });
+    this.writeStore('workspace_emails_v2', updated);
+    return true;
+  }
+  async discardDraft(email: EmailItem): Promise<boolean> {
+    const emailAcc = this.resolveEmailAccountId(email);
+    const resolved = this.resolveAccountTokenStrict(emailAcc || undefined);
+    const remoteDraftId = email.draftId && this.isRemoteGoogleId(email.draftId) ? email.draftId : '';
+    const threadId = email.threadId || email.id;
+
+    if (resolved.token && !email.isDemo && (remoteDraftId || this.isRemoteGoogleId(threadId))) {
+      const ok = await confirmWorkspaceAction({
+        title: 'Descartar rascunho no Gmail?',
+        description: `O rascunho "${email.subject || '(Sem assunto)'}" será removido da conta ${resolved.accountEmail || 'Google'}.`,
+        confirmLabel: 'Descartar rascunho',
+        danger: true,
+      });
+      if (!ok) return false;
+      if (remoteDraftId) {
+        await deleteGmailDraftRemote(resolved.token, remoteDraftId).catch(() =>
+          trashGmailThreadRemote(resolved.token!, threadId).catch(() => undefined),
+        );
+      } else {
+        await trashGmailThreadRemote(resolved.token, threadId).catch(() => undefined);
+      }
+      void this.refreshGmailCountsBackground(resolved.accountId, resolved.token);
+    }
+
+    const all = await this.getEmails();
+    const next = all.filter(
+      (e) => String(e.id) !== String(email.id) && (!email.draftId || e.draftId !== email.draftId),
+    );
+    this.writeStore('workspace_emails_v2', next);
+    return true;
   }
   async sendEmail(
     to: string,
     subject: string,
     body: string,
     attachments: EmailAttachment[] = [],
-    meta?: { cc?: string; bcc?: string; draftId?: string },
-  ): Promise<{ success: boolean; email: EmailItem }> {
+    meta?: {
+      cc?: string;
+      bcc?: string;
+      draftId?: string;
+      threadId?: string;
+      inReplyTo?: string;
+      references?: string;
+      accountId?: string;
+    },
+  ): Promise<{ success: boolean; email: EmailItem; queued?: boolean }> {
     const all = await this.getEmails();
-    const cleaned = meta?.draftId ? all.filter((e) => String(e.id) !== String(meta.draftId)) : all;
-    const plainPreview = body.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120);
-    const nowTime = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
-    const senderName = this.cloudUser?.name || 'Você';
-    const senderEmail = this.cloudUser?.email || '';
-    let sentId = `em_${Date.now()}`;
-    const token = getWorkspaceAccessToken();
-    if (token) {
+    const cleaned = meta?.draftId
+      ? all.filter((e) => String(e.id) !== String(meta.draftId) && e.draftId !== meta.draftId)
+      : all;
+    const nowMs = Date.now();
+    const plainPreview = cleanEmailSnippet('', body, '');
+    const nowTime = formatEmailDateTime(nowMs);
+    const nowFull = formatEmailFullDateTime(nowMs);
+
+    const existingThread = meta?.threadId
+      ? cleaned.find((e) => e.threadId === meta.threadId || e.id === meta.threadId)
+      : undefined;
+    const requestedAccId =
+      (meta?.accountId && meta.accountId !== 'all' ? normalizeAccountId(meta.accountId) : '') ||
+      this.resolveEmailAccountId(existingThread);
+    const resolved = this.resolveAccountTokenStrict(requestedAccId || undefined);
+
+    const accountRecord = loadStoredAccounts().find((a) => a.id === resolved.accountId);
+    const senderName = accountRecord?.name || this.cloudUser?.name || 'Você';
+    const senderEmail = resolved.accountEmail || this.cloudUser?.email || '';
+    const targetAccountId = resolved.accountId || 'local';
+
+    let sentId = `em_${nowMs}`;
+    let sentThreadId = meta?.threadId || `t_${nowMs}`;
+    let queuedForSend = false;
+    let clientQueueId: string | undefined;
+
+    if (resolved.token) {
       const ok = await confirmWorkspaceAction({
         title: 'Enviar e-mail real pelo Gmail?',
-        description: `Deseja enviar "${subject || '(Sem assunto)'}" para ${to} usando sua conta Gmail?`,
+        description: `Enviar "${subject || '(Sem assunto)'}" para ${to} usando a conta ${senderEmail || 'Google'}?`,
         confirmLabel: 'Enviar agora',
       });
       if (!ok) {
@@ -912,67 +3928,145 @@ class GASBridge {
             sender: senderName,
             senderInit: senderName.slice(0, 2).toUpperCase(),
             senderEmail,
+            accountId: targetAccountId,
+            accountEmail: senderEmail,
             to,
             subject: subject || '(Sem assunto)',
             preview: plainPreview,
             body,
             time: nowTime,
+            timestampMs: nowMs,
             folder: 'drafts',
             read: true,
           },
         };
       }
-      const remoteSent = await sendGmailMessageRemote(token, {
+      const remoteSent = await sendGmailMessageRemote(resolved.token, {
         to,
         subject: subject || '(Sem assunto)',
         body,
         cc: meta?.cc,
         bcc: meta?.bcc,
+        threadId: meta?.threadId && this.isRemoteGoogleId(meta.threadId) ? meta.threadId : undefined,
+        inReplyTo: meta?.inReplyTo,
+        references: meta?.references,
+        attachments,
       });
       sentId = remoteSent.id || sentId;
+      sentThreadId = remoteSent.threadId || sentThreadId;
+      if (meta?.draftId && this.isRemoteGoogleId(meta.draftId)) {
+        await deleteGmailDraftRemote(resolved.token, meta.draftId).catch(() => undefined);
+      }
+      void this.refreshGmailCountsBackground(resolved.accountId, resolved.token);
+    } else {
+      // Offline / disconnected graceful degradation: queue outgoing email for automatic send on reconnect
+      queuedForSend = true;
+      clientQueueId = `q_${nowMs}_${Math.random().toString(36).slice(2, 7)}`;
+      const currentOutbox = this.readPendingOutbox();
+      this.writePendingOutbox([
+        ...currentOutbox,
+        {
+          clientQueueId,
+          accountId: targetAccountId,
+          accountEmail: senderEmail,
+          to,
+          subject: subject || '(Sem assunto)',
+          body,
+          attachments,
+          cc: meta?.cc,
+          bcc: meta?.bcc,
+          draftId: meta?.draftId,
+          threadId: meta?.threadId,
+          inReplyTo: meta?.inReplyTo,
+          references: meta?.references,
+          localEmailId: sentId,
+          createdAt: nowMs,
+        },
+      ]);
     }
-    const sentItem: EmailItem = {
+
+    const newThreadMsg: EmailThreadMessage = {
       id: sentId,
-      threadId: `t_${Date.now()}`,
-      sender: senderName,
-      senderInit: senderName[0]?.toUpperCase() || 'C',
-      senderEmail,
+      threadId: sentThreadId,
+      from: senderName,
+      fromEmail: senderEmail,
+      senderInit: senderName[0]?.toUpperCase() || 'V',
       to,
       cc: meta?.cc?.trim() || undefined,
-      bcc: meta?.bcc?.trim() || undefined,
-      subject: subject || '(Sem assunto)',
-      preview: plainPreview || 'Mensagem enviada',
+      date: nowFull,
+      timestampMs: nowMs,
       body,
-      time: nowTime,
-      color: 'bg-blue-600',
-      folder: 'sent',
-      category: 'primary',
-      read: true,
-      isStarred: false,
-      isImportant: false,
-      hasAttachment: attachments.length > 0,
+      plainBody: plainPreview,
       attachments: attachments.map((a, idx) => ({
-        id: `att_${Date.now()}_${idx}`,
+        id: `att_${nowMs}_${idx}`,
+        messageId: sentId,
         name: a.name,
         size: `${Math.max(1, Math.round((a.data?.length || 1024) / 1024))} KB`,
         mimeType: a.mimeType,
         data: a.data,
       })),
-      messages: [
-        {
-          id: `msg_${Date.now()}`,
-          from: senderName,
-          fromEmail: senderEmail,
-          senderInit: senderName[0]?.toUpperCase() || 'C',
+      labelIds: ['SENT'],
+    };
+
+    const sentItem: EmailItem = existingThread
+      ? {
+          ...existingThread,
+          id: sentId,
+          threadId: sentThreadId,
+          accountId: targetAccountId,
+          accountEmail: senderEmail || existingThread.accountEmail,
+          messageIds: Array.from(new Set([...(existingThread.messageIds || [existingThread.id]), sentId])),
+          messageCount: (existingThread.messages?.length || 1) + 1,
+          preview: plainPreview || (queuedForSend ? 'Na fila para envio' : 'Mensagem enviada'),
+          body,
+          time: nowTime,
+          timestampMs: nowMs,
+          dateIso: new Date(nowMs).toISOString(),
+          read: true,
+          queuedForSend,
+          localPendingSync: queuedForSend,
+          clientQueueId,
+          hasAttachment: Boolean(existingThread.hasAttachment || attachments.length > 0),
+          rawLabelIds: Array.from(new Set([...(existingThread.rawLabelIds || []), 'SENT'])),
+          messages: [...(existingThread.messages || []), newThreadMsg],
+        }
+      : {
+          id: sentId,
+          threadId: sentThreadId,
+          accountId: targetAccountId,
+          accountEmail: senderEmail || undefined,
+          messageIds: [sentId],
+          messageCount: 1,
+          sender: senderName,
+          senderInit: senderName[0]?.toUpperCase() || 'V',
+          senderEmail,
           to,
           cc: meta?.cc?.trim() || undefined,
-          date: `Hoje às ${nowTime}`,
+          bcc: meta?.bcc?.trim() || undefined,
+          subject: subject || '(Sem assunto)',
+          preview: plainPreview || (queuedForSend ? 'Na fila para envio' : 'Mensagem enviada'),
           body,
-        },
-      ],
-    };
-    this.writeStore('workspace_emails_v2', [sentItem, ...cleaned]);
-    return Promise.resolve({ success: true, email: sentItem });
+          time: nowTime,
+          timestampMs: nowMs,
+          dateIso: new Date(nowMs).toISOString(),
+          color: 'bg-blue-600',
+          folder: 'sent',
+          category: 'primary',
+          read: true,
+          isStarred: false,
+          isImportant: false,
+          queuedForSend,
+          localPendingSync: queuedForSend,
+          clientQueueId,
+          hasAttachment: attachments.length > 0,
+          attachments: newThreadMsg.attachments,
+          rawLabelIds: ['SENT'],
+          messages: [newThreadMsg],
+        };
+
+    const merged = deduplicateAndGroupEmailsByThread([sentItem, ...cleaned]);
+    this.writeStore('workspace_emails_v2', merged);
+    return Promise.resolve({ success: true, email: sentItem, queued: queuedForSend });
   }
   async scheduleSend(
     to: string,
@@ -980,7 +4074,7 @@ class GASBridge {
     body: string,
     time: string,
     attachments: EmailAttachment[] = [],
-    meta?: { cc?: string; bcc?: string; draftId?: string },
+    meta?: { cc?: string; bcc?: string; draftId?: string; accountId?: string },
   ): Promise<{ success: boolean; email: EmailItem }> {
     const all = await this.getEmails();
     const cleaned = meta?.draftId ? all.filter((e) => String(e.id) !== String(meta.draftId)) : all;
@@ -989,13 +4083,28 @@ class GASBridge {
       afternoon: 'Amanhã, 13:00',
       monday: 'Segunda-feira, 08:00',
     };
-    const scheduledFor = scheduleLabelMap[time] || time;
-    const plainPreview = body.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120);
-    const senderName = this.cloudUser?.name || 'Você';
-    const senderEmail = this.cloudUser?.email || '';
+    const nowMs = Date.now();
+    let scheduledFor = scheduleLabelMap[time] || time;
+    if (!scheduleLabelMap[time] && /\d{4}-\d{2}-\d{2}/.test(time)) {
+      const parsed = Date.parse(time);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        scheduledFor = formatEmailFullDateTime(parsed);
+      }
+    }
+    const plainPreview = cleanEmailSnippet('', body, '');
+    const resolved = this.resolveAccountTokenStrict(
+      meta?.accountId && meta.accountId !== 'all' ? meta.accountId : undefined,
+    );
+    const accountRecord = loadStoredAccounts().find((a) => a.id === resolved.accountId);
+    const senderName = accountRecord?.name || this.cloudUser?.name || 'Você';
+    const senderEmail = resolved.accountEmail || this.cloudUser?.email || '';
     const scheduledItem: EmailItem = {
-      id: `em_sched_${Date.now()}`,
-      threadId: `t_sched_${Date.now()}`,
+      id: `em_sched_${nowMs}`,
+      threadId: `t_sched_${nowMs}`,
+      accountId: resolved.accountId || 'local',
+      accountEmail: senderEmail || undefined,
+      messageIds: [`em_sched_${nowMs}`],
+      messageCount: 1,
       sender: senderName,
       senderInit: senderName[0]?.toUpperCase() || 'V',
       senderEmail,
@@ -1005,7 +4114,9 @@ class GASBridge {
       subject: subject || '(Sem assunto)',
       preview: plainPreview || 'Envio agendado',
       body,
-      time: 'Agendado',
+      time: formatEmailDateTime(nowMs),
+      timestampMs: nowMs,
+      dateIso: new Date(nowMs).toISOString(),
       scheduledFor,
       color: 'bg-blue-600',
       folder: 'scheduled',
@@ -1014,18 +4125,19 @@ class GASBridge {
       hasAttachment: attachments.length > 0,
       messages: [
         {
-          id: `msg_sched_${Date.now()}`,
+          id: `msg_sched_${nowMs}`,
           from: senderName,
           fromEmail: senderEmail,
           senderInit: senderName[0]?.toUpperCase() || 'V',
           to,
           cc: meta?.cc?.trim() || undefined,
           date: `Agendado para ${scheduledFor}`,
+          timestampMs: nowMs,
           body,
         },
       ],
     };
-    this.writeStore('workspace_emails_v2', [scheduledItem, ...cleaned]);
+    this.writeStore('workspace_emails_v2', deduplicateAndGroupEmailsByThread([scheduledItem, ...cleaned]));
     return Promise.resolve({ success: true, email: scheduledItem });
   }
   async saveDraft(
@@ -1033,39 +4145,170 @@ class GASBridge {
     subject: string,
     body: string,
     attachments: EmailAttachment[] = [],
-    meta?: { cc?: string; bcc?: string; draftId?: string },
-  ): Promise<{ success: boolean; email: EmailItem }> {
+    meta?: { cc?: string; bcc?: string; draftId?: string; threadId?: string; accountId?: string; silentLocal?: boolean },
+  ): Promise<{ success: boolean; email: EmailItem; syncedRemote?: boolean }> {
     const all = await this.getEmails();
-    const cleaned = meta?.draftId ? all.filter((e) => String(e.id) !== String(meta.draftId)) : all;
-    const plainPreview = body.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120);
+    const cleaned = meta?.draftId
+      ? all.filter((e) => String(e.id) !== String(meta.draftId) && e.draftId !== meta.draftId)
+      : all;
+    const nowMs = Date.now();
+    const plainPreview = cleanEmailSnippet('', body, '');
+    let draftId = meta?.draftId || `draft_${nowMs}`;
+    let messageId = draftId;
+    let threadId = meta?.threadId || draftId;
+    const resolved = this.resolveAccountTokenStrict(
+      meta?.accountId && meta.accountId !== 'all' ? meta.accountId : undefined,
+    );
+    const senderEmail = resolved.accountEmail || this.cloudUser?.email || '';
+    const targetAccountId = resolved.accountId || 'local';
+    let syncedRemote = false;
+
+    if (resolved.token && !meta?.silentLocal) {
+      const ok = await confirmWorkspaceAction({
+        title: 'Salvar rascunho no Gmail?',
+        description: `O rascunho "${subject || '(Sem assunto)'}" será sincronizado com Rascunhos na conta ${senderEmail || 'Google'}.`,
+        confirmLabel: 'Salvar rascunho',
+      });
+      if (!ok) {
+        return {
+          success: false,
+          email: {
+            id: draftId,
+            accountId: targetAccountId,
+            accountEmail: senderEmail || undefined,
+            sender: 'Rascunho',
+            senderInit: 'R',
+            senderEmail,
+            to,
+            subject: subject || '(Sem assunto)',
+            preview: plainPreview || 'Rascunho salvo...',
+            body,
+            time: formatEmailDateTime(nowMs),
+            timestampMs: nowMs,
+            folder: 'drafts',
+            read: true,
+          },
+        };
+      }
+      const remote = await saveGmailDraftRemote(resolved.token, {
+        draftId: meta?.draftId && this.isRemoteGoogleId(meta.draftId) ? meta.draftId : undefined,
+        to,
+        subject: subject || '(Sem assunto)',
+        body,
+        cc: meta?.cc,
+        bcc: meta?.bcc,
+        threadId: meta?.threadId && this.isRemoteGoogleId(meta.threadId) ? meta.threadId : undefined,
+        attachments,
+      });
+      draftId = remote.id || draftId;
+      messageId = remote.message?.id || draftId;
+      threadId = remote.message?.threadId || threadId;
+      syncedRemote = true;
+      void this.refreshGmailCountsBackground(resolved.accountId, resolved.token);
+    }
+
     const draftItem: EmailItem = {
-      id: meta?.draftId || `draft_${Date.now()}`,
+      id: messageId,
+      threadId,
+      draftId,
+      accountId: targetAccountId,
+      accountEmail: senderEmail || undefined,
+      messageIds: [messageId],
+      messageCount: 1,
       sender: 'Rascunho',
       senderInit: 'R',
-      senderEmail: this.cloudUser?.email || '',
+      senderEmail,
       to,
       cc: meta?.cc?.trim() || undefined,
       bcc: meta?.bcc?.trim() || undefined,
       subject: subject || '(Sem assunto)',
-      preview: plainPreview || 'Rascunho salvo...',
+      preview: plainPreview || 'Rascunho salvo localmente...',
       body,
-      time: 'Rascunho',
+      time: formatEmailDateTime(nowMs),
+      timestampMs: nowMs,
+      dateIso: new Date(nowMs).toISOString(),
       color: 'bg-gray-600',
       folder: 'drafts',
       category: 'primary',
       read: true,
+      localPendingSync: !syncedRemote,
       hasAttachment: attachments.length > 0,
+      rawLabelIds: ['DRAFT'],
     };
-    this.writeStore('workspace_emails_v2', [draftItem, ...cleaned]);
-    return Promise.resolve({ success: true, email: draftItem });
+    this.writeStore('workspace_emails_v2', deduplicateAndGroupEmailsByThread([draftItem, ...cleaned]));
+    return Promise.resolve({ success: true, email: draftItem, syncedRemote });
   }
   async getThreadDetails(
     threadIdOrEmailId: string | number,
+    accountIdHint?: string,
   ): Promise<{ success: boolean; messages: EmailThreadMessage[] }> {
     const all = await this.getEmails();
-    const found = all.find(
-      (e) => String(e.id) === String(threadIdOrEmailId) || String(e.threadId) === String(threadIdOrEmailId),
+    const normHint = accountIdHint ? normalizeAccountId(accountIdHint) : '';
+    const found = all.find((e) => {
+      if (normHint) {
+        const eAcc = this.resolveEmailAccountId(e);
+        if (eAcc && eAcc !== normHint) return false;
+      }
+      return (
+        String(e.id) === String(threadIdOrEmailId) ||
+        String(e.threadId) === String(threadIdOrEmailId) ||
+        (e.threadIds || []).includes(String(threadIdOrEmailId))
+      );
+    });
+
+    if (found?.bodyLoaded === true && found.messages && found.messages.length > 0) {
+      return { success: true, messages: found.messages };
+    }
+
+    const emailAcc = this.resolveEmailAccountId(found) || normHint;
+    const resolved = this.resolveAccountTokenStrict(emailAcc || undefined);
+    const targetThreadIds = Array.from(
+      new Set(
+        (found?.threadIds && found.threadIds.length > 0
+          ? found.threadIds
+          : [found?.threadId || String(threadIdOrEmailId)]
+        ).filter((tid) => this.isRemoteGoogleId(tid)),
+      ),
     );
+
+    if (resolved.token && !found?.isDemo && targetThreadIds.length > 0 && !this.isGmailInBackoff(resolved.accountId)) {
+      try {
+        const fetchedFullItems = await mapWithConcurrency(targetThreadIds, 2, (tid) =>
+          fetchGmailThreadFullEmailItemRemote(resolved.token!, tid).catch((err) => {
+            if (isGoogleApiQuotaError(err)) throw err;
+            return null;
+          }),
+        );
+        const validFull = fetchedFullItems
+          .filter((it): it is EmailItem => it !== null)
+          .map((it) => this.tagEmailWithAccount(it, resolved.accountId, resolved.accountEmail));
+        if (validFull.length > 0) {
+          const mergedAll = this.applySnoozeMetadata(
+            deduplicateAndGroupEmailsByThread([...validFull, ...all.filter((e) => !e.isDemo)]),
+          );
+          this.writeStoreLocalOnly('workspace_emails_v2', mergedAll);
+          const refreshed = mergedAll.find(
+            (e) =>
+              String(e.id) === String(threadIdOrEmailId) ||
+              String(e.threadId) === String(threadIdOrEmailId) ||
+              (e.threadIds || []).includes(String(threadIdOrEmailId)) ||
+              validFull.some((v) => String(v.id) === String(e.id) || String(v.threadId) === String(e.threadId)),
+          );
+          if (refreshed?.messages && refreshed.messages.length > 0) {
+            return { success: true, messages: refreshed.messages };
+          }
+          const combinedMessages = validFull.flatMap((v) => v.messages || []);
+          if (combinedMessages.length > 0) {
+            return { success: true, messages: combinedMessages };
+          }
+        }
+      } catch (err) {
+        if (isGoogleApiQuotaError(err)) {
+          this.recordGmailQuotaBackoff(resolved.accountId, err);
+        }
+      }
+    }
+
     if (!found) {
       return Promise.resolve({ success: false, messages: [] });
     }
@@ -1074,7 +4317,7 @@ class GASBridge {
         ? found.messages
         : [
             {
-              id: `msg_${found.id}`,
+              id: found.id,
               from: found.sender,
               fromEmail: found.senderEmail || '',
               senderInit: found.senderInit || found.sender[0] || '?',
@@ -1086,42 +4329,103 @@ class GASBridge {
           ];
     return Promise.resolve({ success: true, messages });
   }
-  async getEmailAttachment(messageId: string, attachmentIndex: number | string): Promise<FileContentResponse> {
-    const content = `Documento exportado do Google Workspace OS\nID da Mensagem: ${messageId}\nAnexo: ${attachmentIndex}\nGerado em: ${new Date().toISOString()}`;
-    const base64 = encodeBase64Utf8(content);
-    return Promise.resolve({
-      success: true,
-      data: base64,
-      mimeType: 'text/plain;charset=utf-8',
-      name: `anexo_${messageId}.txt`,
-    });
+  async getEmailAttachment(
+    messageId: string,
+    attachmentIndexOrId: number | string,
+    meta?: { name?: string; mimeType?: string; accountId?: string },
+  ): Promise<FileContentResponse> {
+    const all = await this.getEmails();
+    const msg = all.find(
+      (e) => String(e.id) === String(messageId) || (e.messages || []).some((m) => String(m.id) === String(messageId)),
+    );
+    const allAtts = [
+      ...(msg?.attachments || []),
+      ...((msg?.messages || []).flatMap((m) => m.attachments || [])),
+    ];
+    const matched =
+      typeof attachmentIndexOrId === 'number'
+        ? allAtts[attachmentIndexOrId]
+        : allAtts.find((a) => String(a.id) === String(attachmentIndexOrId));
+
+    if (matched?.data) {
+      return {
+        success: true,
+        data: matched.data,
+        mimeType: matched.mimeType || meta?.mimeType || 'application/octet-stream',
+        name: matched.name || meta?.name || `anexo_${messageId}`,
+      };
+    }
+
+    const emailAcc = meta?.accountId || this.resolveEmailAccountId(msg);
+    const resolved = this.resolveAccountTokenStrict(emailAcc || undefined);
+    const remoteAttachmentId =
+      typeof attachmentIndexOrId === 'string' && !attachmentIndexOrId.startsWith('att_')
+        ? attachmentIndexOrId
+        : matched?.id && !String(matched.id).startsWith('att_')
+        ? String(matched.id)
+        : '';
+
+    const targetMessageId = matched?.messageId || messageId;
+    if (resolved.token && !msg?.isDemo && remoteAttachmentId && this.isRemoteGoogleId(targetMessageId)) {
+      try {
+        const fetched = await fetchGmailAttachmentRemote(resolved.token, targetMessageId, remoteAttachmentId);
+        if (fetched.data) {
+          return {
+            success: true,
+            data: fetched.data,
+            mimeType: matched?.mimeType || meta?.mimeType || 'application/octet-stream',
+            name: matched?.name || meta?.name || `anexo_${targetMessageId}`,
+          };
+        }
+      } catch (err) {
+        return {
+          success: false,
+          error: err instanceof Error ? err.message : 'Falha ao baixar anexo do Gmail.',
+        };
+      }
+    }
+
+    return {
+      success: false,
+      error: 'Conteúdo do anexo não disponível localmente. Conecte a conta Google correspondente para baixar anexos do Gmail.',
+    };
   }
   async searchContacts(query: string): Promise<ContactItem[]> {
     const [emails, events] = await Promise.all([this.getEmails(), this.getAllEvents()]);
     const byEmail = new Map<string, ContactItem>();
+    const addContact = (item: ContactItem) => {
+      if (!item.email || !item.email.includes('@')) return;
+      const key = item.email.toLowerCase();
+      if (!byEmail.has(key)) byEmail.set(key, item);
+    };
+
+    const token = getWorkspaceAccessToken();
+    if (token) {
+      try {
+        const remoteContacts = await fetchGoogleContactsRemote(token, query);
+        for (const c of remoteContacts) addContact(c);
+      } catch {
+        // Fallback smoothly to emails/calendar contacts
+      }
+    }
+
     for (const em of emails) {
       if (em.senderEmail && em.senderEmail.includes('@')) {
-        const key = em.senderEmail.toLowerCase();
-        if (!byEmail.has(key)) {
-          byEmail.set(key, {
-            name: em.sender || em.senderEmail.split('@')[0],
-            email: em.senderEmail,
-            avatar: (em.sender || em.senderEmail)[0].toUpperCase(),
-          });
-        }
+        addContact({
+          name: em.sender || em.senderEmail.split('@')[0],
+          email: em.senderEmail,
+          avatar: (em.sender || em.senderEmail)[0].toUpperCase(),
+        });
       }
     }
     for (const ev of events) {
       for (const g of ev.guests || []) {
         if (g.email && g.email.includes('@')) {
-          const key = g.email.toLowerCase();
-          if (!byEmail.has(key)) {
-            byEmail.set(key, {
-              name: g.name || g.email.split('@')[0],
-              email: g.email,
-              avatar: (g.name || g.email)[0].toUpperCase(),
-            });
-          }
+          addContact({
+            name: g.name || g.email.split('@')[0],
+            email: g.email,
+            avatar: (g.name || g.email)[0].toUpperCase(),
+          });
         }
       }
     }
@@ -1134,12 +4438,125 @@ class GASBridge {
   }
 
   // --- DRIVE ---
+  private shouldUseDemoDrive(): boolean {
+    const token = getWorkspaceAccessToken();
+    if (token) return false;
+    if (this.readStore<boolean>('workspace_drive_demo_dismissed_v1', false)) return false;
+    return !this.hasStoreKey('workspace_drive_items_v2');
+  }
+
+  getDriveSyncMeta(): { connected: boolean; lastSyncAt: number | null; isDemoMode: boolean } {
+    const connected = Boolean(getWorkspaceAccessToken());
+    const lastSyncAt = this.readStore<number | null>('workspace_drive_last_sync_v1', null);
+    return {
+      connected,
+      lastSyncAt,
+      isDemoMode: !connected && this.shouldUseDemoDrive(),
+    };
+  }
+
+  async syncDriveNow(): Promise<{
+    items: EnrichedDriveItem[];
+    quota: DriveStorageQuota | null;
+    syncedRemote: boolean;
+  }> {
+    const token = getWorkspaceAccessToken();
+    if (!token) {
+      const [items, quota] = await Promise.all([
+        this.getAllDriveItems(),
+        this.getDriveStorageQuota(),
+      ]);
+      return { items, quota, syncedRemote: false };
+    }
+
+    const [filesRes, quotaRes, offlineIdsList] = await Promise.allSettled([
+      fetchDriveFilesRemote(token, 100, 2),
+      fetchDriveStorageQuotaRemote(token),
+      listOfflineFileIds().catch(() => []),
+    ]);
+
+    const offlineIds = new Set(
+      offlineIdsList.status === 'fulfilled' ? offlineIdsList.value : [],
+    );
+
+    let items: EnrichedDriveItem[];
+    if (filesRes.status === 'fulfilled') {
+      items = deduplicateDriveItems(
+        filesRes.value.map((f) => ({
+          ...f,
+          offlineAvailable: offlineIds.has(f.id) || f.offlineAvailable,
+        })),
+      );
+      this.writeStoreLocalOnly('workspace_drive_items_v2', items);
+      this.writeStoreLocalOnly('workspace_drive_last_sync_v1', Date.now());
+    } else {
+      items = await this.getAllDriveItems();
+    }
+
+    let quota: DriveStorageQuota | null;
+    if (quotaRes.status === 'fulfilled') {
+      quota = quotaRes.value;
+      this.writeStoreLocalOnly('workspace_storage_quota_v1', quota);
+    } else {
+      quota = this.readStore<DriveStorageQuota | null>('workspace_storage_quota_v1', null);
+    }
+
+    return { items, quota, syncedRemote: filesRes.status === 'fulfilled' };
+  }
+
   async getAllDriveItems(): Promise<EnrichedDriveItem[]> {
+    if (this.shouldUseDemoDrive()) {
+      return Promise.resolve(createDemoDriveBundle());
+    }
     return Promise.resolve(this.readStore<EnrichedDriveItem[]>('workspace_drive_items_v2', []));
   }
   async saveAllDriveItems(items: EnrichedDriveItem[]): Promise<boolean> {
     this.writeStore('workspace_drive_items_v2', items);
+    if (!getWorkspaceAccessToken() && items.length === 0) {
+      this.writeStoreLocalOnly('workspace_drive_demo_dismissed_v1', true);
+    }
     return Promise.resolve(true);
+  }
+  hasLiveDriveAccessToken(accountId?: string): boolean {
+    return Boolean(getWorkspaceAccessToken(accountId));
+  }
+  async importPickedDriveFiles(picked: EnrichedDriveItem[]): Promise<EnrichedDriveItem[]> {
+    if (!picked.length) return this.getAllDriveItems();
+    const existing = await this.getAllDriveItems();
+    const merged = mergePickedDriveItems(existing, picked);
+    this.writeStore('workspace_drive_items_v2', merged);
+    return merged;
+  }
+  async openDrivePicker(options?: {
+    accountId?: string;
+    multiSelect?: boolean;
+    title?: string;
+  }): Promise<{
+    requiresAuth: boolean;
+    cancelled: boolean;
+    pickedItems: EnrichedDriveItem[];
+    allItems: EnrichedDriveItem[];
+  }> {
+    const token = getWorkspaceAccessToken(options?.accountId);
+    if (!token) {
+      const current = await this.getAllDriveItems();
+      return { requiresAuth: true, cancelled: false, pickedItems: [], allItems: current };
+    }
+    const docs = await openGoogleDrivePicker({
+      accessToken: token,
+      multiSelect: options?.multiSelect ?? true,
+      title: options?.title || 'Selecionar arquivos do Google Drive',
+    });
+    if (!docs) {
+      const current = await this.getAllDriveItems();
+      return { requiresAuth: false, cancelled: true, pickedItems: [], allItems: current };
+    }
+    const ownerLabel = this.cloudUser?.email ? 'eu' : 'eu';
+    const pickedItems = docs
+      .map((doc) => mapPickedDocToDriveItem(doc, { ownerLabel }))
+      .filter((item): item is EnrichedDriveItem => Boolean(item));
+    const allItems = await this.importPickedDriveFiles(pickedItems);
+    return { requiresAuth: false, cancelled: false, pickedItems, allItems };
   }
   async getDriveItems(folderId: string | null, category: string, query: string): Promise<DriveResponse> {
     const runner = this.getGasRunner();
@@ -1238,7 +4655,7 @@ class GASBridge {
   async renameDriveItem(id: string, name: string): Promise<boolean> {
     const all = await this.getAllDriveItems();
     const token = getWorkspaceAccessToken();
-    if (token && !/^(fld_|doc_|sheet_|slide_|up_|drv_|f\d)/.test(id)) {
+    if (token && this.isRemoteGoogleId(id)) {
       const ok = await confirmWorkspaceAction({
         title: 'Renomear arquivo no Google Drive?',
         description: `O item será renomeado para "${name.trim()}" no seu Google Drive.`,
@@ -1269,7 +4686,7 @@ class GASBridge {
     const all = await this.getAllDriveItems();
     const target = all.find((i) => i.id === id);
     const token = getWorkspaceAccessToken();
-    if (token && !/^(fld_|doc_|sheet_|slide_|up_|drv_|f\d)/.test(id)) {
+    if (token && this.isRemoteGoogleId(id)) {
       const ok = await confirmWorkspaceAction({
         title: 'Mover para a lixeira do Google Drive?',
         description: `O item "${target?.name || id}" será enviado para a lixeira do seu Google Drive.`,
@@ -1286,7 +4703,7 @@ class GASBridge {
   async restoreDriveItem(id: string): Promise<boolean> {
     const all = await this.getAllDriveItems();
     const token = getWorkspaceAccessToken();
-    if (token && !/^(fld_|doc_|sheet_|slide_|up_|drv_|f\d)/.test(id)) {
+    if (token && this.isRemoteGoogleId(id)) {
       await trashDriveFileRemote(token, id, false);
     }
     const next = all.map((item) => (item.id === id ? { ...item, trashed: false, spam: false } : item));
@@ -1297,7 +4714,7 @@ class GASBridge {
     const all = await this.getAllDriveItems();
     const target = all.find((i) => i.id === id);
     const token = getWorkspaceAccessToken();
-    if (token && !/^(fld_|doc_|sheet_|slide_|up_|drv_|f\d)/.test(id)) {
+    if (token && this.isRemoteGoogleId(id)) {
       const ok = await confirmWorkspaceAction({
         title: 'Excluir permanentemente do Google Drive?',
         description: `O arquivo "${target?.name || id}" será apagado definitivamente da sua conta Google Drive. Essa ação não pode ser desfeita.`,
@@ -1309,16 +4726,45 @@ class GASBridge {
     }
     const next = all.filter((item) => item.id !== id && item.parentId !== id);
     this.writeStore('workspace_drive_items_v2', next);
+    if (!token && next.length === 0) {
+      this.writeStoreLocalOnly('workspace_drive_demo_dismissed_v1', true);
+    }
     return Promise.resolve(true);
   }
   async emptyTrash(): Promise<boolean> {
     const all = await this.getAllDriveItems();
+    const token = getWorkspaceAccessToken();
+    const trashedRemote = all.filter((i) => i.trashed && this.isRemoteGoogleId(i.id));
+    if (token && trashedRemote.length > 0) {
+      const ok = await confirmWorkspaceAction({
+        title: 'Esvaziar toda a lixeira do Google Drive?',
+        description: `${trashedRemote.length} arquivo(s) na lixeira da sua conta Google Drive serão excluídos permanentemente.`,
+        confirmLabel: 'Esvaziar lixeira',
+        danger: true,
+      });
+      if (!ok) return false;
+      await emptyDriveTrashRemote(token);
+    }
     const next = all.filter((item) => !item.trashed);
     this.writeStore('workspace_drive_items_v2', next);
+    if (!token && next.length === 0) {
+      this.writeStoreLocalOnly('workspace_drive_demo_dismissed_v1', true);
+    }
     return Promise.resolve(true);
   }
   async setStarredDriveItem(id: string, starred: boolean): Promise<boolean> {
     const all = await this.getAllDriveItems();
+    const target = all.find((item) => item.id === id);
+    const token = getWorkspaceAccessToken();
+    if (token && this.isRemoteGoogleId(id)) {
+      const ok = await confirmWorkspaceAction({
+        title: starred ? 'Marcar arquivo com estrela no Google Drive?' : 'Remover estrela no Google Drive?',
+        description: `"${target?.name || 'Este arquivo'}" será atualizado diretamente na sua conta Google Drive.`,
+        confirmLabel: 'Confirmar no Drive',
+      });
+      if (!ok) return false;
+      await starDriveFileRemote(token, id, starred);
+    }
     const next = all.map((item) => (item.id === id ? { ...item, isStarred: starred } : item));
     this.writeStore('workspace_drive_items_v2', next);
     return Promise.resolve(true);
@@ -1351,21 +4797,117 @@ class GASBridge {
     const all = await this.getAllDriveItems();
     const target = all.find((i) => i.id === id);
     if (!target) return Promise.resolve(null);
-    const copy: EnrichedDriveItem = {
+    const copyName = `Cópia de ${target.name}`;
+    const token = getWorkspaceAccessToken();
+    let copy: EnrichedDriveItem = {
       ...target,
       id: `drv_copy_${Date.now()}`,
-      name: `Cópia de ${target.name}`,
+      name: copyName,
       date: 'Criado agora',
       modifiedIso: new Date().toISOString(),
     };
+    if (token && this.isRemoteGoogleId(id) && target.type !== 'folder') {
+      const ok = await confirmWorkspaceAction({
+        title: 'Duplicar arquivo no Google Drive?',
+        description: `Será criada uma cópia "${copyName}" diretamente na sua conta Google Drive.`,
+        confirmLabel: 'Criar cópia',
+      });
+      if (!ok) return null;
+      const remoteCopy = await copyDriveFileRemote(token, id, copyName);
+      copy = { ...copy, ...remoteCopy };
+    }
     this.writeStore('workspace_drive_items_v2', [copy, ...all]);
     return Promise.resolve(copy);
   }
   async updateDriveItemMeta(id: string, patch: Partial<EnrichedDriveItem>): Promise<boolean> {
     const all = await this.getAllDriveItems();
+    const target = all.find((item) => item.id === id);
+    const token = getWorkspaceAccessToken();
+    if (
+      token &&
+      this.isRemoteGoogleId(id) &&
+      (patch.description !== undefined || patch.folderColor !== undefined)
+    ) {
+      const remotePatch: { description?: string; folderColorRgb?: string } = {};
+      if (patch.description !== undefined) remotePatch.description = patch.description;
+      if (patch.folderColor !== undefined && target?.type === 'folder') {
+        remotePatch.folderColorRgb = patch.folderColor;
+      }
+      if (Object.keys(remotePatch).length > 0) {
+        const ok = await confirmWorkspaceAction({
+          title: 'Atualizar detalhes no Google Drive?',
+          description: `As alterações em "${target?.name || id}" serão salvas diretamente na sua conta Google Drive.`,
+          confirmLabel: 'Salvar no Drive',
+        });
+        if (!ok) return false;
+        await updateDriveFileMetadataRemote(token, id, remotePatch);
+      }
+    }
+    if (patch.offlineAvailable !== undefined && target) {
+      if (patch.offlineAvailable) {
+        const fetched = await this.getFileContent(id);
+        if (fetched.success && fetched.data) {
+          await saveOfflineFile({
+            id,
+            name: target.name,
+            mimeType: target.mimeType || 'text/plain',
+            content: fetched.data,
+          });
+        }
+      } else {
+        await removeOfflineFile(id);
+      }
+    }
     const next = all.map((item) => (item.id === id ? { ...item, ...patch } : item));
     this.writeStore('workspace_drive_items_v2', next);
     return Promise.resolve(true);
+  }
+  async setDriveGeneralAccess(
+    fileId: string,
+    generalAccess: 'restricted' | 'anyone_with_link',
+    generalRole: 'viewer' | 'commenter' | 'editor' = 'viewer',
+  ): Promise<boolean> {
+    const all = await this.getAllDriveItems();
+    const target = all.find((i) => i.id === fileId);
+    const token = getWorkspaceAccessToken();
+    if (token && this.isRemoteGoogleId(fileId)) {
+      const ok = await confirmWorkspaceAction({
+        title:
+          generalAccess === 'anyone_with_link'
+            ? 'Liberar acesso por link no Google Drive?'
+            : 'Restringir acesso no Google Drive?',
+        description:
+          generalAccess === 'anyone_with_link'
+            ? `Qualquer pessoa com o link poderá acessar "${target?.name || fileId}" na sua conta Google Drive.`
+            : `"${target?.name || fileId}" voltará a ser restrito às pessoas convidadas no seu Google Drive.`,
+        confirmLabel: 'Confirmar no Drive',
+      });
+      if (!ok) return false;
+      await setDriveAnyonePermissionRemote(
+        token,
+        fileId,
+        generalAccess === 'anyone_with_link',
+        generalRole,
+      );
+    }
+    const next = all.map((item) =>
+      item.id === fileId ? { ...item, generalAccess, generalRole } : item,
+    );
+    this.writeStore('workspace_drive_items_v2', next);
+    return Promise.resolve(true);
+  }
+  async getDriveStorageQuota(): Promise<DriveStorageQuota | null> {
+    const token = getWorkspaceAccessToken();
+    if (token) {
+      try {
+        const quota = await fetchDriveStorageQuotaRemote(token);
+        this.writeStoreLocalOnly('workspace_storage_quota_v1', quota);
+        return quota;
+      } catch {
+        // fallback to cached
+      }
+    }
+    return this.readStore<DriveStorageQuota | null>('workspace_storage_quota_v1', null);
   }
   async uploadFileToDrive(
     data: string,
@@ -1385,10 +4927,12 @@ class GASBridge {
         ? 'sheet'
         : lower.endsWith('.pptx')
         ? 'slide'
+        : mimeType?.startsWith('video/') || /\.(webm|mp4|mov)$/.test(lower)
+        ? 'video'
         : 'doc';
-    const approxBytes = Math.max(102400, Math.round((data?.length || 200000) * 0.75));
-    const sizeMb = (approxBytes / (1024 * 1024)).toFixed(1);
-    const uploaded: EnrichedDriveItem = {
+    const approxBytes = Math.max(1024, Math.round((data?.length || 1024) * 0.75));
+    const sizeLabel = approxBytes < 1024 * 1024 ? `${(approxBytes / 1024).toFixed(1)} KB` : `${(approxBytes / (1024 * 1024)).toFixed(1)} MB`;
+    let uploaded: EnrichedDriveItem = {
       id: `up_${Date.now()}`,
       name,
       type: inferredType,
@@ -1396,14 +4940,40 @@ class GASBridge {
       owner: 'eu',
       date: 'Enviado agora',
       modifiedIso: new Date().toISOString(),
-      size: `${sizeMb} MB`,
+      size: sizeLabel,
       sizeBytes: approxBytes,
       parentId: parentId || undefined,
       isStarred: false,
-      thumbnail: inferredType === 'image' && data ? `data:${mimeType};base64,${data}` : undefined,
-      versions: [{ id: `v_${Date.now()}`, date: 'Agora mesmo', author: actor, size: `${sizeMb} MB` }],
+      thumbnail:
+        inferredType === 'image' && data && isSafeRasterImageMime(mimeType)
+          ? `data:${mimeType.split(';')[0].trim().toLowerCase()};base64,${data}`
+          : undefined,
+      versions: [{ id: `v_${Date.now()}`, date: 'Agora mesmo', author: actor, size: sizeLabel }],
       activityLog: [{ id: `act_${Date.now()}`, actor, action: `Fez upload de "${name}"`, timestamp: 'Agora' }],
     };
+
+    const token = getWorkspaceAccessToken();
+    if (token && data) {
+      const ok = await confirmWorkspaceAction({
+        title: 'Enviar arquivo para o Google Drive?',
+        description: `"${name}" (${sizeLabel}) será enviado diretamente para a sua conta Google Drive.`,
+        confirmLabel: 'Enviar ao Drive',
+      });
+      if (ok) {
+        const remote = await uploadDriveFileMultipartRemote(token, {
+          name,
+          mimeType: mimeType || 'application/octet-stream',
+          base64Data: data,
+          parentId: parentId && this.isRemoteGoogleId(parentId) ? parentId : null,
+        });
+        uploaded = {
+          ...uploaded,
+          ...remote,
+          thumbnail: uploaded.thumbnail,
+        };
+      }
+    }
+
     this.writeStore('workspace_drive_items_v2', [uploaded, ...all]);
     const isTextLike =
       mimeType?.startsWith('text/') ||
@@ -1432,35 +5002,50 @@ class GASBridge {
       );
     }
     const token = getWorkspaceAccessToken();
-    if (token && !/^(fld_|doc_|sheet_|slide_|up_|drv_|f\d)/.test(id)) {
+    if (token && this.isRemoteGoogleId(id)) {
       const items = await this.getAllDriveItems();
       const target = items.find((i) => i.id === id);
       try {
         if (target?.mimeType === 'application/vnd.google-apps.document') {
           const html = await fetchGoogleDocHtmlRemote(token, id);
+          if (target.offlineAvailable) {
+            void saveOfflineFile({ id, name: target.name, mimeType: target.mimeType, content: html });
+          }
           return { success: true, data: html, mimeType: target.mimeType, name: target.name };
         }
         if (target?.mimeType === 'application/vnd.google-apps.spreadsheet') {
           const sheetData = await fetchGoogleSheetGridRemote(token, id);
+          const payload = JSON.stringify(sheetData);
+          if (target.offlineAvailable) {
+            void saveOfflineFile({ id, name: target.name, mimeType: target.mimeType, content: payload });
+          }
           return {
             success: true,
-            data: JSON.stringify(sheetData),
+            data: payload,
             mimeType: target.mimeType,
             name: target.name,
           };
         }
         if (target?.mimeType === 'application/vnd.google-apps.presentation') {
           const slides = await fetchGoogleSlidesRemote(token, id);
+          const payload = JSON.stringify(slides);
+          if (target.offlineAvailable) {
+            void saveOfflineFile({ id, name: target.name, mimeType: target.mimeType, content: payload });
+          }
           return {
             success: true,
-            data: JSON.stringify(slides),
+            data: payload,
             mimeType: target.mimeType,
             name: target.name,
           };
         }
       } catch {
-        /* fallback to local cache if offline */
+        /* fallback to real offline cache if offline */
       }
+    }
+    const offline = await getOfflineFile(id);
+    if (offline?.content) {
+      return { success: true, data: offline.content, mimeType: offline.mimeType, name: offline.name };
     }
     const saved = this.readStore<string>(`workspace_doc_content_${id}`, '');
     return Promise.resolve({ success: Boolean(saved), data: saved });
@@ -1474,23 +5059,76 @@ class GASBridge {
           .saveFileContent(id, content),
       );
     }
-    const token = getWorkspaceAccessToken();
-    if (token && !/^(fld_|doc_|sheet_|slide_|up_|drv_|f\d)/.test(id)) {
-      const items = await this.getAllDriveItems();
-      const target = items.find((i) => i.id === id);
-      if (target?.mimeType === 'application/vnd.google-apps.document') {
-        const ok = await confirmWorkspaceAction({
-          title: 'Salvar documento no Google Docs?',
-          description: `O conteúdo de "${target.name}" será atualizado na sua conta Google Docs.`,
-          confirmLabel: 'Salvar no Docs',
-        });
-        if (!ok) return false;
-        const plain = content.replace(/<[^>]+>/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
-        await updateGoogleDocTextRemote(token, id, plain);
-      }
-    }
+    // Autosave persists strictly to local isolated storage so typing never spams remote confirmation dialogs.
+    // Explicit remote writes go through syncDocToGoogle / syncSheetToGoogle / syncSlidesToGoogle.
     this.writeStore(`workspace_doc_content_${id}`, content);
     return Promise.resolve(true);
+  }
+  async syncDocToGoogle(id: string, htmlOrBase64: string, docName?: string): Promise<boolean> {
+    const token = getWorkspaceAccessToken();
+    if (!token || !this.isRemoteGoogleId(id)) return false;
+    const all = await this.getAllDriveItems();
+    const target = all.find((i) => i.id === id);
+    const ok = await confirmWorkspaceAction({
+      title: 'Salvar documento formatado no Google Docs?',
+      description: `O conteúdo (com títulos, estilos e listas) de "${docName || target?.name || 'Documento'}" será gravado diretamente na sua conta Google Docs.`,
+      confirmLabel: 'Salvar no Docs',
+    });
+    if (!ok) return false;
+    await updateGoogleDocRichRemote(token, id, htmlOrBase64);
+    return true;
+  }
+  async syncSheetToGoogle(
+    id: string,
+    sheetName: string,
+    cells: Record<string, { raw?: string } | string>,
+    docName?: string,
+  ): Promise<boolean> {
+    const token = getWorkspaceAccessToken();
+    if (!token || !this.isRemoteGoogleId(id)) return false;
+    const all = await this.getAllDriveItems();
+    const target = all.find((i) => i.id === id);
+    const ok = await confirmWorkspaceAction({
+      title: 'Salvar planilha no Google Sheets?',
+      description: `As células da aba "${sheetName}" de "${docName || target?.name || 'Planilha'}" serão gravadas na sua conta Google Sheets.`,
+      confirmLabel: 'Salvar no Sheets',
+    });
+    if (!ok) return false;
+    const matrix = extractMatrixFromSheetCells(cells);
+    await updateGoogleSheetValuesRemote(token, id, sheetName || 'Sheet1', matrix);
+    return true;
+  }
+  async syncSpreadsheetTabsToGoogle(
+    id: string,
+    tabs: SheetTabSyncPayload[],
+    docName?: string,
+  ): Promise<boolean> {
+    const token = getWorkspaceAccessToken();
+    if (!token || !this.isRemoteGoogleId(id) || tabs.length === 0) return false;
+    const all = await this.getAllDriveItems();
+    const target = all.find((i) => i.id === id);
+    const ok = await confirmWorkspaceAction({
+      title: 'Salvar todas as abas no Google Sheets?',
+      description: `As ${tabs.length} aba(s) e formatações de "${docName || target?.name || 'Planilha'}" serão gravadas na sua conta Google Sheets.`,
+      confirmLabel: 'Salvar no Sheets',
+    });
+    if (!ok) return false;
+    await updateGoogleSpreadsheetMultiTabRemote(token, id, tabs);
+    return true;
+  }
+  async syncSlidesToGoogle(id: string, slides: Slide[], deckName?: string): Promise<boolean> {
+    const token = getWorkspaceAccessToken();
+    if (!token || !this.isRemoteGoogleId(id)) return false;
+    const all = await this.getAllDriveItems();
+    const target = all.find((i) => i.id === id);
+    const ok = await confirmWorkspaceAction({
+      title: 'Salvar apresentação no Google Slides?',
+      description: `Os ${slides.length} slide(s) (incluindo fundos, formas, cores e imagens HTTPS) de "${deckName || target?.name || 'Apresentação'}" serão gravados na sua conta Google Slides.`,
+      confirmLabel: 'Salvar no Slides',
+    });
+    if (!ok) return false;
+    await updateGoogleSlidesRemote(token, id, slides);
+    return true;
   }
   async moveDriveItem(itemId: string, targetFolderId: string | null): Promise<boolean> {
     const all = await this.getAllDriveItems();
@@ -1498,6 +5136,17 @@ class GASBridge {
     if (!targetItem) return Promise.resolve(false);
     if (targetItem.type === 'folder' && isDescendantFolder(all, itemId, targetFolderId)) {
       return Promise.resolve(false);
+    }
+    const token = getWorkspaceAccessToken();
+    if (token && this.isRemoteGoogleId(itemId)) {
+      const targetFolder = targetFolderId ? all.find((i) => i.id === targetFolderId) : null;
+      const ok = await confirmWorkspaceAction({
+        title: 'Mover arquivo no Google Drive?',
+        description: `"${targetItem.name}" será movido para "${targetFolder?.name || 'Meu Drive'}" na sua conta Google Drive.`,
+        confirmLabel: 'Mover no Drive',
+      });
+      if (!ok) return false;
+      await moveDriveFileRemote(token, itemId, targetFolderId || 'root', targetItem.parentId);
     }
     const actor = this.cloudUser?.name || 'Você';
     const next = all.map((item) =>
@@ -1516,18 +5165,32 @@ class GASBridge {
     return Promise.resolve(true);
   }
   async getFilePermissions(fileId: string): Promise<Permission[]> {
+    const token = getWorkspaceAccessToken();
+    if (token && this.isRemoteGoogleId(fileId)) {
+      try {
+        const remotePerms = await fetchDrivePermissionsRemote(token, fileId);
+        const anyonePerm = remotePerms.find((p) => p.email === 'anyone@link');
+        const peoplePerms = remotePerms.filter((p) => p.email !== 'anyone@link' && p.role !== 'owner');
+        const generalAccess: 'restricted' | 'anyone_with_link' = anyonePerm ? 'anyone_with_link' : 'restricted';
+        const generalRole: 'viewer' | 'commenter' | 'editor' =
+          anyonePerm?.role === 'editor' ? 'editor' : 'viewer';
+        const all = await this.getAllDriveItems();
+        this.writeStoreLocalOnly(
+          'workspace_drive_items_v2',
+          all.map((i) =>
+            i.id === fileId
+              ? { ...i, sharedWith: peoplePerms, generalAccess, generalRole }
+              : i,
+          ),
+        );
+        return peoplePerms;
+      } catch {
+        // fallback to cached
+      }
+    }
     const all = await this.getAllDriveItems();
     const item = all.find((i) => i.id === fileId);
-    return Promise.resolve(
-      item?.sharedWith || [
-        {
-          id: 'owner_me',
-          name: this.cloudUser?.name || 'Você',
-          email: this.cloudUser?.email || '',
-          role: 'owner',
-        },
-      ],
-    );
+    return Promise.resolve(item?.sharedWith || []);
   }
   async addDrivePermission(
     fileId: string,
@@ -1536,6 +5199,18 @@ class GASBridge {
   ): Promise<boolean> {
     const all = await this.getAllDriveItems();
     const targetFile = all.find((i) => i.id === fileId);
+    let permId = `perm_${Date.now()}`;
+    const token = getWorkspaceAccessToken();
+    if (token && this.isRemoteGoogleId(fileId)) {
+      const ok = await confirmWorkspaceAction({
+        title: 'Compartilhar arquivo no Google Drive?',
+        description: `Conceder acesso de ${role === 'editor' ? 'Editor' : 'Leitor'} para ${email} em "${targetFile?.name || fileId}" na sua conta Google Drive?`,
+        confirmLabel: 'Compartilhar',
+      });
+      if (!ok) return false;
+      const created = await createDrivePermissionRemote(token, fileId, email, role);
+      permId = created.id || permId;
+    }
     const nameGuess = email.split('@')[0].replace(/[._]/g, ' ');
     const actor = this.cloudUser?.name || 'Você';
     const next = all.map((item) => {
@@ -1544,7 +5219,7 @@ class GASBridge {
       const filtered = existing.filter((p) => p.email.toLowerCase() !== email.toLowerCase());
       return {
         ...item,
-        sharedWith: [...filtered, { id: `perm_${Date.now()}`, name: nameGuess, email, role }],
+        sharedWith: [...filtered, { id: permId, name: nameGuess, email, role }],
         activityLog: [
           { id: `act_${Date.now()}`, actor, action: `Compartilhou com ${email} (${role})`, timestamp: 'Agora' },
           ...(item.activityLog || []),
@@ -1561,11 +5236,23 @@ class GASBridge {
   async removeDrivePermission(fileId: string, email: string): Promise<boolean> {
     const all = await this.getAllDriveItems();
     const targetFile = all.find((i) => i.id === fileId);
+    const targetPerm = (targetFile?.sharedWith || []).find((p) => p.email.toLowerCase() === email.toLowerCase());
+    const token = getWorkspaceAccessToken();
+    if (token && this.isRemoteGoogleId(fileId) && targetPerm?.id && !targetPerm.id.startsWith('perm_')) {
+      const ok = await confirmWorkspaceAction({
+        title: 'Revogar acesso no Google Drive?',
+        description: `Remover o acesso de ${email} ao arquivo "${targetFile?.name || fileId}" na sua conta Google Drive?`,
+        confirmLabel: 'Revogar acesso',
+        danger: true,
+      });
+      if (!ok) return false;
+      await deleteDrivePermissionRemote(token, fileId, targetPerm.id);
+    }
     const next = all.map((item) => {
       if (item.id !== fileId) return item;
       return {
         ...item,
-        sharedWith: (item.sharedWith || []).filter((p: Permission) => p.email !== email),
+        sharedWith: (item.sharedWith || []).filter((p: Permission) => p.email.toLowerCase() !== email.toLowerCase()),
       };
     });
     this.writeStore('workspace_drive_items_v2', next);
@@ -1577,9 +5264,26 @@ class GASBridge {
     return Promise.resolve(true);
   }
   async getDriveShareLink(fileId: string): Promise<string> {
-    return Promise.resolve(`https://drive.workspace.os/file/d/${fileId}/view?usp=sharing`);
+    const all = await this.getAllDriveItems();
+    const item = all.find((i) => i.id === fileId);
+    if (item?.webViewLink && /^https?:\/\//i.test(item.webViewLink)) {
+      return item.webViewLink;
+    }
+    if (this.isRemoteGoogleId(fileId)) {
+      return `https://drive.google.com/file/d/${encodeURIComponent(fileId)}/view`;
+    }
+    return `https://drive.google.com/drive/my-drive`;
   }
   async getFileVersions(fileId: string): Promise<FileVersion[]> {
+    const token = getWorkspaceAccessToken();
+    if (token && this.isRemoteGoogleId(fileId)) {
+      try {
+        const revisions = await fetchDriveRevisionsRemote(token, fileId);
+        if (revisions.length > 0) return revisions;
+      } catch {
+        // fallback to cached versions
+      }
+    }
     const all = await this.getAllDriveItems();
     const item = all.find((i) => i.id === fileId);
     return Promise.resolve(
@@ -1588,7 +5292,7 @@ class GASBridge {
           id: 'v1',
           date: item?.date || 'Hoje',
           author: item?.owner === 'eu' ? this.cloudUser?.name || 'Você' : item?.owner || 'Você',
-          size: item?.size || '1.2 MB',
+          size: item?.size || '—',
         },
       ],
     );
@@ -1619,13 +5323,33 @@ class GASBridge {
   }
   async createTaskList(title: string): Promise<TaskList | null> {
     const lists = await this.getTaskLists();
-    const newList: TaskList = { id: `list_${Date.now()}`, title: title.trim() };
+    let newList: TaskList = { id: `list_${Date.now()}`, title: title.trim() };
+    const token = getWorkspaceAccessToken();
+    if (token) {
+      const ok = await confirmWorkspaceAction({
+        title: 'Criar lista no Google Tarefas?',
+        description: `A lista "${title.trim()}" será criada diretamente na sua conta Google Tasks.`,
+        confirmLabel: 'Criar lista',
+      });
+      if (!ok) return null;
+      newList = await createTaskListRemote(token, title.trim());
+    }
     const updated = [...lists, newList];
     this.writeStore('workspace_task_lists_v2', updated);
     return Promise.resolve(newList);
   }
   async renameTaskList(id: string, title: string): Promise<boolean> {
     const lists = await this.getTaskLists();
+    const token = getWorkspaceAccessToken();
+    if (token && id !== 'default' && !id.startsWith('list_')) {
+      const ok = await confirmWorkspaceAction({
+        title: 'Renomear lista no Google Tarefas?',
+        description: `A lista será renomeada para "${title.trim()}" na sua conta Google Tasks.`,
+        confirmLabel: 'Renomear',
+      });
+      if (!ok) return false;
+      await renameTaskListRemote(token, id, title.trim());
+    }
     const updated = lists.map((l) => (l.id === id ? { ...l, title: title.trim() } : l));
     this.writeStore('workspace_task_lists_v2', updated);
     return Promise.resolve(true);
@@ -1633,6 +5357,18 @@ class GASBridge {
   async deleteTaskList(id: string): Promise<boolean> {
     if (id === 'default') return Promise.resolve(false);
     const lists = await this.getTaskLists();
+    const target = lists.find((l) => l.id === id);
+    const token = getWorkspaceAccessToken();
+    if (token && !id.startsWith('list_')) {
+      const ok = await confirmWorkspaceAction({
+        title: 'Excluir lista no Google Tarefas?',
+        description: `A lista "${target?.title || id}" e suas tarefas serão removidas da sua conta Google Tasks.`,
+        confirmLabel: 'Excluir lista',
+        danger: true,
+      });
+      if (!ok) return false;
+      await deleteTaskListRemote(token, id);
+    }
     this.writeStore(
       'workspace_task_lists_v2',
       lists.filter((l) => l.id !== id),
@@ -1669,15 +5405,21 @@ class GASBridge {
       subtasks: extra?.subtasks || [],
     };
     const token = getWorkspaceAccessToken();
-    if (token && !parent) {
+    if (token) {
       const ok = await confirmWorkspaceAction({
-        title: 'Criar tarefa no Google Tarefas?',
+        title: parent ? 'Criar subtarefa no Google Tarefas?' : 'Criar tarefa no Google Tarefas?',
         description: `A tarefa "${title}" será adicionada à sua conta Google Tasks.`,
         confirmLabel: 'Criar tarefa',
       });
       if (!ok) return { success: false, task: newTask };
       const targetList = resolvedListId === 'default' ? '@default' : resolvedListId;
-      const remoteTask = await createTaskRemote(token, targetList, { title, details, date: due });
+      const remoteParent = parent && !parent.startsWith('tk_') ? parent : undefined;
+      const remoteTask = await createTaskRemote(token, targetList, {
+        title,
+        details,
+        date: due,
+        parent: remoteParent,
+      });
       newTask = { ...newTask, ...remoteTask };
     }
     if (parent) {
@@ -1731,6 +5473,7 @@ class GASBridge {
         title: task.title,
         details: task.details,
         completed: task.completed,
+        date: task.date,
       });
     }
     const updated = all.map((t) => (t.id === task.id ? { ...t, ...task } : t));
@@ -1813,10 +5556,18 @@ class GASBridge {
     base64: string,
     mime: string,
   ): Promise<{ success: boolean; id?: string; url?: string }> {
+    const candidateUrl = base64.startsWith('data:')
+      ? base64
+      : isSafeRasterImageMime(mime || 'image/png')
+      ? `data:${(mime || 'image/png').split(';')[0].trim().toLowerCase()};base64,${base64}`
+      : '';
+    if (!candidateUrl || !isSafeImageUrl(candidateUrl)) {
+      return Promise.resolve({ success: false });
+    }
     return Promise.resolve({
       success: true,
       id: `img_${Date.now()}`,
-      url: base64.startsWith('data:') ? base64 : `data:${mime || 'image/png'};base64,${base64}`,
+      url: candidateUrl,
     });
   }
 
@@ -1843,13 +5594,44 @@ class GASBridge {
       return fallback;
     }
   }
-  private writeStore<T>(key: string, value: T): void {
+  private writeStoreLocalOnly<T>(key: string, value: T): void {
     this.storeCache.set(key, value);
     try {
       localStorage.setItem(key, JSON.stringify(value));
     } catch {
-      /* storage indisponível */
+      // Recover gracefully from QuotaExceededError when email bodies bloat localStorage
+      if (key === 'workspace_emails_v2' && Array.isArray(value)) {
+        const compacted = compactEmailsForLocalStorage(value as unknown as EmailItem[], {
+          keepRecentBodies: 12,
+          maxEmails: 160,
+        });
+        try {
+          localStorage.setItem(key, JSON.stringify(compacted));
+          for (const accId of this.gmailDiagnostics.keys()) {
+            this.recordGmailDiagnostic(accId, { cacheCompacted: true });
+          }
+        } catch {
+          try {
+            const ultraCompact = compactEmailsForLocalStorage(value as unknown as EmailItem[], {
+              keepRecentBodies: 0,
+              maxEmails: 80,
+            });
+            localStorage.setItem(key, JSON.stringify(ultraCompact));
+          } catch {
+            /* storage indisponível */
+          }
+        }
+      }
     }
+  }
+  private writeStore<T>(key: string, value: T): void {
+    this.writeStoreLocalOnly(key, value);
+    if (this.cloudUser?.uid && CLOUD_SYNC_STORE_KEYS.has(key)) {
+      void persistWorkspaceStore(this.cloudUser.uid, key, value);
+    }
+  }
+  persistCloudPreference(key: string, value: unknown): void {
+    this.writeStore(key, value);
   }
   async getAuditLogs(): Promise<AuditLog[]> {
     const logs = this.readStore<AuditLog[]>('workspace_audit_logs', []);
@@ -1871,52 +5653,44 @@ class GASBridge {
     this.writeStore('workspace_audit_logs', [entry, ...logs].slice(0, 200));
     return Promise.resolve(entry);
   }
-  async simulateAttack(type: string): Promise<AuditLog> {
-    const attacks: Record<string, { action: string; details: string }> = {
-      unauthorized_calendar: {
-        action: 'INTRUSION_CALENDAR',
-        details: 'Script externo tentou ler a agenda sem token de autorização. Requisição bloqueada pelo firewall de aplicação.',
-      },
-      csrf_session: {
-        action: 'CSRF_HIJACK',
-        details: 'Tentativa de sequestro de sessão via requisição forjada de IP suspeito. Token invalidado e sessão preservada.',
-      },
-      sqli_malicious: {
-        action: 'SQL_INJECTION',
-        details: "Payload malicioso (' OR 1=1 --) detectado no campo de notas. Entrada sanitizada e transação descartada.",
-      },
-    };
-    const attack = attacks[type] || { action: 'UNKNOWN_ATTACK', details: 'Atividade anômala detectada e bloqueada.' };
-    return this.logAudit(attack.action, attack.details, 'BLOCKED');
-  }
   async getSecurityState(): Promise<SecurityState> {
-    return Promise.resolve(this.readStore<SecurityState>('workspace_security', { mfaEnabled: false, mfaSecret: '' }));
+    const stored = this.readStore<{ mfaEnabled?: boolean; mfaSecret?: string }>('workspace_security', {
+      mfaEnabled: false,
+    });
+    // Scrub any legacy plaintext mfaSecret previously persisted in localStorage
+    if (stored.mfaSecret) {
+      this.writeStore('workspace_security', { mfaEnabled: Boolean(stored.mfaEnabled) });
+    }
+    return Promise.resolve({
+      mfaEnabled: Boolean(stored.mfaEnabled),
+      mfaSecret: this.mfaSecretInMemory,
+    });
   }
   generateMfaSecret(): string {
     const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
     const bytes = new Uint8Array(16);
-    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
-      crypto.getRandomValues(bytes);
-    } else {
-      for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+    if (typeof crypto === 'undefined' || typeof crypto.getRandomValues !== 'function') {
+      throw new Error('Gerador criptográfico seguro indisponível neste ambiente.');
     }
+    crypto.getRandomValues(bytes);
     let secret = '';
     for (let i = 0; i < bytes.length; i++) secret += alphabet[bytes[i] % alphabet.length];
     return secret;
   }
   async setMfaEnabled(enabled: boolean, secret?: string): Promise<SecurityState> {
-    const state: SecurityState = {
-      mfaEnabled: enabled,
-      mfaSecret: enabled ? secret || this.generateMfaSecret() : '',
-    };
-    this.writeStore('workspace_security', state);
+    this.mfaSecretInMemory = enabled ? secret || this.generateMfaSecret() : '';
+    // Persist only the boolean flag; never persist the TOTP secret in localStorage.
+    this.writeStore('workspace_security', { mfaEnabled: enabled });
     await this.logAudit(
       enabled ? 'MFA_ENABLED' : 'MFA_DISABLED',
       enabled
         ? 'Autenticação de dois fatores (TOTP) ativada para a conta.'
         : 'Autenticação de dois fatores desativada a pedido do usuário.',
     );
-    return Promise.resolve(state);
+    return Promise.resolve({
+      mfaEnabled: enabled,
+      mfaSecret: this.mfaSecretInMemory,
+    });
   }
 
   // --- PERMISSÕES DE COMPARTILHAMENTO ---
@@ -1982,6 +5756,164 @@ class GASBridge {
       'BLOCKED',
     );
     return Promise.resolve(true);
+  }
+
+  // ============================================================================
+  // GOOGLE FORMS
+  // ============================================================================
+
+  async getForms(forceRemote = false): Promise<WorkspaceFormItem[]> {
+    const token = getWorkspaceAccessToken();
+    const cached = this.readStore<WorkspaceFormItem[]>('workspace_forms_v1', []);
+
+    if (token && (forceRemote || cached.every((f) => f.source === 'local'))) {
+      try {
+        const remote = await fetchGoogleFormsListRemote(token, this.cloudUser?.email);
+        if (remote.length > 0) {
+          const localOnly = cached.filter((f) => f.source === 'local');
+          const merged = [...remote, ...localOnly];
+          this.writeStore('workspace_forms_v1', merged);
+          return merged;
+        }
+      } catch {
+        // Fallback cleanly to local forms if Forms API scope was not yet granted
+      }
+    }
+
+    if (cached.length > 0) return cached;
+    const seeded = createSeedForms();
+    this.writeStore('workspace_forms_v1', seeded);
+    return seeded;
+  }
+
+  async createForm(title: string, description = ''): Promise<WorkspaceFormItem> {
+    const token = getWorkspaceAccessToken();
+    let created: WorkspaceFormItem;
+
+    if (token) {
+      try {
+        created = await createGoogleFormRemote(token, title, description, this.cloudUser?.email);
+      } catch {
+        created = createEmptyForm(title, description);
+      }
+    } else {
+      created = createEmptyForm(title, description);
+    }
+
+    const current = this.readStore<WorkspaceFormItem[]>('workspace_forms_v1', createSeedForms());
+    const next = [created, ...current.filter((f) => f.id !== created.id)];
+    this.writeStore('workspace_forms_v1', next);
+    return created;
+  }
+
+  async saveForm(
+    form: WorkspaceFormItem,
+    options?: { syncRemote?: boolean },
+  ): Promise<{ saved: WorkspaceFormItem; syncedRemote: boolean; cancelled?: boolean }> {
+    const updatedLocal: WorkspaceFormItem = {
+      ...form,
+      updatedAt: new Date().toISOString(),
+    };
+
+    const token = getWorkspaceAccessToken();
+    if (options?.syncRemote && token && form.source === 'google') {
+      const confirmed = await confirmWorkspaceAction({
+        title: 'Atualizar formulário no Google Forms?',
+        description: `As perguntas e informações de "${form.title}" serão atualizadas na sua conta Google.`,
+        confirmLabel: 'Atualizar no Google Forms',
+        cancelLabel: 'Cancelar',
+      });
+      if (!confirmed) {
+        return { saved: form, syncedRemote: false, cancelled: true };
+      }
+
+      const synced = await syncGoogleFormRemote(token, updatedLocal);
+      const current = this.readStore<WorkspaceFormItem[]>('workspace_forms_v1', []);
+      const next = current.map((f) => (f.id === synced.id ? synced : f));
+      this.writeStore('workspace_forms_v1', next);
+      return { saved: synced, syncedRemote: true };
+    }
+
+    const current = this.readStore<WorkspaceFormItem[]>('workspace_forms_v1', []);
+    const exists = current.some((f) => f.id === updatedLocal.id);
+    const next = exists
+      ? current.map((f) => (f.id === updatedLocal.id ? updatedLocal : f))
+      : [updatedLocal, ...current];
+    this.writeStore('workspace_forms_v1', next);
+    return { saved: updatedLocal, syncedRemote: false };
+  }
+
+  async deleteForm(formId: string): Promise<{ deleted: boolean; cancelled?: boolean }> {
+    const current = this.readStore<WorkspaceFormItem[]>('workspace_forms_v1', []);
+    const target = current.find((f) => f.id === formId);
+    if (!target) return { deleted: false };
+
+    const confirmed = await confirmWorkspaceAction({
+      title: 'Excluir formulário?',
+      description:
+        target.source === 'google'
+          ? `O formulário "${target.title}" será movido para a lixeira do Google Drive.`
+          : `O formulário local "${target.title}" e suas respostas serão removidos.`,
+      confirmLabel: 'Excluir',
+      cancelLabel: 'Cancelar',
+      danger: true,
+    });
+    if (!confirmed) return { deleted: false, cancelled: true };
+
+    const token = getWorkspaceAccessToken();
+    if (token && target.source === 'google') {
+      try {
+        await trashDriveFileRemote(token, target.id);
+      } catch {
+        // Ignore remote trash error if already trashed or scope missing
+      }
+    }
+
+    const next = current.filter((f) => f.id !== formId);
+    this.writeStore('workspace_forms_v1', next);
+    return { deleted: true };
+  }
+
+  async submitFormResponse(
+    formId: string,
+    answers: Record<string, string | string[]>,
+    respondentEmail?: string,
+  ): Promise<{ form: WorkspaceFormItem; response: FormResponseItem } | null> {
+    const current = this.readStore<WorkspaceFormItem[]>('workspace_forms_v1', []);
+    const target = current.find((f) => f.id === formId);
+    if (!target) return null;
+
+    const response = buildFormResponse(target, answers, respondentEmail || this.cloudUser?.email);
+    const updated: WorkspaceFormItem = {
+      ...target,
+      updatedAt: new Date().toISOString(),
+      responses: [response, ...(target.responses || [])],
+    };
+    const next = current.map((f) => (f.id === formId ? updated : f));
+    this.writeStore('workspace_forms_v1', next);
+    return { form: updated, response };
+  }
+
+  async refreshFormResponses(formId: string): Promise<WorkspaceFormItem | null> {
+    const current = this.readStore<WorkspaceFormItem[]>('workspace_forms_v1', []);
+    const target = current.find((f) => f.id === formId);
+    if (!target) return null;
+
+    const token = getWorkspaceAccessToken();
+    if (token && target.source === 'google') {
+      const responses = await fetchGoogleFormResponsesRemote(token, target.id);
+      const updated: WorkspaceFormItem = {
+        ...target,
+        responses,
+        updatedAt: new Date().toISOString(),
+      };
+      this.writeStore(
+        'workspace_forms_v1',
+        current.map((f) => (f.id === formId ? updated : f)),
+      );
+      return updated;
+    }
+    return target;
   }
 }
 

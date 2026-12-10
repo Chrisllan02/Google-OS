@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useRef, useEffect, useMemo, useCallback, useDeferredValue } from 'react';
 import {
   X,
   Bold,
@@ -58,6 +58,7 @@ import {
   Globe,
   Lock,
   WifiOff,
+  CloudUpload,
   ListTree,
   Layers,
   ArrowUpDown,
@@ -66,6 +67,7 @@ import { GoogleIcons } from '../GoogleIcons';
 import { AppOpenPayload, bridge, DashboardData, Permission, TaskItem } from '../../utils/GASBridge';
 import type { EnrichedDriveItem } from '../../utils/driveLogic';
 import { sanitizeHtml, escapeHtml, encodeBase64Utf8, decodeBase64Utf8 } from '../../utils/sanitize';
+import { askGemini, GeminiUnavailableError } from '../../utils/gemini';
 import {
   DEFAULT_PAGE_SETUP,
   PageSetupConfig,
@@ -166,6 +168,7 @@ export default function DocsApp({
   const [isStarred, setIsStarred] = useState<boolean>(() => Boolean(data?.isStarred ?? false));
   const [offlineAvailable, setOfflineAvailable] = useState<boolean>(true);
   const [saveState, setSaveState] = useState<'saved' | 'saving'>('saved');
+  const [syncingCloud, setSyncingCloud] = useState<boolean>(false);
 
   // Document Bundle State (Tabs, Comments, Versions, Page Setup)
   const [tabs, setTabs] = useState<DocTabSection[]>(() => getInitialDocSeed().tabs);
@@ -240,6 +243,7 @@ export default function DocsApp({
 
   const [showTranslateModal, setShowTranslateModal] = useState<boolean>(false);
   const [translateTargetLang, setTranslateTargetLang] = useState<'en' | 'es' | 'pt'>('en');
+  const [isTranslating, setIsTranslating] = useState<boolean>(false);
   const [isVoiceTyping, setIsVoiceTyping] = useState<boolean>(false);
 
   const [renamingTabId, setRenamingTabId] = useState<string | null>(null);
@@ -250,6 +254,18 @@ export default function DocsApp({
   const drawingCanvasRef = useRef<HTMLCanvasElement>(null);
   const isDrawingRef = useRef<boolean>(false);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const speechRecRef = useRef<{ stop: () => void } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      try {
+        speechRecRef.current?.stop();
+      } catch {
+        // ignore cleanup error
+      }
+      speechRecRef.current = null;
+    };
+  }, []);
 
   const toast = useCallback((msg: string) => showToast?.(msg), [showToast]);
 
@@ -309,14 +325,19 @@ export default function DocsApp({
     const seed = getInitialDocSeed();
     let loadedLegacyHtml = '';
     if (legacy.success && legacy.data) {
-      try {
-        const decoded = decodeBase64Utf8(legacy.data);
-        if (decoded.trim()) {
-          loadedLegacyHtml = sanitizeHtml(decoded);
-        }
-      } catch {
-        if (legacy.data.trim().startsWith('<')) {
-          loadedLegacyHtml = sanitizeHtml(legacy.data);
+      const trimmedLegacy = legacy.data.trim();
+      if (trimmedLegacy.startsWith('<')) {
+        loadedLegacyHtml = sanitizeHtml(trimmedLegacy);
+      } else {
+        try {
+          const decoded = decodeBase64Utf8(trimmedLegacy);
+          if (decoded.trim()) {
+            loadedLegacyHtml = sanitizeHtml(decoded);
+          }
+        } catch {
+          if (trimmedLegacy) {
+            loadedLegacyHtml = sanitizeHtml(`<p>${trimmedLegacy}</p>`);
+          }
         }
       }
     }
@@ -365,10 +386,23 @@ export default function DocsApp({
     loadDocumentById(data?.id || 'doc_local_new', data?.name || 'Documento sem título');
   }, [data?.id, data?.name, loadDocumentById]);
 
+  const pendingPersistRef = useRef<{ docId: string; bundle: PersistedDocBundle } | null>(null);
+
   useEffect(() => {
     return () => {
       if (saveTimerRef.current) {
         clearTimeout(saveTimerRef.current);
+      }
+      if (pendingPersistRef.current) {
+        try {
+          localStorage.setItem(
+            `workspace_docs_bundle_v2_${pendingPersistRef.current.docId}`,
+            JSON.stringify(pendingPersistRef.current.bundle),
+          );
+        } catch {
+          // Ignore storage quota errors
+        }
+        pendingPersistRef.current = null;
       }
     };
   }, []);
@@ -383,7 +417,7 @@ export default function DocsApp({
     }
   }, [activeTabId]);
 
-  // Persist bundle to localStorage + GASBridge
+  // Persist bundle to localStorage + GASBridge (debounced to avoid blocking every keystroke)
   const persistBundle = useCallback(
     (
       nextTabs: DocTabSection[],
@@ -403,14 +437,16 @@ export default function DocsApp({
         showLiveWordCount: nextLiveCount,
         lineSpacing: nextLineSpacing,
       };
-      try {
-        localStorage.setItem(`workspace_docs_bundle_v2_${targetDocId}`, JSON.stringify(bundle));
-      } catch {
-        // Ignore storage quota errors
-      }
+      pendingPersistRef.current = { docId: targetDocId, bundle };
 
       if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
       saveTimerRef.current = setTimeout(async () => {
+        try {
+          localStorage.setItem(`workspace_docs_bundle_v2_${targetDocId}`, JSON.stringify(bundle));
+        } catch {
+          // Ignore storage quota errors
+        }
+        pendingPersistRef.current = null;
         const primaryHtml = nextTabs[0]?.html || '';
         const encoded = encodeBase64Utf8(primaryHtml);
         await bridge.saveFileContent(targetDocId, encoded);
@@ -430,12 +466,29 @@ export default function DocsApp({
     });
   }, [activeTabId, comments, versions, pageSetup, persistBundle]);
 
-  // Live Document Stats & Outline
-  const stats = useMemo(() => computeDocumentStats(activeTab?.html || ''), [activeTab?.html]);
-  const outline = useMemo(() => extractDocumentOutline(activeTab?.html || ''), [activeTab?.html]);
+  const handleSyncDocToGoogle = useCallback(async () => {
+    if (!bridge.isRemoteDriveFile(activeDocId) || syncingCloud) return;
+    setSyncingCloud(true);
+    try {
+      const currentHtml = editorRef.current?.innerHTML ?? tabs[0]?.html ?? '';
+      const ok = await bridge.syncDocToGoogle(activeDocId, currentHtml, title);
+      if (ok) {
+        showToast?.('Documento salvo diretamente no Google Docs');
+      }
+    } catch {
+      showToast?.('Não foi possível salvar no Google Docs. Verifique sua conexão.');
+    } finally {
+      setSyncingCloud(false);
+    }
+  }, [activeDocId, syncingCloud, tabs, title, showToast]);
+
+  // Live Document Stats & Outline (deferred so typing never stalls on large docs)
+  const deferredActiveHtml = useDeferredValue(activeTab?.html || '');
+  const stats = useMemo(() => computeDocumentStats(deferredActiveHtml), [deferredActiveHtml]);
+  const outline = useMemo(() => extractDocumentOutline(deferredActiveHtml), [deferredActiveHtml]);
   const findMatchesCount = useMemo(
-    () => countMatchesInHtml(activeTab?.html || '', findQuery, matchCase),
-    [activeTab?.html, findQuery, matchCase]
+    () => countMatchesInHtml(deferredActiveHtml, findQuery, matchCase),
+    [deferredActiveHtml, findQuery, matchCase]
   );
 
   // Sync active formatting indicators with current cursor selection
@@ -915,44 +968,143 @@ export default function DocsApp({
     toast('Desenho / assinatura inserido no documento');
   };
 
-  // Translate Document
-  const handleTranslateDocument = () => {
-    const prefixMap = {
-      en: { tag: 'EN', heading: 'Translated Document (English)', note: 'Translated automatically via Google Docs' },
-      es: { tag: 'ES', heading: 'Documento Traducido (Español)', note: 'Traducido automáticamente vía Google Docs' },
-      pt: { tag: 'PT-BR', heading: 'Documento Traduzido (Português)', note: 'Revisão em Português' },
-    };
-    const meta = prefixMap[translateTargetLang];
-    const newTab: DocTabSection = {
-      id: `tab_tr_${Date.now()}`,
-      title: `[${meta.tag}] ${activeTab.title}`,
-      icon: '🌐',
-      html: `<div style="background:#EFF6FF;border:1px solid #BFDBFE;padding:8px 12px;border-radius:8px;font-size:12px;color:#1D4ED8;margin-bottom:16px;">🌐 <strong>${meta.heading}:</strong> ${meta.note}</div>${activeTab.html}`,
-    };
-    const nextTabs = [...tabs, newTab];
-    setTabs(nextTabs);
-    setActiveTabId(newTab.id);
-    persistBundle(nextTabs, comments, versions, pageSetup);
-    setShowTranslateModal(false);
-    toast(`Tradução criada na nova aba "${newTab.title}"`);
+  // Translate Document via real Gemini / Local AI
+  const handleTranslateDocument = async () => {
+    const plainText = stripHtmlToText(activeTab.html).trim();
+    if (!plainText) {
+      toast('O documento está vazio para traduzir.');
+      return;
+    }
+    const langMeta = {
+      en: { tag: 'EN', label: 'English' },
+      es: { tag: 'ES', label: 'Spanish (Español)' },
+      pt: { tag: 'PT-BR', label: 'Brazilian Portuguese (Português do Brasil)' },
+    }[translateTargetLang];
+
+    setIsTranslating(true);
+    try {
+      const { text: translated } = await askGemini({
+        task: 'generate',
+        prompt: `Translate the following document accurately into ${langMeta.label}. Preserve paragraph breaks and tone. Return ONLY the translated text without comments or extra headers:\n\n${plainText}`,
+      });
+      const paragraphs = translated
+        .split(/\n{2,}/)
+        .map((p) => p.trim())
+        .filter(Boolean)
+        .map((p) => `<p>${escapeHtml(p).replace(/\n/g, '<br/>')}</p>`)
+        .join('');
+
+      const newTab: DocTabSection = {
+        id: `tab_tr_${Date.now()}`,
+        title: `[${langMeta.tag}] ${activeTab.title}`,
+        icon: '🌐',
+        html: paragraphs || `<p>${escapeHtml(translated)}</p>`,
+      };
+      const nextTabs = [...tabs, newTab];
+      setTabs(nextTabs);
+      setActiveTabId(newTab.id);
+      persistBundle(nextTabs, comments, versions, pageSetup);
+      setShowTranslateModal(false);
+      toast(`Tradução concluída na aba "${newTab.title}"`);
+    } catch (err) {
+      if (err instanceof GeminiUnavailableError) {
+        toast('Configure a IA (Gemini ou Ollama) em Configurações → IA e Offline para traduzir.');
+      } else {
+        toast(err instanceof Error ? err.message : 'Falha ao traduzir o documento.');
+      }
+    } finally {
+      setIsTranslating(false);
+    }
   };
 
-  // Voice Typing Simulation / Web Speech API
+  // Real Web Speech API Voice Typing
   const handleToggleVoiceTyping = () => {
     if (isVoiceTyping) {
+      try {
+        speechRecRef.current?.stop();
+      } catch {
+        // ignore stop errors
+      }
+      speechRecRef.current = null;
       setIsVoiceTyping(false);
       toast('Digitação por voz encerrada');
       return;
     }
-    setIsVoiceTyping(true);
-    toast('Microfone ativo — ditando nota executiva...');
-    setTimeout(() => {
-      insertHtmlAtCursor(
-        `<p><em>[Nota ditada por voz]:</em> Priorizar entrega de testes automatizados e revisão de performance antes do fechamento da sprint.</p>`
-      );
+
+    interface BrowserSpeechEvent {
+      resultIndex: number;
+      results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }>;
+    }
+    interface BrowserSpeechErrorEvent {
+      error?: string;
+    }
+    interface BrowserSpeechRecognition {
+      lang: string;
+      continuous: boolean;
+      interimResults: boolean;
+      onresult: ((ev: BrowserSpeechEvent) => void) | null;
+      onerror: ((ev: BrowserSpeechErrorEvent) => void) | null;
+      onend: (() => void) | null;
+      start: () => void;
+      stop: () => void;
+    }
+    type SpeechCtor = new () => BrowserSpeechRecognition;
+    const win = window as unknown as {
+      SpeechRecognition?: SpeechCtor;
+      webkitSpeechRecognition?: SpeechCtor;
+    };
+    const SpeechRecognitionCtor = win.SpeechRecognition || win.webkitSpeechRecognition;
+
+    if (!SpeechRecognitionCtor) {
+      toast('Digitação por voz não suportada neste navegador.');
+      return;
+    }
+
+    try {
+      const recognition = new SpeechRecognitionCtor();
+      recognition.lang = 'pt-BR';
+      recognition.continuous = true;
+      recognition.interimResults = false;
+
+      recognition.onresult = (event) => {
+        let finalText = '';
+        for (let i = event.resultIndex; i < event.results.length; i += 1) {
+          if (event.results[i].isFinal) {
+            finalText += event.results[i][0].transcript;
+          }
+        }
+        const cleaned = finalText.trim();
+        if (cleaned) {
+          insertHtmlAtCursor(`<span>${escapeHtml(cleaned)} </span>`);
+        }
+      };
+
+      recognition.onerror = (event) => {
+        speechRecRef.current = null;
+        setIsVoiceTyping(false);
+        if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
+          toast('Permissão de microfone negada pelo navegador.');
+        } else if (event.error === 'no-speech') {
+          toast('Nenhuma fala detectada. Digitação por voz encerrada.');
+        } else {
+          toast('Erro no reconhecimento de voz.');
+        }
+      };
+
+      recognition.onend = () => {
+        speechRecRef.current = null;
+        setIsVoiceTyping(false);
+      };
+
+      speechRecRef.current = recognition;
+      recognition.start();
+      setIsVoiceTyping(true);
+      toast('Microfone ativo — fale para ditar no documento');
+    } catch {
+      speechRecRef.current = null;
       setIsVoiceTyping(false);
-      toast('Texto transcrito por voz inserido no documento');
-    }, 1200);
+      toast('Não foi possível iniciar o reconhecimento de voz.');
+    }
   };
 
   // Share Permissions
@@ -1003,9 +1155,9 @@ export default function DocsApp({
   // Keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'h') {
+      if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'h' || e.key.toLowerCase() === 'f')) {
         e.preventDefault();
-        setShowFindReplaceModal((v) => !v);
+        setShowFindReplaceModal(true);
       } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'c') {
         e.preventDefault();
         setShowWordCountModal((v) => !v);
@@ -1224,6 +1376,21 @@ export default function DocsApp({
               <MessageSquare size={15} />
               <span>{openCommentsCount}</span>
             </button>
+
+            {bridge.isRemoteDriveFile(activeDocId) && (
+              <button
+                type="button"
+                data-testid="docs-cloud-sync-btn"
+                aria-label="Salvar no Google Docs"
+                disabled={syncingCloud}
+                onClick={handleSyncDocToGoogle}
+                className="px-2.5 sm:px-3.5 py-1.5 sm:py-2 rounded-full bg-[#1A73E8] text-white hover:bg-[#1557B0] text-xs font-semibold flex items-center gap-1.5 shadow-sm disabled:opacity-60"
+                title="Gravar alterações diretamente no Google Docs"
+              >
+                <CloudUpload size={14} />
+                <span className="hidden sm:inline">{syncingCloud ? 'Salvando...' : 'Salvar no Docs'}</span>
+              </button>
+            )}
 
             <button
               type="button"
@@ -2781,8 +2948,15 @@ export default function DocsApp({
                   <input
                     data-testid="docs-find-input"
                     type="text"
+                    autoFocus
                     value={findQuery}
                     onChange={(e) => setFindQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && findQuery) {
+                        e.preventDefault();
+                        handleReplaceAction(false);
+                      }
+                    }}
                     placeholder="Palavra ou termo..."
                     className={`flex-1 min-w-0 px-3 py-2 rounded-xl border ${
                       isDarkMode ? 'bg-black/30 border-white/15' : 'bg-white border-black/15'
@@ -2801,6 +2975,12 @@ export default function DocsApp({
                   type="text"
                   value={replaceQuery}
                   onChange={(e) => setReplaceQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && findQuery) {
+                      e.preventDefault();
+                      handleReplaceAction(false);
+                    }
+                  }}
                   placeholder="Novo texto..."
                   className={`w-full px-3 py-2 rounded-xl border ${
                     isDarkMode ? 'bg-black/30 border-white/15' : 'bg-white border-black/15'
@@ -3274,15 +3454,21 @@ export default function DocsApp({
               <option value="pt">Português (Brasil)</option>
             </select>
             <div className="flex justify-end gap-2">
-              <button type="button" onClick={() => setShowTranslateModal(false)} className={`px-4 py-2 rounded-xl ${hoverBtn}`}>
+              <button
+                type="button"
+                onClick={() => setShowTranslateModal(false)}
+                disabled={isTranslating}
+                className={`px-4 py-2 rounded-xl ${hoverBtn} disabled:opacity-50`}
+              >
                 Cancelar
               </button>
               <button
                 type="button"
                 onClick={handleTranslateDocument}
-                className="px-5 py-2 rounded-xl bg-[#1A73E8] text-white font-semibold"
+                disabled={isTranslating}
+                className="px-5 py-2 rounded-xl bg-[#1A73E8] text-white font-semibold disabled:opacity-60"
               >
-                Traduzir
+                {isTranslating ? 'Traduzindo...' : 'Traduzir'}
               </button>
             </div>
           </div>

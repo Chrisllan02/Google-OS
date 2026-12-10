@@ -335,6 +335,50 @@ export const GoogleIcons = {
     );
   },
 
+  // 2025 Gradient Google Forms
+  Forms: ({ className = '', glass = false, ...props }: IconProps) => {
+    const id = useSafeId('forms');
+    const isGlass = Boolean(glass);
+    return (
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="-16 -4 96 96" className={className} {...props}>
+        {isGlass ? (
+          <g className="glass-paths" stroke="rgba(255, 255, 255, 0.75)" strokeWidth="1.2" strokeLinejoin="round" vectorEffect="non-scaling-stroke">
+            <path d="M 42,0 64,22 H 42 Z" fill="rgba(255, 255, 255, 0.85)" />
+            <path d="M 42,22 V 0 H 6 C 2.685,0 0,2.685 0,6 v 76 c 0,3.315 2.685,6 6,6 h 52 c 3.315,0 6,-2.685 6,-6 V 22 Z" fill="rgba(255, 255, 255, 0.35)" />
+            <circle cx="19" cy="41" r="3" fill="rgba(255, 255, 255, 0.95)" stroke="none" />
+            <rect x="26" y="38.5" width="22" height="5" rx="2.5" fill="rgba(255, 255, 255, 0.95)" stroke="none" />
+            <circle cx="19" cy="54" r="3" fill="rgba(255, 255, 255, 0.95)" stroke="none" />
+            <rect x="26" y="51.5" width="22" height="5" rx="2.5" fill="rgba(255, 255, 255, 0.95)" stroke="none" />
+            <circle cx="19" cy="67" r="3" fill="rgba(255, 255, 255, 0.95)" stroke="none" />
+            <rect x="26" y="64.5" width="16" height="5" rx="2.5" fill="rgba(255, 255, 255, 0.95)" stroke="none" />
+          </g>
+        ) : (
+          <>
+            <defs>
+              <linearGradient id={`${id}-bg`} x1="0" y1="0" x2="64" y2="88" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stopColor="#A855F7" />
+                <stop offset="50%" stopColor="#7248B9" />
+                <stop offset="100%" stopColor="#581C87" />
+              </linearGradient>
+              <linearGradient id={`${id}-fold`} x1="42" y1="0" x2="64" y2="22" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stopColor="#5B21B6" />
+                <stop offset="100%" stopColor="#3B0764" />
+              </linearGradient>
+            </defs>
+            <path d="M 42,22 V 0 H 8 C 3.58,0 0,3.58 0,8 v 72 c 0,4.42 3.58,8 8,8 h 48 c 4.42,0 8,-3.58 8,-8 V 22 Z" fill={`url(#${id}-bg)`} />
+            <path d="M 42,0 64,22 H 48 C 44.69,22 42,19.31 42,16 Z" fill={`url(#${id}-fold)`} />
+            <circle cx="19" cy="41" r="3.2" fill="#fff" />
+            <rect x="26" y="38.5" width="22" height="5" rx="2.5" fill="#fff" />
+            <circle cx="19" cy="54" r="3.2" fill="#fff" />
+            <rect x="26" y="51.5" width="22" height="5" rx="2.5" fill="#fff" />
+            <circle cx="19" cy="67" r="3.2" fill="#fff" />
+            <rect x="26" y="64.5" width="16" height="5" rx="2.5" fill="#fff" />
+          </>
+        )}
+      </svg>
+    );
+  },
+
   // 2025 Gradient Google Keep
   Keep: ({ className = '', glass = false, ...props }: IconProps) => {
     const id = useSafeId('keep');
@@ -556,10 +600,92 @@ export const GoogleIcons = {
     );
   },
 
+  // 2025 Gradient Google Chat
+  Chat: ({ className = '', glass = false, ...props }: IconProps) => {
+    const id = useSafeId('chat');
+    const isGlass = Boolean(glass);
+    return (
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="-4 -4 104 104" className={className} {...props}>
+        {isGlass ? (
+          <g className="glass-paths" stroke="rgba(255, 255, 255, 0.78)" strokeWidth="1.4" strokeLinejoin="round" vectorEffect="non-scaling-stroke">
+            <path fill="rgba(255, 255, 255, 0.45)" d="M18 12h44c6.6 0 12 5.4 12 12v28c0 6.6-5.4 12-12 12H30L12 80V24c0-6.6 5.4-12 12-12z" />
+            <path fill="rgba(255, 255, 255, 0.75)" d="M34 30h44c6.6 0 12 5.4 12 12v28c0 6.6-5.4 12-12 12H46l-18 12V42c0-6.6 5.4-12 12-12z" />
+          </g>
+        ) : (
+          <>
+            <defs>
+              <linearGradient id={`${id}-back`} x1="10" y1="10" x2="72" y2="72" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stopColor="#34D399" />
+                <stop offset="100%" stopColor="#059669" />
+              </linearGradient>
+              <linearGradient id={`${id}-front`} x1="28" y1="28" x2="90" y2="90" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stopColor="#10B981" />
+                <stop offset="60%" stopColor="#00AC47" />
+                <stop offset="100%" stopColor="#047857" />
+              </linearGradient>
+            </defs>
+            <path fill={`url(#${id}-back)`} d="M20 10h44c6.6 0 12 5.4 12 12v24c0 6.6-5.4 12-12 12H32L14 72V22c0-6.6 5.4-12 12-12z" />
+            <path fill="#00832D" d="M28 30h40c4.4 0 8 3.6 8 8v20H32l-4 3V30z" opacity="0.55" />
+            <path fill={`url(#${id}-front)`} d="M34 28h44c6.6 0 12 5.4 12 12v26c0 6.6-5.4 12-12 12H46L28 90V40c0-6.6 5.4-12 12-12z" />
+            <rect x="44" y="45" width="32" height="5.5" rx="2.75" fill="#FFFFFF" opacity="0.95" />
+            <rect x="44" y="56.5" width="22" height="5.5" rx="2.75" fill="#FFFFFF" opacity="0.88" />
+          </>
+        )}
+      </svg>
+    );
+  },
+
+  // Unified Multi-Account Hub (Mail + Calendar + Chat)
+  UnifiedHub: ({ className = '', glass = false, ...props }: IconProps) => {
+    const id = useSafeId('hub');
+    const isGlass = Boolean(glass);
+    return (
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" className={className} {...props}>
+        {isGlass ? (
+          <g className="glass-paths" stroke="rgba(255, 255, 255, 0.8)" strokeWidth="1.4" strokeLinejoin="round" vectorEffect="non-scaling-stroke">
+            <rect x="10" y="10" width="34" height="34" rx="10" fill="rgba(255,255,255,0.72)" />
+            <rect x="52" y="10" width="34" height="34" rx="10" fill="rgba(255,255,255,0.52)" />
+            <rect x="10" y="52" width="34" height="34" rx="10" fill="rgba(255,255,255,0.52)" />
+            <rect x="52" y="52" width="34" height="34" rx="10" fill="rgba(255,255,255,0.82)" />
+          </g>
+        ) : (
+          <>
+            <defs>
+              <linearGradient id={`${id}-tl`} x1="10" y1="10" x2="44" y2="44" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stopColor="#60A5FA" />
+                <stop offset="100%" stopColor="#2563EB" />
+              </linearGradient>
+              <linearGradient id={`${id}-tr`} x1="52" y1="10" x2="86" y2="44" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stopColor="#F87171" />
+                <stop offset="100%" stopColor="#EA4335" />
+              </linearGradient>
+              <linearGradient id={`${id}-bl`} x1="10" y1="52" x2="44" y2="86" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stopColor="#FBBF24" />
+                <stop offset="100%" stopColor="#F59E0B" />
+              </linearGradient>
+              <linearGradient id={`${id}-br`} x1="52" y1="52" x2="86" y2="86" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stopColor="#34D399" />
+                <stop offset="100%" stopColor="#059669" />
+              </linearGradient>
+            </defs>
+            <rect x="10" y="10" width="34" height="34" rx="10" fill={`url(#${id}-tl)`} />
+            <rect x="52" y="10" width="34" height="34" rx="10" fill={`url(#${id}-tr)`} />
+            <rect x="10" y="52" width="34" height="34" rx="10" fill={`url(#${id}-bl)`} />
+            <rect x="52" y="52" width="34" height="34" rx="10" fill={`url(#${id}-br)`} />
+            <circle cx="48" cy="48" r="11" fill="#FFFFFF" />
+            <circle cx="48" cy="48" r="5.5" fill="#2563EB" />
+          </>
+        )}
+      </svg>
+    );
+  },
+
   GmailGlass: (props: IconProps) => <GoogleIcons.Gmail {...props} />,
   DriveGlass: (props: IconProps) => <GoogleIcons.Drive {...props} />,
   DocsGlass: (props: IconProps) => <GoogleIcons.Docs {...props} />,
   SheetsGlass: (props: IconProps) => <GoogleIcons.Sheets {...props} />,
   SlidesGlass: (props: IconProps) => <GoogleIcons.Slides {...props} />,
+  FormsGlass: (props: IconProps) => <GoogleIcons.Forms {...props} />,
   MeetGlass: (props: IconProps) => <GoogleIcons.Meet {...props} />,
+  ChatGlass: (props: IconProps) => <GoogleIcons.Chat {...props} />,
 };

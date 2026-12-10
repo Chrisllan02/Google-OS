@@ -71,6 +71,7 @@ import { testLocalAIConnection } from '../../utils/gemini';
 import { GoogleSignInButton } from '../GoogleSignInButton';
 import { PWAInstallButton } from '../PWAStatusBar';
 import { useOnlineStatus } from '../../hooks/usePWAInstall';
+import { makeInitialsAvatar, resolvePreferredAvatar } from '../../utils/avatars';
 
 interface SettingsAppProps {
   onClose: () => void;
@@ -133,16 +134,28 @@ export default function SettingsApp({
   // Interactive Modals
   const [showAccountModal, setShowAccountModal] = useState(false);
   const [showPasswordModal, setShowPasswordModal] = useState(false);
-  const [newPasswordInput, setNewPasswordInput] = useState('');
-  const [confirmPasswordInput, setConfirmPasswordInput] = useState('');
-  const [passwordError, setPasswordError] = useState('');
   const [showPlanModal, setShowPlanModal] = useState(false);
   const [showClearCacheConfirm, setShowClearCacheConfirm] = useState(false);
   const [showSignOutConfirm, setShowSignOutConfirm] = useState(false);
   const [mfaEnabled, setMfaEnabled] = useState<boolean>(false);
   const [liveDriveFiles, setLiveDriveFiles] = useState<DriveItem[]>(data?.files || []);
+  const [driveQuota, setDriveQuota] = useState<{
+    limitBytes: number;
+    usageBytes: number;
+    usageInDriveBytes: number;
+    usageInDriveTrashBytes: number;
+  } | null>(null);
+  const [browserNotifPermission, setBrowserNotifPermission] = useState<
+    NotificationPermission | 'unsupported'
+  >(() =>
+    typeof window !== 'undefined' && 'Notification' in window
+      ? Notification.permission
+      : 'unsupported'
+  );
 
-  const toast = (msg: string) => (showToast ? showToast(msg) : console.log(msg));
+  const toast = (msg: string) => {
+    if (showToast) showToast(msg);
+  };
 
   const handleSaveAIConfig = (e?: React.FormEvent) => {
     e?.preventDefault();
@@ -190,6 +203,7 @@ export default function SettingsApp({
 
   useEffect(() => {
     localStorage.setItem(WORKSPACE_SETTINGS_KEY, JSON.stringify(settings));
+    bridge.persistCloudPreference(WORKSPACE_SETTINGS_KEY, settings);
   }, [settings]);
 
   useEffect(() => {
@@ -199,14 +213,18 @@ export default function SettingsApp({
     bridge.getAllDriveItems().then((items) => {
       if (Array.isArray(items)) setLiveDriveFiles(items);
     }).catch(() => {});
-  }, []);
+    bridge.getDriveStorageQuota().then((quota) => {
+      if (quota && quota.limitBytes > 0) {
+        setDriveQuota(quota);
+      }
+    }).catch(() => {});
+  }, [hasWorkspaceToken]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       if (showPasswordModal) {
         setShowPasswordModal(false);
-        setPasswordError('');
         return;
       }
       if (showAccountModal) {
@@ -248,15 +266,34 @@ export default function SettingsApp({
     onClose,
   ]);
 
-  const storageStats = useMemo(
-    () =>
-      computeWorkspaceStorageStats(
-        liveDriveFiles,
-        (data?.emails || []).length,
-        settings.storagePlanGb
-      ),
-    [liveDriveFiles, data?.emails, settings.storagePlanGb]
-  );
+  const storageStats = useMemo(() => {
+    if (driveQuota && driveQuota.limitBytes > 0) {
+      const toGb = (bytes: number) => Number((bytes / (1024 * 1024 * 1024)).toFixed(2));
+      const planGb = Math.max(1, Math.round(driveQuota.limitBytes / (1024 * 1024 * 1024)));
+      const totalUsedGb = toGb(driveQuota.usageBytes);
+      const driveGb = toGb(driveQuota.usageInDriveBytes);
+      const trashGb = toGb(driveQuota.usageInDriveTrashBytes);
+      const otherGb = Math.max(0, Number((totalUsedGb - driveGb - trashGb).toFixed(2)));
+      const percentUsed = Math.min(100, Math.round((driveQuota.usageBytes / driveQuota.limitBytes) * 100));
+      return {
+        planGb,
+        totalUsedGb,
+        percentUsed,
+        isLiveQuota: true,
+        categories: [
+          { id: 'drive' as const, label: 'Google Drive (arquivos ativos)', usedGb: driveGb, color: '#1A73E8' },
+          { id: 'gmail' as const, label: 'Gmail, Fotos e outros serviços', usedGb: otherGb, color: '#EA4335' },
+          { id: 'media' as const, label: 'Lixeira do Drive', usedGb: trashGb, color: '#FBBC04' },
+        ],
+      };
+    }
+    const local = computeWorkspaceStorageStats(
+      liveDriveFiles,
+      (data?.emails || []).length,
+      settings.storagePlanGb
+    );
+    return { ...local, isLiveQuota: false };
+  }, [driveQuota, liveDriveFiles, data?.emails, settings.storagePlanGb]);
 
   const handleToggleTheme = () => {
     if (toggleTheme) {
@@ -266,12 +303,46 @@ export default function SettingsApp({
     }
   };
 
-  const toggleNotificationKey = (key: keyof WorkspaceNotificationSettings, label: string) => {
+  const requestBrowserNotifications = async (sendTest = false) => {
+    if (typeof window === 'undefined' || !('Notification' in window)) {
+      setBrowserNotifPermission('unsupported');
+      toast('Este navegador não suporta notificações nativas.');
+      return;
+    }
+    try {
+      const permission = await Notification.requestPermission();
+      setBrowserNotifPermission(permission);
+      if (permission === 'granted') {
+        if (sendTest) {
+          new Notification('Workspace OS', {
+            body: 'Notificações do navegador ativadas com sucesso.',
+          });
+        }
+        toast('Notificações do navegador autorizadas.');
+      } else if (permission === 'denied') {
+        toast('Permissão de notificação bloqueada no navegador.');
+      }
+    } catch {
+      toast('Não foi possível solicitar permissão de notificação.');
+    }
+  };
+
+  const toggleNotificationKey = async (key: keyof WorkspaceNotificationSettings, label: string) => {
     const nextVal = !settings.notifications[key];
     setSettings((prev) => ({
       ...prev,
       notifications: { ...prev.notifications, [key]: nextVal },
     }));
+    if (
+      nextVal &&
+      key !== 'doNotDisturb' &&
+      key !== 'soundEffects' &&
+      typeof window !== 'undefined' &&
+      'Notification' in window &&
+      Notification.permission === 'default'
+    ) {
+      await requestBrowserNotifications(false);
+    }
     toast(`${label} ${nextVal ? 'ativado' : 'desativado'}`);
   };
 
@@ -287,6 +358,7 @@ export default function SettingsApp({
   const handleSaveNickname = () => {
     const trimmed = nicknameInput.trim();
     localStorage.setItem('workspace_nickname', trimmed);
+    bridge.persistCloudPreference('workspace_nickname', trimmed);
     onUpdateNickname?.(trimmed);
     toast(trimmed ? `Apelido "${trimmed}" salvo` : 'Apelido removido');
   };
@@ -297,33 +369,6 @@ export default function SettingsApp({
     setSettings((prev) => ({ ...prev, displayName: trimmed }));
     setEditingDisplayName(false);
     toast(`Nome de exibição atualizado para "${trimmed}"`);
-  };
-
-  const handleChangePassword = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (newPasswordInput.length < 6) {
-      setPasswordError('A senha deve ter pelo menos 6 caracteres.');
-      toast('A senha deve ter pelo menos 6 caracteres');
-      return;
-    }
-    if (newPasswordInput !== confirmPasswordInput) {
-      setPasswordError('As senhas digitadas não conferem.');
-      toast('As senhas não conferem');
-      return;
-    }
-    setPasswordError('');
-    const todayIso = new Date().toISOString().split('T')[0];
-    setSettings((prev) => ({ ...prev, lastPasswordChange: todayIso }));
-    setNewPasswordInput('');
-    setConfirmPasswordInput('');
-    setShowPasswordModal(false);
-    toast('Senha da conta atualizada com sucesso');
-  };
-
-  const handleSelectPlan = (planGb: 15 | 100 | 2000, label: string) => {
-    setSettings((prev) => ({ ...prev, storagePlanGb: planGb }));
-    setShowPlanModal(false);
-    toast(`Plano atualizado para ${label}`);
   };
 
   const handleClearCache = () => {
@@ -358,10 +403,10 @@ export default function SettingsApp({
   };
 
   const cardSurface = isDarkMode
-    ? 'bg-white/5 border-white/10'
-    : 'bg-white border-gray-200';
-  const rowDivider = isDarkMode ? 'border-white/10' : 'border-gray-100';
-  const mutedText = isDarkMode ? 'text-white/60' : 'text-gray-500';
+    ? 'bg-[#1B1C22] border-white/[0.08] shadow-[0_1px_2px_rgba(0,0,0,0.28)]'
+    : 'bg-white border-black/[0.06] shadow-[0_1px_3px_rgba(15,23,42,0.04)]';
+  const rowDivider = isDarkMode ? 'border-white/[0.08]' : 'border-black/[0.06]';
+  const mutedText = isDarkMode ? 'text-white/55' : 'text-[#6E6E73]';
 
   const tabs: Array<{ id: typeof activeTab; label: string; icon: React.ComponentType<{ size?: number; className?: string }> }> = [
     { id: 'profile', label: 'Perfil', icon: User },
@@ -389,17 +434,17 @@ export default function SettingsApp({
   return (
     <div
       className={`relative flex flex-col md:flex-row h-full overflow-hidden transition-colors duration-300 font-sans ${
-        isDarkMode ? 'bg-[#191919] text-white' : 'bg-[#F0F2F5] text-[#202124]'
+        isDarkMode ? 'bg-[#121318] text-[#F5F5F7]' : 'bg-[#F5F5F7] text-[#1D1D1F]'
       }`}
     >
       {/* Desktop/Tablet Sidebar */}
       <aside
         className={`hidden md:flex w-56 lg:w-64 border-r shrink-0 flex-col ${
-          isDarkMode ? 'border-white/10 bg-white/[0.02]' : 'border-black/5 bg-white'
+          isDarkMode ? 'border-white/[0.08] bg-[#17181E]' : 'border-black/[0.07] bg-[#ECEEF2]/75'
         }`}
       >
-        <div className={`h-16 flex items-center px-6 border-b ${isDarkMode ? 'border-white/10' : 'border-black/5'} shrink-0`}>
-          <span className="text-xl font-medium tracking-tight">Configurações</span>
+        <div className={`h-16 flex items-center px-6 border-b ${isDarkMode ? 'border-white/[0.08]' : 'border-black/[0.06]'} shrink-0`}>
+          <span className="text-lg font-semibold tracking-[-0.02em]">Configurações</span>
         </div>
 
         <nav className="p-3 space-y-1">
@@ -408,48 +453,44 @@ export default function SettingsApp({
               key={tab.id}
               type="button"
               onClick={() => setActiveTab(tab.id)}
-              className={`w-full flex items-center gap-3 px-4 py-2.5 rounded-xl text-sm font-medium transition-colors whitespace-nowrap ${
+              className={`w-full flex items-center gap-3 px-3.5 py-2 rounded-xl text-[13px] font-medium transition-colors whitespace-nowrap ${
                 activeTab === tab.id
                   ? isDarkMode
-                    ? 'bg-[#8AB4F8]/20 text-[#8AB4F8]'
-                    : 'bg-[#E8F0FE] text-[#174EA6]'
+                    ? 'bg-[#0A84FF]/20 text-[#64B5FF]'
+                    : 'bg-[#0071E3]/10 text-[#0071E3]'
                   : isDarkMode
-                  ? 'text-white/75 hover:bg-white/5 hover:text-white'
-                  : 'text-gray-600 hover:bg-gray-100 hover:text-black'
+                  ? 'text-white/70 hover:bg-white/[0.06] hover:text-white'
+                  : 'text-[#515154] hover:bg-black/[0.045] hover:text-[#1D1D1F]'
               }`}
             >
-              <tab.icon size={18} />
+              <tab.icon size={17} />
               <span>{tab.label}</span>
             </button>
           ))}
         </nav>
 
-        <div className={`mt-auto p-4 border-t ${isDarkMode ? 'border-white/10' : 'border-black/5'}`}>
+        <div className={`mt-auto p-3 border-t ${isDarkMode ? 'border-white/[0.08]' : 'border-black/[0.06]'}`}>
           <button
             type="button"
             onClick={() => setShowSignOutConfirm(true)}
-            className="w-full flex items-center gap-3 px-4 py-2.5 rounded-xl text-sm font-medium text-red-500 hover:bg-red-500/10 transition-colors"
+            className="w-full flex items-center gap-3 px-3.5 py-2 rounded-xl text-[13px] font-medium text-[#FF3B30] hover:bg-[#FF3B30]/10 transition-colors"
           >
-            <LogOut size={18} />
+            <LogOut size={17} />
             <span>Sair da conta</span>
           </button>
         </div>
       </aside>
 
       {/* Main Content Area */}
-      <div
-        className={`flex-1 flex flex-col h-full min-w-0 overflow-hidden ${
-          isDarkMode ? '' : 'bg-white md:m-4 md:rounded-2xl md:shadow-sm md:border border-gray-200'
-        }`}
-      >
+      <div className="flex-1 flex flex-col h-full min-w-0 overflow-hidden">
         <header
           className={`min-h-[56px] md:h-16 flex items-center justify-between gap-2 px-4 sm:px-6 md:px-8 border-b shrink-0 ${
-            isDarkMode ? 'border-white/10 bg-[#191919]/80' : 'border-gray-100'
+            isDarkMode ? 'border-white/[0.08] bg-[#121318]/90' : 'border-black/[0.06] bg-[#F5F5F7]/90'
           }`}
         >
           <div className="min-w-0">
             <span className="md:hidden text-[11px] font-medium opacity-60 block leading-tight">Configurações</span>
-            <h2 className="text-base sm:text-lg font-medium truncate">
+            <h2 className="text-base sm:text-lg font-semibold tracking-[-0.02em] truncate">
               {tabs.find((t) => t.id === activeTab)?.label}
             </h2>
           </div>
@@ -515,9 +556,19 @@ export default function SettingsApp({
               <>
                 <div className={`flex flex-col sm:flex-row items-start sm:items-center gap-6 p-6 rounded-2xl border ${cardSurface}`}>
                   <img
-                    src={data?.user?.avatar}
+                    src={resolvePreferredAvatar(
+                      [cloudUser?.avatar, data?.user?.avatar],
+                      settings.displayName || data?.user?.name || 'Usuário',
+                    )}
                     alt={settings.displayName}
-                    className={`w-20 h-20 rounded-full border-2 shrink-0 ${
+                    referrerPolicy="no-referrer"
+                    onError={(e) => {
+                      e.currentTarget.onerror = null;
+                      e.currentTarget.src = makeInitialsAvatar(
+                        settings.displayName || data?.user?.name || 'Usuário',
+                      );
+                    }}
+                    className={`w-20 h-20 rounded-full object-cover border-2 shrink-0 ${
                       isDarkMode ? 'border-white/15' : 'border-gray-200'
                     }`}
                   />
@@ -620,18 +671,15 @@ export default function SettingsApp({
 
                   <button
                     type="button"
-                    onClick={() => {
-                      setPasswordError('');
-                      setShowPasswordModal(true);
-                    }}
+                    onClick={() => setShowPasswordModal(true)}
                     className={`w-full text-left p-4 flex items-center justify-between gap-2 ${
                       isDarkMode ? 'hover:bg-white/5' : 'hover:bg-gray-50'
                     } transition-colors`}
                   >
                     <div className="min-w-0">
-                      <div className="text-sm font-medium">Senha da conta</div>
-                      <div className={`text-xs ${mutedText} tabular-nums`}>
-                        Última alteração em {new Date(settings.lastPasswordChange).toLocaleDateString('pt-BR')}
+                      <div className="text-sm font-medium">Senha e login da Conta Google</div>
+                      <div className={`text-xs ${mutedText}`}>
+                        Gerenciada diretamente em myaccount.google.com/security
                       </div>
                     </div>
                     <ChevronRight size={18} className={`${mutedText} shrink-0`} />
@@ -816,40 +864,66 @@ export default function SettingsApp({
               </div>
             )}
 
-            {/* TAB 3: NOTIFICAÇÕES (100% persistente) */}
+            {/* TAB 3: NOTIFICAÇÕES (100% persistente + Web Notifications API) */}
             {activeTab === 'notifications' && (
-              <div className={`rounded-2xl border overflow-hidden ${cardSurface}`}>
-                {notificationRows.map((row, idx) => {
-                  const active = settings.notifications[row.key];
-                  return (
-                    <div
-                      key={row.key}
-                      className={`p-4 flex items-center justify-between gap-4 ${
-                        idx < notificationRows.length - 1 ? `border-b ${rowDivider}` : ''
-                      }`}
-                    >
-                      <div className="flex items-center gap-3.5 min-w-0">
-                        <row.icon size={19} className={mutedText} />
-                        <div className="min-w-0">
-                          <div className="text-sm font-medium">{row.label}</div>
-                          <div className={`text-xs ${mutedText} truncate`}>{row.desc}</div>
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        aria-label={`Alternar ${row.label}`}
-                        onClick={() => toggleNotificationKey(row.key, row.label)}
-                        className="text-[#1A73E8] shrink-0"
-                      >
-                        {active ? (
-                          <ToggleRight size={34} className="fill-blue-500/20" />
-                        ) : (
-                          <ToggleLeft size={34} className="text-gray-400" />
-                        )}
-                      </button>
+              <div className="space-y-4">
+                <div className={`rounded-2xl border p-4 flex flex-wrap items-center justify-between gap-3 ${cardSurface}`}>
+                  <div className="min-w-0">
+                    <div className="text-sm font-semibold">Notificações nativas do navegador</div>
+                    <div className={`text-xs ${mutedText}`}>
+                      {browserNotifPermission === 'granted'
+                        ? 'Permissão concedida pelo navegador para alertas na área de trabalho.'
+                        : browserNotifPermission === 'denied'
+                        ? 'Bloqueado nas configurações do navegador. Libere o cadeado na barra de endereços.'
+                        : browserNotifPermission === 'unsupported'
+                        ? 'Este navegador não disponibiliza a API de notificações.'
+                        : 'Autorize o navegador para receber alertas reais de e-mail, agenda e tarefas.'}
                     </div>
-                  );
-                })}
+                  </div>
+                  {browserNotifPermission !== 'unsupported' && (
+                    <button
+                      type="button"
+                      onClick={() => requestBrowserNotifications(true)}
+                      className="px-3.5 py-2 rounded-lg bg-[#1A73E8] hover:bg-[#1557B0] text-white text-xs font-semibold shrink-0"
+                    >
+                      {browserNotifPermission === 'granted' ? 'Testar notificação' : 'Permitir notificações'}
+                    </button>
+                  )}
+                </div>
+
+                <div className={`rounded-2xl border overflow-hidden ${cardSurface}`}>
+                  {notificationRows.map((row, idx) => {
+                    const active = settings.notifications[row.key];
+                    return (
+                      <div
+                        key={row.key}
+                        className={`p-4 flex items-center justify-between gap-4 ${
+                          idx < notificationRows.length - 1 ? `border-b ${rowDivider}` : ''
+                        }`}
+                      >
+                        <div className="flex items-center gap-3.5 min-w-0">
+                          <row.icon size={19} className={mutedText} />
+                          <div className="min-w-0">
+                            <div className="text-sm font-medium">{row.label}</div>
+                            <div className={`text-xs ${mutedText} truncate`}>{row.desc}</div>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          aria-label={`Alternar ${row.label}`}
+                          onClick={() => toggleNotificationKey(row.key, row.label)}
+                          className="text-[#1A73E8] shrink-0"
+                        >
+                          {active ? (
+                            <ToggleRight size={34} className="fill-blue-500/20" />
+                          ) : (
+                            <ToggleLeft size={34} className="text-gray-400" />
+                          )}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
             )}
 
@@ -882,8 +956,13 @@ export default function SettingsApp({
                     </div>
                   </div>
                   <h3 className="text-base font-semibold">Armazenamento do Google Workspace</h3>
-                  <p className={`${mutedText} text-sm mt-1 mb-5 tabular-nums`}>
+                  <p className={`${mutedText} text-sm mt-1 tabular-nums`}>
                     {storageStats.totalUsedGb} GB de {storageStats.planGb} GB em uso
+                  </p>
+                  <p className={`${mutedText} text-[11px] mt-1 mb-5`}>
+                    {storageStats.isLiveQuota
+                      ? 'Cota oficial lida em tempo real da sua conta Google Drive.'
+                      : 'Conecte sua Conta Google para consultar sua cota oficial em tempo real.'}
                   </p>
 
                   <div className="flex flex-wrap items-center justify-center gap-3">
@@ -892,7 +971,7 @@ export default function SettingsApp({
                       onClick={() => setShowPlanModal(true)}
                       className="bg-[#1A73E8] hover:bg-[#1557B0] text-white px-5 py-2.5 rounded-lg text-xs font-semibold transition-colors"
                     >
-                      Gerenciar plano de armazenamento
+                      Gerenciar armazenamento no Google One
                     </button>
                     {onOpenApp && (
                       <button
@@ -1501,84 +1580,54 @@ export default function SettingsApp({
         </div>
       )}
 
-      {/* Modal: Alterar Senha */}
+      {/* Modal: Segurança da Conta Google */}
       {showPasswordModal && (
         <div
-          onClick={() => {
-            setShowPasswordModal(false);
-            setPasswordError('');
-          }}
+          onClick={() => setShowPasswordModal(false)}
           className="absolute inset-0 z-50 bg-black/55 backdrop-blur-sm flex items-center justify-center p-4"
         >
-          <form
-            onSubmit={handleChangePassword}
-            noValidate
+          <div
             onClick={(e) => e.stopPropagation()}
             className={`w-full max-w-sm rounded-2xl border p-6 shadow-2xl space-y-4 ${isDarkMode ? 'bg-[#242529] border-white/10 text-white' : 'bg-white border-gray-200 text-[#202124]'}`}
           >
             <div className="flex items-center justify-between">
               <h3 className="text-base font-semibold flex items-center gap-2">
-                <KeyRound size={17} className="text-[#1A73E8]" /> Alterar senha
+                <KeyRound size={17} className="text-[#1A73E8]" /> Senha da Conta Google
               </h3>
               <button
                 type="button"
-                onClick={() => {
-                  setShowPasswordModal(false);
-                  setPasswordError('');
-                }}
-                aria-label="Cancelar alteração de senha"
+                onClick={() => setShowPasswordModal(false)}
+                aria-label="Fechar segurança da conta"
                 className="p-1 rounded-full hover:bg-black/10"
               >
                 <X size={18} />
               </button>
             </div>
-            <input
-              type="password"
-              aria-label="Nova senha"
-              placeholder="Nova senha (mín. 6 caracteres)"
-              value={newPasswordInput}
-              onChange={(e) => {
-                setNewPasswordInput(e.target.value);
-                if (passwordError) setPasswordError('');
-              }}
-              className="w-full px-3 py-2 rounded-lg border border-current/15 bg-transparent text-sm outline-none focus:border-[#1A73E8]"
-            />
-            <input
-              type="password"
-              aria-label="Confirmar nova senha"
-              placeholder="Confirmar nova senha"
-              value={confirmPasswordInput}
-              onChange={(e) => {
-                setConfirmPasswordInput(e.target.value);
-                if (passwordError) setPasswordError('');
-              }}
-              className="w-full px-3 py-2 rounded-lg border border-current/15 bg-transparent text-sm outline-none focus:border-[#1A73E8]"
-            />
-            {passwordError && (
-              <p role="alert" className="text-xs text-red-600 dark:text-red-400 font-medium">
-                {passwordError}
-              </p>
-            )}
+            <p className={`text-xs leading-relaxed ${mutedText}`}>
+              Por segurança, sua senha é protegida diretamente pelo Google Sign-In e nunca trafega por aplicativos de terceiros. Para alterar senha, chaves de acesso ou recuperação, abra o painel oficial da sua Conta Google.
+            </p>
             <div className="flex justify-end gap-2">
               <button
                 type="button"
-                onClick={() => {
-                  setShowPasswordModal(false);
-                  setPasswordError('');
-                }}
+                onClick={() => setShowPasswordModal(false)}
                 className="px-3.5 py-2 rounded-lg text-xs hover:bg-black/10"
               >
-                Cancelar
+                Fechar
               </button>
-              <button type="submit" className="px-4 py-2 rounded-lg bg-[#1A73E8] text-white text-xs font-semibold">
-                Atualizar senha
-              </button>
+              <a
+                href="https://myaccount.google.com/security"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="px-4 py-2 rounded-lg bg-[#1A73E8] hover:bg-[#1557B0] text-white text-xs font-semibold inline-flex items-center gap-1.5"
+              >
+                Abrir Conta Google <ExternalLink size={13} />
+              </a>
             </div>
-          </form>
+          </div>
         </div>
       )}
 
-      {/* Modal: Planos de Armazenamento */}
+      {/* Modal: Armazenamento Google One */}
       {showPlanModal && (
         <div
           onClick={() => setShowPlanModal(false)}
@@ -1586,40 +1635,47 @@ export default function SettingsApp({
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className={`w-full max-w-lg rounded-2xl border p-6 shadow-2xl space-y-4 ${isDarkMode ? 'bg-[#242529] border-white/10 text-white' : 'bg-white border-gray-200 text-[#202124]'}`}
+            className={`w-full max-w-md rounded-2xl border p-6 shadow-2xl space-y-4 ${isDarkMode ? 'bg-[#242529] border-white/10 text-white' : 'bg-white border-gray-200 text-[#202124]'}`}
           >
             <div className="flex items-center justify-between">
-              <h3 className="text-base font-semibold">Planos Google One & Workspace</h3>
+              <h3 className="text-base font-semibold">Armazenamento Google One</h3>
               <button type="button" onClick={() => setShowPlanModal(false)} aria-label="Fechar planos" className="p-1 rounded-full hover:bg-black/10">
                 <X size={18} />
               </button>
             </div>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              {[
-                { gb: 15 as const, label: 'Básico · 15 GB', price: 'Gratuito' },
-                { gb: 100 as const, label: 'Standard · 100 GB', price: 'R$ 9,90/mês' },
-                { gb: 2000 as const, label: 'Premium · 2 TB', price: 'R$ 38,90/mês' },
-              ].map((p) => {
-                const isCurrent = settings.storagePlanGb === p.gb;
-                return (
-                  <button
-                    key={p.gb}
-                    type="button"
-                    onClick={() => handleSelectPlan(p.gb, p.label)}
-                    className={`p-4 rounded-xl border text-left transition-all space-y-2 ${
-                      isCurrent ? 'border-[#1A73E8] bg-[#1A73E8]/10' : 'border-current/15 hover:border-[#1A73E8]'
-                    }`}
-                  >
-                    <div className="text-xs font-semibold">{p.label}</div>
-                    <div className="text-sm font-bold tabular-nums">{p.price}</div>
-                    {isCurrent && (
-                      <div className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#1A73E8]">
-                        <Check size={12} /> Plano atual
-                      </div>
-                    )}
-                  </button>
-                );
-              })}
+            <div className={`p-4 rounded-xl border text-xs space-y-1.5 ${isDarkMode ? 'border-white/10 bg-white/5' : 'border-gray-200 bg-gray-50'}`}>
+              <div className="flex items-center justify-between">
+                <span className={mutedText}>Capacidade atual da conta</span>
+                <span className="font-semibold tabular-nums">{storageStats.planGb} GB</span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className={mutedText}>Espaço em uso</span>
+                <span className="font-semibold tabular-nums">{storageStats.totalUsedGb} GB ({storageStats.percentUsed}%)</span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className={mutedText}>Origem dos dados</span>
+                <span className="font-semibold">{storageStats.isLiveQuota ? 'API Google Drive' : 'Estimativa local'}</span>
+              </div>
+            </div>
+            <p className={`text-xs leading-relaxed ${mutedText}`}>
+              Alterações de plano e faturamento são realizadas diretamente na página oficial do Google One vinculada à sua conta.
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowPlanModal(false)}
+                className="px-3.5 py-2 rounded-lg text-xs hover:bg-black/10"
+              >
+                Fechar
+              </button>
+              <a
+                href="https://one.google.com/storage"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="px-4 py-2 rounded-lg bg-[#1A73E8] hover:bg-[#1557B0] text-white text-xs font-semibold inline-flex items-center gap-1.5"
+              >
+                Gerenciar no Google One <ExternalLink size={13} />
+              </a>
             </div>
           </div>
         </div>

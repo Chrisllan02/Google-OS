@@ -47,9 +47,12 @@ import {
   ArrowUp,
   ArrowDown,
   ShieldCheck,
+  RefreshCw,
+  Film,
 } from 'lucide-react';
 import { GoogleIcons } from '../GoogleIcons';
 import { AppOpenPayload, bridge, ContactItem, DashboardData, FileVersion, TaskItem } from '../../utils/GASBridge';
+import type { DriveStorageQuota } from '../../utils/googleWorkspaceApi';
 import ContextMenu, { ContextMenuItem } from '../ContextMenu';
 import {
   DriveCategory,
@@ -67,6 +70,7 @@ import {
   filterAndSortDriveItems,
   calculateStorageBreakdown,
   isDescendantFolder,
+  isDriveItemOwnedByMe,
 } from '../../utils/driveLogic';
 
 interface DriveAppProps {
@@ -88,6 +92,8 @@ const renderItemIcon = (item: EnrichedDriveItem, className = 'w-6 h-6') => {
       return <GoogleIcons.Docs className={className} />;
     case 'image':
       return <ImageIcon className={`${className} text-rose-500`} />;
+    case 'video':
+      return <Film className={`${className} text-violet-500`} />;
     case 'pdf':
       return <FileText className={`${className} text-red-500`} />;
     case 'folder':
@@ -109,6 +115,7 @@ const TYPE_LABEL_MAP: Record<string, string> = {
   slide: 'Apresentação do Google Slides',
   pdf: 'Documento PDF',
   image: 'Imagem',
+  video: 'Vídeo',
 };
 
 export default function DriveApp({
@@ -162,6 +169,7 @@ export default function DriveApp({
 
   const [versionItem, setVersionItem] = useState<EnrichedDriveItem | null>(null);
   const [previewItem, setPreviewItem] = useState<EnrichedDriveItem | null>(null);
+  const [failedThumbIds, setFailedThumbIds] = useState<Record<string, boolean>>({});
   const [showShortcutsModal, setShowShortcutsModal] = useState(false);
   const [showColorPickerForId, setShowColorPickerForId] = useState<string | null>(null);
   const [undoTrashBanner, setUndoTrashBanner] = useState<{ ids: string[]; label: string } | null>(null);
@@ -176,6 +184,14 @@ export default function DriveApp({
   const [draggingItemId, setDraggingItemId] = useState<string | null>(null);
   const [dragOverFolderId, setDragOverFolderId] = useState<string | null>(null);
 
+  const [remoteQuota, setRemoteQuota] = useState<DriveStorageQuota | null>(null);
+  const [syncing, setSyncing] = useState(false);
+  const [openingPicker, setOpeningPicker] = useState(false);
+  const [showPickerAuthModal, setShowPickerAuthModal] = useState(false);
+  const [connectingPickerGoogle, setConnectingPickerGoogle] = useState(false);
+  const [loadingPermissions, setLoadingPermissions] = useState(false);
+  const [loadingVersions, setLoadingVersions] = useState(false);
+
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
   const versionUploadRef = useRef<HTMLInputElement>(null);
@@ -186,19 +202,156 @@ export default function DriveApp({
   const loadDriveItems = async () => {
     setLoading(true);
     try {
-      const items = await bridge.getAllDriveItems();
+      const [items, quota] = await Promise.all([
+        bridge.getAllDriveItems(),
+        bridge.getDriveStorageQuota().catch(() => null),
+      ]);
       setAllItems(items);
+      if (quota) setRemoteQuota(quota);
     } finally {
       setLoading(false);
     }
   };
 
+  const handleRefreshDrive = async () => {
+    if (syncing) return;
+    setSyncing(true);
+    try {
+      const res = await bridge.syncDriveNow();
+      setAllItems(res.items);
+      if (res.quota) setRemoteQuota(res.quota);
+      toast(
+        res.syncedRemote
+          ? `Google Drive atualizado (${res.items.length} itens).`
+          : 'Drive local atualizado.'
+      );
+    } catch {
+      toast('Não foi possível atualizar o Google Drive agora.');
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const handleOpenGooglePicker = async () => {
+    if (openingPicker) return;
+    setShowNewMenu(false);
+    setShowMobileSidebar(false);
+    setOpeningPicker(true);
+    try {
+      const result = await bridge.openDrivePicker({
+        multiSelect: true,
+        title: 'Selecionar arquivos com Google Picker',
+      });
+      if (result.requiresAuth) {
+        setShowPickerAuthModal(true);
+        return;
+      }
+      if (result.cancelled) {
+        return;
+      }
+      setAllItems(result.allItems);
+      if (result.pickedItems.length > 0) {
+        setCategory('my-drive');
+        setCurrentFolderId(null);
+        setSelectedIds(result.pickedItems.map((i) => i.id));
+        toast(
+          result.pickedItems.length === 1
+            ? `"${result.pickedItems[0].name}" selecionado pelo Google Picker.`
+            : `${result.pickedItems.length} arquivos selecionados pelo Google Picker.`
+        );
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Não foi possível abrir o Google Picker agora.';
+      toast(msg);
+    } finally {
+      setOpeningPicker(false);
+    }
+  };
+
+  const handleConnectGoogleForPicker = async () => {
+    if (connectingPickerGoogle) return;
+    setConnectingPickerGoogle(true);
+    try {
+      await bridge.addGoogleAccount();
+      setShowPickerAuthModal(false);
+      await handleOpenGooglePicker();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!msg.includes('popup-closed')) {
+        toast('Não foi possível conectar sua conta Google agora.');
+      }
+    } finally {
+      setConnectingPickerGoogle(false);
+    }
+  };
+
   useEffect(() => {
     loadDriveItems();
+    const handleResize = () => {
+      if (window.innerWidth < 1280) {
+        setShowDetailsDrawer(false);
+      }
+      if (window.innerWidth >= 768) {
+        setShowMobileSidebar(false);
+      }
+    };
+    window.addEventListener('resize', handleResize);
     return () => {
+      window.removeEventListener('resize', handleResize);
       if (undoTimerRef.current) clearTimeout(undoTimerRef.current);
     };
   }, []);
+
+  // Load real permissions on demand when Share modal opens (strictly read-only)
+  useEffect(() => {
+    if (!shareItem?.id) return;
+    let cancelled = false;
+    setLoadingPermissions(true);
+    bridge
+      .getFilePermissions(shareItem.id)
+      .then(async (perms) => {
+        if (cancelled) return;
+        const freshAll = await bridge.getAllDriveItems();
+        const refreshed = freshAll.find((i) => i.id === shareItem.id);
+        setShareItem((prev) =>
+          prev && prev.id === shareItem.id
+            ? {
+                ...prev,
+                sharedWith: perms,
+                generalAccess: refreshed?.generalAccess ?? prev.generalAccess,
+                generalRole: refreshed?.generalRole ?? prev.generalRole,
+              }
+            : prev
+        );
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingPermissions(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [shareItem?.id]);
+
+  // Load real revisions on demand when Versions modal opens (strictly read-only)
+  useEffect(() => {
+    if (!versionItem?.id) return;
+    let cancelled = false;
+    setLoadingVersions(true);
+    bridge
+      .getFileVersions(versionItem.id)
+      .then((versions) => {
+        if (cancelled || versions.length === 0) return;
+        setVersionItem((prev) =>
+          prev && prev.id === versionItem.id ? { ...prev, versions } : prev
+        );
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingVersions(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [versionItem?.id]);
 
   // Contact autocomplete inside Share modal
   useEffect(() => {
@@ -228,6 +381,21 @@ export default function DriveApp({
   // Keyboard shortcuts
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowNewMenu(false);
+        setShowMobileSidebar(false);
+        setContextMenu(null);
+        setModalMode(null);
+        setShareItem(null);
+        setMoveItems([]);
+        setVersionItem(null);
+        setPreviewItem(null);
+        setShowShortcutsModal(false);
+        setShowColorPickerForId(null);
+        setSelectedIds([]);
+        return;
+      }
+
       const tag = (e.target as HTMLElement)?.tagName?.toLowerCase();
       if (tag === 'input' || tag === 'textarea' || tag === 'select' || (e.target as HTMLElement)?.isContentEditable) {
         return;
@@ -245,20 +413,6 @@ export default function DriveApp({
       if (e.key.toLowerCase() === 'i') {
         e.preventDefault();
         setShowDetailsDrawer((d) => !d);
-        return;
-      }
-      if (e.key === 'Escape') {
-        setShowNewMenu(false);
-        setShowMobileSidebar(false);
-        setContextMenu(null);
-        setModalMode(null);
-        setShareItem(null);
-        setMoveItems([]);
-        setVersionItem(null);
-        setPreviewItem(null);
-        setShowShortcutsModal(false);
-        setShowColorPickerForId(null);
-        setSelectedIds([]);
         return;
       }
 
@@ -309,12 +463,27 @@ export default function DriveApp({
   );
 
   const visibleItemsOrdered = useMemo(() => [...folders, ...files], [folders, files]);
-  const storageBreakdown = useMemo(() => calculateStorageBreakdown(allItems), [allItems]);
+  const storageBreakdown = useMemo(
+    () => calculateStorageBreakdown(allItems, remoteQuota),
+    [allItems, remoteQuota]
+  );
   const folderTreeNodes = useMemo(() => buildFolderTreeNodes(allItems), [allItems]);
   const storagePercentInfo = useMemo(
     () => formatStoragePercent(storageBreakdown.usedBytes, storageBreakdown.totalQuotaBytes),
     [storageBreakdown]
   );
+  const hasActiveFilters =
+    typeFilter !== 'all' ||
+    ownerFilter !== 'all' ||
+    modifiedFilter !== 'any' ||
+    searchQuery.trim() !== '';
+
+  const handleClearFilters = () => {
+    setTypeFilter('all');
+    setOwnerFilter('all');
+    setModifiedFilter('any');
+    setSearchQuery('');
+  };
 
   // Selection helpers
   const handleSelectItemClick = (e: React.MouseEvent, id: string) => {
@@ -567,22 +736,35 @@ export default function DriveApp({
     toast(`Download de "${item.name}" iniciado.`);
   };
 
+  const MAX_DRIVE_UPLOAD_BYTES = 10 * 1024 * 1024;
+
   const handleFileUpload = async (file: File) => {
-    setUploadStatus({ state: 'uploading', fileName: file.name, progress: 35 });
+    const safeFileName = (file.name || 'arquivo')
+      .replace(/[/\\:*?"<>|\u0000-\u001F]+/g, '_')
+      .replace(/^\.+/, '')
+      .trim()
+      .slice(0, 180) || 'arquivo';
+
+    if (file.size > MAX_DRIVE_UPLOAD_BYTES) {
+      toast(`"${safeFileName}" excede o limite de 10 MB para upload local.`);
+      return;
+    }
+
+    setUploadStatus({ state: 'uploading', fileName: safeFileName, progress: 35 });
     try {
       const reader = new FileReader();
       reader.onload = async (ev) => {
         const resultStr = (ev.target?.result as string) || '';
         const base64 = resultStr.includes(',') ? resultStr.split(',')[1] : '';
-        await bridge.uploadFileToDrive(base64, file.name, file.type, currentFolderId);
-        setUploadStatus({ state: 'success', fileName: file.name, progress: 100 });
-        toast(`Upload concluído: "${file.name}"`);
+        await bridge.uploadFileToDrive(base64, safeFileName, file.type, currentFolderId);
+        setUploadStatus({ state: 'success', fileName: safeFileName, progress: 100 });
+        toast(`Upload concluído: "${safeFileName}"`);
         await loadDriveItems();
         setTimeout(() => setUploadStatus(null), 2500);
       };
       reader.readAsDataURL(file);
     } catch {
-      setUploadStatus({ state: 'error', fileName: file.name, progress: 0 });
+      setUploadStatus({ state: 'error', fileName: safeFileName, progress: 0 });
     }
   };
 
@@ -846,13 +1028,14 @@ export default function DriveApp({
     }
   };
 
-  // Theme tokens
-  const bgMain = isDarkMode ? 'bg-[#14161A]/95 text-[#E8EAED]' : 'bg-[#F8FAFD] text-[#202124]';
-  const bgSidebar = isDarkMode ? 'bg-[#1A1D24]/95 border-white/10' : 'bg-[#F3F6FC] border-black/10';
-  const borderSubtle = isDarkMode ? 'border-white/10' : 'border-black/10';
-  const textMuted = isDarkMode ? 'text-[#9AA0A6]' : 'text-[#5F6368]';
-  const hoverItem = isDarkMode ? 'hover:bg-white/5' : 'hover:bg-black/5';
-  const cardSurface = isDarkMode ? 'bg-[#20232B] border-white/15' : 'bg-white border-black/10';
+  // Theme tokens (Apple Finder neutral hierarchy)
+  const bgMain = isDarkMode ? 'bg-[#121318] text-[#F5F5F7]' : 'bg-[#F5F5F7] text-[#1D1D1F]';
+  const bgSidebar = isDarkMode ? 'bg-[#17181E] border-white/[0.08]' : 'bg-[#ECEEF2]/80 border-black/[0.07]';
+  const bgDrawerOverlay = isDarkMode ? 'bg-[#17181E] border-white/[0.08]' : 'bg-[#F4F6FA] border-black/[0.08]';
+  const borderSubtle = isDarkMode ? 'border-white/[0.08]' : 'border-black/[0.07]';
+  const textMuted = isDarkMode ? 'text-white/55' : 'text-[#6E6E73]';
+  const hoverItem = isDarkMode ? 'hover:bg-white/[0.06]' : 'hover:bg-black/[0.045]';
+  const cardSurface = isDarkMode ? 'bg-[#1C1D24] border-white/[0.10]' : 'bg-white border-black/[0.07]';
 
   const navItems: Array<{ id: DriveCategory; label: string; icon: React.ReactNode }> = [
     { id: 'home', label: 'Página inicial', icon: <Home size={16} /> },
@@ -919,6 +1102,16 @@ export default function DriveApp({
               >
                 <FolderUp size={15} className={textMuted} />
                 <span>Upload de lote / pasta</span>
+              </button>
+              <button
+                type="button"
+                data-testid="drive-new-picker-btn"
+                onClick={handleOpenGooglePicker}
+                disabled={openingPicker}
+                className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-left ${hoverItem} disabled:opacity-60`}
+              >
+                <FolderInput size={15} className="text-emerald-500 shrink-0" />
+                <span>Google Picker</span>
               </button>
 
               <div className={`my-1 border-t ${borderSubtle}`} />
@@ -1060,8 +1253,9 @@ export default function DriveApp({
             style={{ width: `${storagePercentInfo.barWidthPercent}%` }}
           />
         </div>
-        <p className={`text-[11px] ${textMuted}`}>
-          {formatBytes(storageBreakdown.usedBytes)} de 15 GB usados
+        <p className={`text-[11px] tabular-nums ${textMuted}`}>
+          {storageBreakdown.usedBytes === 0 ? '0 B' : formatBytes(storageBreakdown.usedBytes)} de{' '}
+          {formatBytes(storageBreakdown.totalQuotaBytes)} usados
         </p>
         <button
           onClick={() => {
@@ -1124,7 +1318,13 @@ export default function DriveApp({
             data-testid="drive-mobile-menu-btn"
             onClick={(e) => {
               e.stopPropagation();
-              setShowMobileSidebar((v) => !v);
+              setShowMobileSidebar((v) => {
+                const next = !v;
+                if (next && typeof window !== 'undefined' && window.innerWidth < 1280) {
+                  setShowDetailsDrawer(false);
+                }
+                return next;
+              });
             }}
             className={`md:hidden p-2 rounded-xl border ${borderSubtle} ${hoverItem} min-h-[34px] min-w-[34px] flex items-center justify-center`}
             aria-label="Abrir menu lateral"
@@ -1136,8 +1336,7 @@ export default function DriveApp({
             <GoogleIcons.Drive className="w-5 h-5" />
           </div>
           <div className="min-w-0">
-            <h1 className="text-sm sm:text-base font-semibold tracking-tight leading-none truncate">Google Drive</h1>
-            <span className={`hidden sm:inline text-[11px] ${textMuted}`}>Armazenamento em nuvem sincronizado</span>
+            <h1 className="text-sm sm:text-base font-semibold tracking-[-0.02em] leading-none truncate">Google Drive</h1>
           </div>
         </div>
 
@@ -1153,7 +1352,7 @@ export default function DriveApp({
             type="text"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Pesquisar no Drive (type:pdf, type:image, is:starred, is:offline)..."
+            placeholder="Pesquisar no Drive (type:pdf, is:starred, is:shared, is:offline)..."
             className="bg-transparent text-xs outline-none w-full placeholder:text-gray-400 min-w-0"
           />
           {searchQuery && (
@@ -1169,6 +1368,34 @@ export default function DriveApp({
 
         {/* Right Header Controls */}
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          <button
+            type="button"
+            data-testid="drive-google-picker-btn"
+            onClick={handleOpenGooglePicker}
+            disabled={openingPicker}
+            className={`px-2.5 sm:px-3 py-1.5 rounded-xl border ${borderSubtle} ${hoverItem} transition-colors min-h-[34px] flex items-center gap-1.5 text-xs font-medium disabled:opacity-60`}
+            aria-label="Selecionar arquivos com Google Picker"
+            title="Abrir seletor oficial do Google Drive (Google Picker)"
+          >
+            {openingPicker ? (
+              <Loader2 size={14} className="animate-spin text-[#1A73E8]" />
+            ) : (
+              <FolderInput size={14} className="text-emerald-500 shrink-0" />
+            )}
+            <span className="hidden lg:inline">Google Picker</span>
+          </button>
+
+          <button
+            data-testid="drive-refresh-btn"
+            onClick={handleRefreshDrive}
+            disabled={syncing}
+            className={`p-2 rounded-xl border ${borderSubtle} ${hoverItem} transition-colors min-h-[34px] min-w-[34px] flex items-center justify-center disabled:opacity-60`}
+            aria-label="Atualizar Google Drive"
+            title="Atualizar Google Drive"
+          >
+            <RefreshCw size={15} className={syncing ? 'animate-spin text-[#1A73E8]' : ''} />
+          </button>
+
           <div className={`flex items-center p-0.5 sm:p-1 rounded-xl border ${borderSubtle}`}>
             <button
               data-testid="drive-layout-list"
@@ -1196,7 +1423,13 @@ export default function DriveApp({
 
           <button
             data-testid="drive-toggle-details-btn"
-            onClick={() => setShowDetailsDrawer((v) => !v)}
+            onClick={() =>
+              setShowDetailsDrawer((v) => {
+                const next = !v;
+                if (next) setShowMobileSidebar(false);
+                return next;
+              })
+            }
             className={`p-2 rounded-xl border ${borderSubtle} transition-colors min-h-[34px] min-w-[34px] flex items-center justify-center ${
               showDetailsDrawer ? 'bg-blue-500/15 text-blue-400 border-blue-500/40' : hoverItem
             }`}
@@ -1242,7 +1475,7 @@ export default function DriveApp({
           >
             <aside
               data-testid="drive-mobile-sidebar"
-              className={`w-64 max-w-[82vw] h-full border-r ${bgSidebar} p-4 flex flex-col justify-between overflow-y-auto custom-scrollbar shadow-2xl`}
+              className={`w-64 max-w-[82vw] h-full border-r ${bgDrawerOverlay} p-4 flex flex-col justify-between overflow-y-auto custom-scrollbar shadow-2xl`}
               onClick={(e) => e.stopPropagation()}
             >
               <div className="flex items-center justify-between mb-3 pb-2 border-b border-white/10">
@@ -1268,11 +1501,14 @@ export default function DriveApp({
             setIsDragOver(true);
           }}
           onDragLeave={() => setIsDragOver(false)}
-          onDrop={(e) => {
+          onDrop={async (e) => {
             e.preventDefault();
             setIsDragOver(false);
             if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-              handleFileUpload(e.dataTransfer.files[0]);
+              const droppedFiles = Array.from(e.dataTransfer.files);
+              for (const file of droppedFiles) {
+                await handleFileUpload(file);
+              }
             }
           }}
         >
@@ -1545,6 +1781,7 @@ export default function DriveApp({
                   <option value="slide">Apresentações</option>
                   <option value="pdf">PDFs</option>
                   <option value="image">Imagens</option>
+                  <option value="video">Vídeos</option>
                 </select>
 
                 <select
@@ -1602,6 +1839,16 @@ export default function DriveApp({
                     {sortOrder === 'asc' ? <ArrowUp size={13} /> : <ArrowDown size={13} />}
                   </button>
                 </div>
+
+                {hasActiveFilters && (
+                  <button
+                    data-testid="drive-clear-filters-btn"
+                    onClick={handleClearFilters}
+                    className="px-2.5 py-1.5 rounded-xl bg-blue-500/15 text-[#1A73E8] hover:bg-blue-500/25 font-medium min-h-[30px] flex items-center gap-1"
+                  >
+                    <X size={12} /> Limpar filtros
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -1634,7 +1881,9 @@ export default function DriveApp({
                 <div>
                   <h3 className="text-sm font-bold">Uso detalhado do armazenamento</h3>
                   <p className={`text-xs ${textMuted}`}>
-                    Total utilizado nos arquivos do Google Drive: {formatBytes(storageBreakdown.usedBytes)} de 15 GB ({storagePercentInfo.label})
+                    Total utilizado no armazenamento:{' '}
+                    {storageBreakdown.usedBytes === 0 ? '0 B' : formatBytes(storageBreakdown.usedBytes)} de{' '}
+                    {formatBytes(storageBreakdown.totalQuotaBytes)} ({storagePercentInfo.label})
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-3 text-xs">
@@ -1652,7 +1901,7 @@ export default function DriveApp({
                   </span>
                   <span className="flex items-center gap-1">
                     <span className="w-2.5 h-2.5 rounded-full bg-red-500" /> PDFs & Mídia:{' '}
-                    {formatBytes(storageBreakdown.byType.pdf + storageBreakdown.byType.image)}
+                    {formatBytes(storageBreakdown.byType.pdf + storageBreakdown.byType.image + storageBreakdown.byType.other)}
                   </span>
                 </div>
               </div>
@@ -1788,10 +2037,14 @@ export default function DriveApp({
                                 isDarkMode ? 'bg-black/25' : 'bg-gray-100/80'
                               }`}
                             >
-                              {file.thumbnail ? (
+                              {file.thumbnail && !failedThumbIds[file.id] ? (
                                 <img
                                   src={file.thumbnail}
                                   alt={file.name}
+                                  referrerPolicy="no-referrer"
+                                  onError={() =>
+                                    setFailedThumbIds((prev) => ({ ...prev, [file.id]: true }))
+                                  }
                                   className="w-full h-full object-cover"
                                 />
                               ) : (
@@ -1978,7 +2231,7 @@ export default function DriveApp({
                             </div>
                           </td>
                           <td className={`hidden md:table-cell py-2.5 px-3 ${textMuted}`}>
-                            {item.owner === 'eu' ? 'eu' : item.owner}
+                            {isDriveItemOwnedByMe(item) ? 'eu' : item.owner}
                           </td>
                           <td className={`hidden sm:table-cell py-2.5 px-3 ${textMuted}`}>{item.date}</td>
                           <td className={`hidden lg:table-cell py-2.5 px-3 font-mono ${textMuted}`}>
@@ -2037,7 +2290,7 @@ export default function DriveApp({
             />
             <aside
               data-testid="drive-details-drawer"
-              className={`absolute inset-y-0 right-0 z-40 xl:static xl:z-auto w-80 max-w-[90vw] border-l ${bgSidebar} flex flex-col overflow-hidden shrink-0 shadow-2xl xl:shadow-none`}
+              className={`absolute inset-y-0 right-0 z-40 xl:static xl:z-auto w-80 max-w-[90vw] border-l ${bgDrawerOverlay} ${isDarkMode ? 'xl:bg-[#17181E]' : 'xl:bg-[#ECEEF2]/80'} flex flex-col overflow-hidden shrink-0 shadow-2xl xl:shadow-none`}
               onClick={(e) => e.stopPropagation()}
             >
               <div className={`px-4 pt-3 border-b ${borderSubtle} flex items-center justify-between`}>
@@ -2451,9 +2704,12 @@ export default function DriveApp({
 
             {/* People with access */}
             <div className="space-y-2">
-              <span className={`font-semibold uppercase tracking-wider text-[10px] ${textMuted}`}>
-                Pessoas com acesso
-              </span>
+              <div className="flex items-center justify-between">
+                <span className={`font-semibold uppercase tracking-wider text-[10px] ${textMuted}`}>
+                  Pessoas com acesso
+                </span>
+                {loadingPermissions && <Loader2 size={12} className="animate-spin text-[#1A73E8]" />}
+              </div>
               <div className="space-y-2 max-h-44 overflow-y-auto custom-scrollbar">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2.5 min-w-0">
@@ -2531,9 +2787,15 @@ export default function DriveApp({
                   onChange={async (e) => {
                     const val = e.target.value as 'restricted' | 'anyone_with_link';
                     const role = shareItem.generalRole || 'viewer';
-                    await bridge.updateDriveItemMeta(shareItem.id, { generalAccess: val, generalRole: role });
+                    const ok = await bridge.setDriveGeneralAccess(shareItem.id, val, role);
+                    if (!ok) return;
                     setShareItem({ ...shareItem, generalAccess: val, generalRole: role });
                     await loadDriveItems();
+                    toast(
+                      val === 'anyone_with_link'
+                        ? 'Acesso liberado para qualquer pessoa com o link.'
+                        : 'Acesso alterado para restrito.'
+                    );
                   }}
                   className={`px-2.5 py-1.5 rounded-xl border ${borderSubtle} ${
                     isDarkMode ? 'bg-[#20232B]' : 'bg-white'
@@ -2550,7 +2812,12 @@ export default function DriveApp({
                     value={shareItem.generalRole || 'viewer'}
                     onChange={async (e) => {
                       const role = e.target.value as 'viewer' | 'commenter' | 'editor';
-                      await bridge.updateDriveItemMeta(shareItem.id, { generalRole: role });
+                      const ok = await bridge.setDriveGeneralAccess(
+                        shareItem.id,
+                        'anyone_with_link',
+                        role
+                      );
+                      if (!ok) return;
                       setShareItem({ ...shareItem, generalRole: role });
                       await loadDriveItems();
                     }}
@@ -2692,6 +2959,11 @@ export default function DriveApp({
             </div>
 
             <div className="space-y-2 max-h-60 overflow-y-auto custom-scrollbar">
+              {loadingVersions && (
+                <div className="flex items-center justify-center py-4">
+                  <Loader2 size={18} className="animate-spin text-[#1A73E8]" />
+                </div>
+              )}
               {(() => {
                 const versionList =
                   versionItem.versions && versionItem.versions.length > 0
@@ -2813,10 +3085,14 @@ export default function DriveApp({
             </div>
 
             <div className="p-6 sm:p-8 flex flex-col items-center justify-center text-center min-h-[260px]">
-              {previewItem.thumbnail ? (
+              {previewItem.thumbnail && !failedThumbIds[previewItem.id] ? (
                 <img
                   src={previewItem.thumbnail}
                   alt={previewItem.name}
+                  referrerPolicy="no-referrer"
+                  onError={() =>
+                    setFailedThumbIds((prev) => ({ ...prev, [previewItem.id]: true }))
+                  }
                   className="max-h-72 rounded-2xl shadow-lg object-contain"
                 />
               ) : (
@@ -2830,6 +3106,111 @@ export default function DriveApp({
                   </p>
                 </div>
               )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: GOOGLE PICKER AUTH / QUICK PICK */}
+      {showPickerAuthModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4"
+          onClick={() => setShowPickerAuthModal(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="drive-picker-dialog-title"
+            className={`w-full max-w-md rounded-3xl border ${cardSurface} p-6 shadow-2xl space-y-4`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center shrink-0">
+                  <GoogleIcons.Drive className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 id="drive-picker-dialog-title" className="text-base font-bold leading-snug">
+                    Google Picker
+                  </h3>
+                  <p className={`text-xs ${textMuted}`}>
+                    Selecione arquivos direto da sua conta Google Drive
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label="Fechar diálogo do Google Picker"
+                onClick={() => setShowPickerAuthModal(false)}
+                className={`p-1.5 rounded-full ${hoverItem}`}
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <p className={`text-xs leading-relaxed ${textMuted}`}>
+              Conecte sua conta Google para abrir o seletor oficial do Google Drive com suas pastas e documentos reais.
+            </p>
+
+            {allItems.filter((i) => !i.trashed && i.type !== 'folder').length > 0 && (
+              <div className={`rounded-2xl border ${borderSubtle} p-3 space-y-2`}>
+                <p className={`text-[11px] font-semibold uppercase tracking-wide ${textMuted}`}>
+                  Ou selecionar um arquivo já disponível aqui
+                </p>
+                <div className="max-h-44 overflow-y-auto space-y-1 pr-1 custom-scrollbar">
+                  {allItems
+                    .filter((i) => !i.trashed && i.type !== 'folder')
+                    .slice(0, 6)
+                    .map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => {
+                          setSelectedIds([item.id]);
+                          setShowDetailsDrawer(true);
+                          setShowPickerAuthModal(false);
+                          toast(`"${item.name}" selecionado.`);
+                        }}
+                        className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-left text-xs ${hoverItem} transition-colors`}
+                      >
+                        <span className="flex items-center gap-2 min-w-0">
+                          {renderItemIcon(item, 'w-4 h-4 shrink-0')}
+                          <span className="truncate font-medium">{item.name}</span>
+                        </span>
+                        <span className={`text-[11px] tabular-nums shrink-0 ${textMuted}`}>{item.size || '—'}</span>
+                      </button>
+                    ))}
+                </div>
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setShowPickerAuthModal(false)}
+                className={`px-3.5 py-2 rounded-xl border ${borderSubtle} ${hoverItem} text-xs font-medium min-h-[36px]`}
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                data-testid="drive-picker-signin-btn"
+                onClick={handleConnectGoogleForPicker}
+                disabled={connectingPickerGoogle}
+                className="px-4 py-2 rounded-xl bg-white text-[#1F1F1F] border border-zinc-300 hover:bg-zinc-50 text-xs font-semibold shadow-xs flex items-center gap-2 min-h-[36px] disabled:opacity-60"
+              >
+                {connectingPickerGoogle ? (
+                  <Loader2 size={14} className="animate-spin" />
+                ) : (
+                  <svg viewBox="0 0 48 48" className="w-4 h-4 shrink-0" aria-hidden="true">
+                    <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z" />
+                    <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z" />
+                    <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z" />
+                    <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z" />
+                  </svg>
+                )}
+                <span>Conectar com Google</span>
+              </button>
             </div>
           </div>
         </div>

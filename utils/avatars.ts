@@ -13,6 +13,50 @@ export function makeInitialsAvatar(name: string, bgHex = '#2563EB', fgHex = '#FF
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 }
 
+export function isPhotoUrl(value?: string | null): boolean {
+  if (!value) return false;
+  const trimmed = value.trim();
+  return /^https?:\/\//i.test(trimmed);
+}
+
+export function extractFirebaseUserPhotoUrl(
+  user?: {
+    photoURL?: string | null;
+    providerData?: ReadonlyArray<{ photoURL?: string | null } | null> | null;
+  } | null,
+): string | undefined {
+  if (!user) return undefined;
+  if (isPhotoUrl(user.photoURL)) {
+    return user.photoURL!.trim();
+  }
+  if (Array.isArray(user.providerData)) {
+    for (const provider of user.providerData) {
+      if (provider && isPhotoUrl(provider.photoURL)) {
+        return provider.photoURL!.trim();
+      }
+    }
+  }
+  return undefined;
+}
+
+export function resolvePreferredAvatar(
+  candidates: ReadonlyArray<string | null | undefined>,
+  fallbackName: string,
+  bgHex = '#2563EB',
+): string {
+  for (const candidate of candidates) {
+    if (isPhotoUrl(candidate)) {
+      return candidate!.trim();
+    }
+  }
+  for (const candidate of candidates) {
+    if (candidate && candidate.trim()) {
+      return candidate.trim();
+    }
+  }
+  return makeInitialsAvatar(fallbackName, bgHex);
+}
+
 export function makePreviewArtwork(title: string, accentFrom = '#2563EB', accentTo = '#7C3AED'): string {
   const safeTitle = (title || 'Preview').replace(/[<>&"']/g, '').slice(0, 32);
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="600" height="360" viewBox="0 0 600 360"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="${accentFrom}"/><stop offset="100%" stop-color="${accentTo}"/></linearGradient></defs><rect width="600" height="360" fill="url(#g)"/><circle cx="480" cy="90" r="110" fill="rgba(255,255,255,0.14)"/><circle cx="130" cy="290" r="130" fill="rgba(255,255,255,0.10)"/><rect x="44" y="236" width="512" height="80" rx="18" fill="rgba(255,255,255,0.22)"/><text x="68" y="284" fill="#FFFFFF" font-family="Inter,system-ui,-apple-system,sans-serif" font-size="22" font-weight="600">${safeTitle}</text></svg>`;

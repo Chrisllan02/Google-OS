@@ -613,23 +613,28 @@ export default function PostItBoard({
   }
 
   const boardWidth = boardRef.current?.clientWidth || 1080;
+  const hasNotes = notes.length > 0;
   const placeOnLeft = companionAnchor.x + CARD_WIDTH + 280 > boardWidth;
-  const companionX = placeOnLeft
+  const companionX = !hasNotes
+    ? 4
+    : placeOnLeft
     ? Math.max(8, companionAnchor.x - 46)
     : companionAnchor.x + CARD_WIDTH + 34;
-  const companionY = Math.max(6, companionAnchor.y + 4);
+  const companionY = !hasNotes ? 4 : Math.max(6, companionAnchor.y + 4);
 
-  const maxBottomY = notes.reduce((acc, n) => {
-    const l = layouts[String(n.id)];
-    return Math.max(acc, (l?.y ?? 14) + CARD_HEIGHT + 32);
-  }, 240);
+  const maxBottomY = hasNotes
+    ? notes.reduce((acc, n) => {
+        const l = layouts[String(n.id)];
+        return Math.max(acc, (l?.y ?? 14) + CARD_HEIGHT + 32);
+      }, 240)
+    : 72;
 
   return (
     <div className="w-full h-full flex-1 flex flex-col justify-between transition-all duration-300">
       <div
         ref={boardRef}
         className="relative w-full h-full flex-1 overflow-visible transition-all duration-300 select-none"
-        style={{ minHeight: `${Math.max(240, Math.min(540, maxBottomY))}px` }}
+        style={{ minHeight: `${Math.max(hasNotes ? 240 : 64, Math.min(540, maxBottomY))}px` }}
       >
         {/* Companion "+" Control Dock */}
         <div
@@ -641,24 +646,39 @@ export default function PostItBoard({
             draggingId ? '' : 'transition-transform duration-200 ease-out'
           }`}
         >
-          <button
-            type="button"
-            onClick={() => {
-              playSound('tick');
-              setControlsExpanded((prev) => !prev);
-            }}
-            className={`w-8 h-8 rounded-full flex items-center justify-center transition-all glass-control shadow-md ${textColor} hover:scale-105 active:scale-95`}
-            title={controlsExpanded ? 'Recolher ações dos Post-its' : 'Ações dos Post-its'}
-          >
-            <Plus
-              size={15}
-              className={`text-[#FBBC04] transition-transform duration-300 ${
-                controlsExpanded ? 'rotate-45' : 'rotate-0'
-              }`}
-            />
-          </button>
+          {!hasNotes ? (
+            <button
+              type="button"
+              onClick={() => {
+                playSound('tick');
+                setIsAdding((prev) => !prev);
+              }}
+              className={`h-9 px-3.5 rounded-full flex items-center gap-2 text-xs font-medium tracking-[-0.01em] transition-all glass-control ${textColor} hover:scale-[1.02] active:scale-95`}
+              title="Criar novo Post-it rápido"
+            >
+              <Plus size={14} className="text-amber-500" />
+              <span>Novo Post-it</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                playSound('tick');
+                setControlsExpanded((prev) => !prev);
+              }}
+              className={`w-8 h-8 rounded-full flex items-center justify-center transition-all glass-control ${textColor} hover:scale-105 active:scale-95`}
+              title={controlsExpanded ? 'Recolher ações dos Post-its' : 'Ações dos Post-its'}
+            >
+              <Plus
+                size={15}
+                className={`text-amber-500 transition-transform duration-300 ${
+                  controlsExpanded ? 'rotate-45' : 'rotate-0'
+                }`}
+              />
+            </button>
+          )}
 
-          {controlsExpanded && (
+          {hasNotes && controlsExpanded && (
             <div className="flex items-center gap-1.5 animate-in fade-in slide-in-from-left-2 duration-200">
               <button
                 type="button"
@@ -666,15 +686,15 @@ export default function PostItBoard({
                   playSound('tick');
                   setIsAdding((prev) => !prev);
                 }}
-                className={`px-3 py-1.5 rounded-full text-[11px] font-semibold flex items-center gap-1.5 transition-all glass-control shadow-sm whitespace-nowrap ${textColor} hover:scale-105 active:scale-95`}
+                className={`px-3 py-1.5 rounded-full text-[11px] font-semibold flex items-center gap-1.5 transition-all glass-control whitespace-nowrap ${textColor} hover:scale-105 active:scale-95`}
               >
-                <Plus size={12} className="text-[#FBBC04]" />
+                <Plus size={12} className="text-amber-500" />
                 <span>Novo Post-it</span>
               </button>
               <button
                 type="button"
                 onClick={handleAlignGrid}
-                className={`px-2.5 py-1.5 rounded-full text-[11px] font-medium flex items-center gap-1.5 transition-all glass-control shadow-sm whitespace-nowrap ${textColor} hover:scale-105 active:scale-95`}
+                className={`px-2.5 py-1.5 rounded-full text-[11px] font-medium flex items-center gap-1.5 transition-all glass-control whitespace-nowrap ${textColor} hover:scale-105 active:scale-95`}
                 title="Espalhar e alinhar Post-its"
               >
                 <LayoutGrid size={12} className="text-[#34A853]" />
@@ -683,10 +703,10 @@ export default function PostItBoard({
               <button
                 type="button"
                 onClick={handleStackAll}
-                className={`px-2.5 py-1.5 rounded-full text-[11px] font-medium flex items-center gap-1.5 transition-all glass-control shadow-sm whitespace-nowrap ${textColor} hover:scale-105 active:scale-95`}
+                className={`px-2.5 py-1.5 rounded-full text-[11px] font-medium flex items-center gap-1.5 transition-all glass-control whitespace-nowrap ${textColor} hover:scale-105 active:scale-95`}
                 title="Agrupar / empilhar Post-its"
               >
-                <Layers size={12} className="text-[#3B82F6]" />
+                <Layers size={12} className="text-[#0071E3]" />
                 <span>Empilhar</span>
               </button>
             </div>

@@ -34,6 +34,9 @@ import {
   Menu,
   AlertTriangle,
   RotateCcw,
+  RefreshCw,
+  Paperclip,
+  HardDrive,
 } from 'lucide-react';
 import {
   AppOpenPayload,
@@ -46,15 +49,25 @@ import {
   TaskItem,
   TaskRecurrence,
 } from '../../utils/GASBridge';
+import type { EnrichedDriveItem } from '../../utils/driveLogic';
 import { GoogleIcons } from '../GoogleIcons';
+import { escapeHtml } from '../../utils/sanitize';
+import { buildOfficialMeetUrl } from '../../utils/meetLogic';
 import {
   CalendarViewMode,
   CalendarEntryType,
   CalendarRecurrenceRule,
+  CalendarAttachment,
+  CalendarGuestPermissions,
   EnrichedCalendarEvent,
   CALENDAR_EVENT_COLORS,
+  getCalendarEventKey,
   isSameDay,
   formatLocalGmtOffset,
+  formatTimezoneShortGmt,
+  formatHourInTimeZone,
+  getBaseCalendarEventId,
+  buildRRuleFromRecurrence,
   expandEventsForDay,
   arrangeEventsForDay,
   filterCalendarEvents,
@@ -64,12 +77,20 @@ import {
   parseICSContent,
 } from '../../utils/calendarLogic';
 
+import AccountSwitcherBar from '../AccountSwitcherBar';
+import type { ConnectedAccountRecord } from '../../utils/accountsStore';
+import {
+  filterCalendarsByAccount,
+  parseNamespacedCalendarId,
+} from '../../utils/multiAccountLogic';
+
 interface CalendarAppProps {
   onClose: () => void;
   data: DashboardData;
   onOpenApp?: (type: string, fileData?: AppOpenPayload) => void;
   onUpdateEvents?: (events: CalendarEvent[]) => void;
   onUpdateTasks?: (tasks: TaskItem[]) => void;
+  onRefreshDashboard?: () => Promise<void> | void;
   showToast?: (msg: string) => void;
   isDarkMode?: boolean;
 }
@@ -132,6 +153,7 @@ const RECURRENCE_LABELS: Record<CalendarRecurrenceRule, string> = {
   daily: 'Todos os dias',
   weekdays: 'Dias úteis (Seg–Sex)',
   weekly: 'Semanalmente',
+  biweekly: 'Quinzenalmente (a cada 2 semanas)',
   monthly: 'Mensalmente',
   yearly: 'Anualmente',
 };
@@ -145,11 +167,7 @@ const VIEW_MODE_OPTIONS: Array<{ id: CalendarViewMode; label: string; shortcut: 
   { id: 'schedule', label: 'Programação', shortcut: 'A' },
 ];
 
-function getBaseEventId(id: string): string {
-  if (id.includes('_occ_')) return id.split('_occ_')[0];
-  if (id.includes('_span_')) return id.split('_span_')[0];
-  return id;
-}
+const getBaseEventId = getBaseCalendarEventId;
 
 export default function CalendarApp({
   onClose,
@@ -157,6 +175,7 @@ export default function CalendarApp({
   onOpenApp,
   onUpdateEvents,
   onUpdateTasks,
+  onRefreshDashboard,
   showToast,
   isDarkMode = true,
 }: CalendarAppProps) {
@@ -171,6 +190,11 @@ export default function CalendarApp({
         { id: 'primary', name: data?.user?.name || 'Minha Agenda', color: '#039BE5', checked: true, accessRole: 'owner' },
       ]
   );
+  const [connectedAccounts, setConnectedAccounts] = useState<ConnectedAccountRecord[]>(() =>
+    bridge.getConnectedAccounts({ capability: 'calendar' }),
+  );
+  const [selectedAccountId, setSelectedAccountId] = useState<'all' | string>('all');
+  const [isAddingAccount, setIsAddingAccount] = useState(false);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [meetWithQuery, setMeetWithQuery] = useState('');
@@ -192,16 +216,28 @@ export default function CalendarApp({
   const [modalTab, setModalTab] = useState<'details' | 'findTime'>('details');
   const [evTitle, setEvTitle] = useState('');
   const [evDate, setEvDate] = useState('');
+  const [evEndDate, setEvEndDate] = useState('');
   const [evStartTime, setEvStartTime] = useState('09:00');
   const [evEndTime, setEvEndTime] = useState('10:00');
   const [evIsAllDay, setEvIsAllDay] = useState(false);
   const [evRecurrence, setEvRecurrence] = useState<CalendarRecurrenceRule>('none');
+  const [evRecurrenceUntil, setEvRecurrenceUntil] = useState('');
   const [evCalendarId, setEvCalendarId] = useState('primary');
   const [evColor, setEvColor] = useState('#039BE5');
   const [evLocation, setEvLocation] = useState('');
   const [evDesc, setEvDesc] = useState('');
   const [evMeetLink, setEvMeetLink] = useState('');
   const [evGuests, setEvGuests] = useState<EventGuest[]>([]);
+  const [evGuestPermissions, setEvGuestPermissions] = useState<CalendarGuestPermissions>({
+    canModify: false,
+    canInviteOthers: true,
+    canSeeOtherGuests: true,
+  });
+  const [evAttachments, setEvAttachments] = useState<CalendarAttachment[]>([]);
+  const [showDrivePicker, setShowDrivePicker] = useState(false);
+  const [openingGooglePicker, setOpeningGooglePicker] = useState(false);
+  const [drivePickerFiles, setDrivePickerFiles] = useState<EnrichedDriveItem[]>(() => data?.files || []);
+  const [findTimeDurationMins, setFindTimeDurationMins] = useState<number | null>(null);
   const [guestSearch, setGuestSearch] = useState('');
   const [guestResults, setGuestResults] = useState<ContactItem[]>([]);
   const [evAutoDecline, setEvAutoDecline] = useState(true);
@@ -209,6 +245,17 @@ export default function CalendarApp({
   const [evVisibility, setEvVisibility] = useState<'default' | 'public' | 'private'>('default');
   const [evBusyStatus, setEvBusyStatus] = useState<'busy' | 'free'>('busy');
   const [draggedEventId, setDraggedEventId] = useState<string | null>(null);
+  const [isSyncingCalendar, setIsSyncingCalendar] = useState(false);
+  const [lastCalendarSyncAt, setLastCalendarSyncAt] = useState<number | null>(
+    () => bridge.getCalendarSyncMeta().lastSyncAt,
+  );
+  const [secondaryTimeZone, setSecondaryTimeZone] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem('workspace_calendar_secondary_tz_v1') || null;
+    } catch {
+      return null;
+    }
+  });
   const [workingLocations, setWorkingLocations] = useState<Record<string, 'Escritório' | 'Casa' | 'Remoto'>>(() => {
     try {
       const raw = localStorage.getItem('workspace_working_locations_v1');
@@ -305,11 +352,154 @@ export default function CalendarApp({
       } else if (e.key.toLowerCase() === 'c') {
         e.preventDefault();
         openCreateModal('event');
+      } else if (e.key.toLowerCase() === 'j' || e.key.toLowerCase() === 'n') {
+        e.preventDefault();
+        handleNavigate(1);
+      } else if (e.key.toLowerCase() === 'k' || e.key.toLowerCase() === 'p') {
+        e.preventDefault();
+        handleNavigate(-1);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [currentDate]);
+  }, [currentDate, viewMode]);
+
+  useEffect(() => {
+    if (!showDrivePicker) return;
+    bridge
+      .getAllDriveItems()
+      .then((items) => {
+        if (items && items.length > 0) setDrivePickerFiles(items.filter((i) => !i.trashed && i.type !== 'folder'));
+      })
+      .catch(() => {
+        /* fallback to data.files */
+      });
+  }, [showDrivePicker]);
+
+  const handleAttachViaGooglePicker = async () => {
+    if (openingGooglePicker) return;
+    setOpeningGooglePicker(true);
+    try {
+      const result = await bridge.openDrivePicker({
+        accountId: selectedAccountId !== 'all' ? selectedAccountId : undefined,
+        multiSelect: true,
+        title: 'Anexar arquivos do Google Drive',
+      });
+      if (result.requiresAuth) {
+        showToast?.('Conecte uma conta Google para abrir o Google Picker.');
+        return;
+      }
+      if (result.cancelled || result.pickedItems.length === 0) return;
+
+      setDrivePickerFiles(result.allItems.filter((i) => !i.trashed && i.type !== 'folder'));
+      setEvAttachments((prev) => {
+        const existingIds = new Set(prev.map((a) => a.id));
+        const added: CalendarAttachment[] = result.pickedItems
+          .filter((item) => !existingIds.has(item.id))
+          .map((item) => ({
+            id: item.id,
+            name: item.name,
+            type: item.type,
+            url: item.webViewLink || item.url,
+          }));
+        return [...prev, ...added];
+      });
+      showToast?.(
+        result.pickedItems.length === 1
+          ? `"${result.pickedItems[0].name}" anexado via Google Picker.`
+          : `${result.pickedItems.length} arquivos anexados via Google Picker.`,
+      );
+    } catch (err) {
+      showToast?.(err instanceof Error ? err.message : 'Não foi possível abrir o Google Picker.');
+    } finally {
+      setOpeningGooglePicker(false);
+    }
+  };
+
+  const handleToggleSecondaryTimeZone = (tz: string) => {
+    const next = secondaryTimeZone === tz ? null : tz;
+    setSecondaryTimeZone(next);
+    try {
+      if (next) localStorage.setItem('workspace_calendar_secondary_tz_v1', next);
+      else localStorage.removeItem('workspace_calendar_secondary_tz_v1');
+    } catch {
+      /* ignore */
+    }
+    const match = WORLD_CLOCKS.find((w) => w.tz === next);
+    showToast?.(
+      match
+        ? `Fuso secundário ativado na grade: ${match.city}`
+        : 'Fuso secundário removido da grade.',
+    );
+  };
+
+  useEffect(() => {
+    const unsubscribe = bridge.subscribeConnectedAccounts((all) => {
+      setConnectedAccounts(all.filter((a) => a.capabilities.includes('calendar')));
+    });
+    return unsubscribe;
+  }, []);
+
+  const handleAddGoogleAccount = async (loginHint?: string) => {
+    setIsAddingAccount(true);
+    try {
+      const res = await bridge.addGoogleAccount(loginHint);
+      const synced = await bridge.syncCalendarNow();
+      setCalendars(synced.calendars);
+      setEvents(synced.events);
+      onUpdateEvents?.(synced.events);
+      setLastCalendarSyncAt(synced.syncedAt);
+      await onRefreshDashboard?.();
+      showToast?.(
+        res.account?.email
+          ? `Agenda de ${res.account.email} adicionada.`
+          : 'Conta Google adicionada à Agenda.',
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg && !msg.toLowerCase().includes('popup-closed')) {
+        showToast?.(msg);
+      }
+    } finally {
+      setIsAddingAccount(false);
+    }
+  };
+
+  const handleRemoveGoogleAccount = async (accountId: string) => {
+    await bridge.disconnectAccount(accountId);
+    if (selectedAccountId === accountId) setSelectedAccountId('all');
+    const fresh = await bridge.getInitialData();
+    setCalendars(fresh.calendars || []);
+    setEvents(fresh.events || []);
+    onUpdateEvents?.(fresh.events || []);
+    await onRefreshDashboard?.();
+    showToast?.('Conta removida da Google Agenda.');
+  };
+
+  const handleSyncCalendar = async () => {
+    if (isSyncingCalendar) return;
+    setIsSyncingCalendar(true);
+    try {
+      const res = await bridge.syncCalendarNow(selectedAccountId);
+      setCalendars(res.calendars);
+      setEvents(res.events);
+      onUpdateEvents?.(res.events);
+      setLastCalendarSyncAt(res.syncedAt);
+      const timeLabel = new Date(res.syncedAt).toLocaleTimeString('pt-BR', {
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+      showToast?.(
+        res.connected
+          ? `Agenda sincronizada com Google Calendar às ${timeLabel}.`
+          : `Agenda local atualizada às ${timeLabel}.`,
+      );
+    } catch {
+      showToast?.('Não foi possível atualizar a agenda agora. Tente novamente em instantes.');
+    } finally {
+      setIsSyncingCalendar(false);
+    }
+  };
 
   // Contact search for "Reunir-se com..." sidebar
   useEffect(() => {
@@ -335,15 +525,21 @@ export default function CalendarApp({
     await bridge.saveAllEvents(nextEvents);
   };
 
+  const accountScopedCalendars = useMemo(
+    () => filterCalendarsByAccount(calendars, selectedAccountId),
+    [calendars, selectedAccountId],
+  );
+
   const visibleCalendarIds = useMemo(() => {
     const set = new Set<string>();
-    calendars.forEach((c) => {
+    accountScopedCalendars.forEach((c) => {
       if (c.checked) set.add(c.id);
     });
     return set;
-  }, [calendars]);
+  }, [accountScopedCalendars]);
 
-  const includeTasksInCalendar = visibleCalendarIds.has('tasks');
+  const includeTasksInCalendar =
+    selectedAccountId === 'all' ? visibleCalendarIds.has('tasks') : false;
 
   const handleToday = () => {
     const now = new Date();
@@ -453,12 +649,20 @@ export default function CalendarApp({
         ? 'Ausente do escritório'
         : ''
     );
-    setEvDate(formatToInputDate(baseDate));
+    const formattedDate = formatToInputDate(baseDate);
+    setEvDate(formattedDate);
+    setEvEndDate(formattedDate);
     setEvStartTime(`${String(startH).padStart(2, '0')}:00`);
     setEvEndTime(`${String(endH).padStart(2, '0')}:00`);
     setEvIsAllDay(type === 'outOfOffice');
     setEvRecurrence('none');
-    setEvCalendarId(type === 'focusTime' ? 'focus' : type === 'task' ? 'tasks' : 'primary');
+    setEvRecurrenceUntil('');
+    const defaultCal =
+      accountScopedCalendars.find((c) => c.id === 'primary' || c.rawCalendarId === 'primary') ||
+      accountScopedCalendars[0] ||
+      calendars.find((c) => c.id === 'primary' || c.rawCalendarId === 'primary') ||
+      calendars[0];
+    setEvCalendarId(type === 'task' ? 'tasks' : defaultCal?.id || 'primary');
     setEvColor(ENTRY_TYPE_META[type].defaultColor);
     setEvLocation('');
     setEvDesc(
@@ -474,6 +678,10 @@ export default function CalendarApp({
         ? [{ name: prefillGuest.name, email: prefillGuest.email, avatar: prefillGuest.avatar, responseStatus: 'needsAction' }]
         : []
     );
+    setEvGuestPermissions({ canModify: false, canInviteOthers: true, canSeeOtherGuests: true });
+    setEvAttachments([]);
+    setShowDrivePicker(false);
+    setFindTimeDurationMins(null);
     setEvAutoDecline(true);
     setEvNotificationMins(15);
     setEvVisibility('default');
@@ -493,6 +701,7 @@ export default function CalendarApp({
     setModalTab('details');
     setEvTitle(sourceEv.title);
     setEvDate(formatToInputDate(s));
+    setEvEndDate(formatToInputDate(e));
     setEvStartTime(
       `${String(s.getHours()).padStart(2, '0')}:${String(s.getMinutes()).padStart(2, '0')}`
     );
@@ -501,12 +710,19 @@ export default function CalendarApp({
     );
     setEvIsAllDay(Boolean(sourceEv.isAllDay));
     setEvRecurrence(sourceEv.recurrenceRule || 'none');
+    setEvRecurrenceUntil(sourceEv.recurrenceUntil || '');
     setEvCalendarId(sourceEv.calendarId || 'primary');
     setEvColor(sourceEv.color || '#039BE5');
     setEvLocation(sourceEv.location || '');
     setEvDesc(sourceEv.description || '');
     setEvMeetLink(sourceEv.meetLink || '');
     setEvGuests(sourceEv.guests || []);
+    setEvGuestPermissions(
+      sourceEv.guestPermissions || { canModify: false, canInviteOthers: true, canSeeOtherGuests: true },
+    );
+    setEvAttachments(sourceEv.attachments || []);
+    setShowDrivePicker(false);
+    setFindTimeDurationMins(null);
     setEvAutoDecline(sourceEv.autoDeclineMeetings ?? true);
     setEvNotificationMins(sourceEv.notificationMinutes ?? 15);
     setEvVisibility(sourceEv.visibility || 'default');
@@ -518,20 +734,40 @@ export default function CalendarApp({
   const handleSaveEvent = async () => {
     const title = evTitle.trim() || ENTRY_TYPE_META[entryType].label;
     const [yyyy, mm, dd] = evDate.split('-').map(Number);
+    const [eyyyy, emm, edd] = (evEndDate || evDate).split('-').map(Number);
     const [sh, sm] = evStartTime.split(':').map(Number);
     const [eh, em] = evEndTime.split(':').map(Number);
 
-    const startDate = new Date(yyyy, (mm || 1) - 1, dd || 1, evIsAllDay ? 0 : sh || 9, evIsAllDay ? 0 : sm || 0);
-    const endDate = new Date(yyyy, (mm || 1) - 1, dd || 1, evIsAllDay ? 23 : eh || 10, evIsAllDay ? 59 : em || 0);
+    const startDate = new Date(yyyy, (mm || 1) - 1, dd || 1, evIsAllDay ? 0 : sh || 9, evIsAllDay ? 0 : sm || 0, 0, 0);
+    const endDate = new Date(
+      eyyyy || yyyy,
+      (emm || mm || 1) - 1,
+      edd || dd || 1,
+      evIsAllDay ? 23 : eh || 10,
+      evIsAllDay ? 59 : em || 0,
+      evIsAllDay ? 59 : 0,
+      evIsAllDay ? 999 : 0,
+    );
     if (endDate <= startDate) {
-      endDate.setTime(startDate.getTime() + 45 * 60000);
+      if (evIsAllDay) {
+        endDate.setTime(startDate.getTime());
+        endDate.setHours(23, 59, 59, 999);
+      } else {
+        endDate.setTime(startDate.getTime() + 45 * 60000);
+      }
     }
 
     // If user chose entryType === 'task' and is creating a new task, sync real ID via GASBridge!
     if (entryType === 'task' && !editingId) {
+      const taskRecurrence: TaskRecurrence =
+        evRecurrence === 'weekdays'
+          ? 'daily'
+          : evRecurrence === 'biweekly'
+          ? 'weekly'
+          : (evRecurrence as TaskRecurrence);
       await bridge.createTask(title, evDesc, 'default', startDate.toISOString(), undefined, {
         time: evIsAllDay ? undefined : evStartTime,
-        recurrence: evRecurrence === 'weekdays' ? 'daily' : (evRecurrence as TaskRecurrence),
+        recurrence: taskRecurrence,
       });
       const freshTasks = await bridge.getTasks('all');
       setTasks(freshTasks);
@@ -541,6 +777,11 @@ export default function CalendarApp({
       return;
     }
 
+    const rrules = buildRRuleFromRecurrence(evRecurrence, evRecurrenceUntil || undefined);
+
+    const chosenCal = calendars.find((c) => c.id === evCalendarId);
+    const parsedCal = parseNamespacedCalendarId(evCalendarId);
+
     const payload: EnrichedCalendarEvent = {
       id: editingId || `ev_${Date.now()}`,
       title,
@@ -548,13 +789,21 @@ export default function CalendarApp({
       end: endDate.toISOString(),
       isAllDay: evIsAllDay,
       calendarId: evCalendarId,
+      rawCalendarId: chosenCal?.rawCalendarId || parsedCal.rawCalendarId,
+      accountId: chosenCal?.accountId || parsedCal.accountId || undefined,
+      accountEmail: chosenCal?.accountEmail,
+      accountColor: chosenCal?.accountColor || chosenCal?.color,
       color: evColor,
       location: evLocation,
       description: evDesc,
       meetLink: evMeetLink || undefined,
       guests: evGuests,
+      guestPermissions: evGuests.length > 0 ? evGuestPermissions : undefined,
+      attachments: evAttachments.length > 0 ? evAttachments : undefined,
       entryType,
       recurrenceRule: evRecurrence,
+      recurrenceUntil: evRecurrence !== 'none' && evRecurrenceUntil ? evRecurrenceUntil : undefined,
+      recurrence: rrules,
       autoDeclineMeetings: entryType === 'focusTime' || entryType === 'outOfOffice' ? evAutoDecline : undefined,
       notificationMinutes: evNotificationMins,
       visibility: evVisibility,
@@ -567,9 +816,11 @@ export default function CalendarApp({
       await bridge.updateCalendarEvent(payload);
       showToast?.('Evento atualizado na agenda.');
     } else {
-      nextEvents = [payload, ...events];
-      await bridge.createCalendarEvent(payload);
-      showToast?.('Evento criado e sincronizado com a Home.');
+      const created = await bridge.createCalendarEvent(payload);
+      if (!created.success) return;
+      const persistedEvent = created.event ? { ...payload, ...created.event } : payload;
+      nextEvents = [persistedEvent, ...events];
+      showToast?.('Evento criado e sincronizado com a Google Agenda.');
     }
 
     await syncEventsEverywhere(nextEvents);
@@ -682,10 +933,15 @@ export default function CalendarApp({
   };
 
   const handleCreateMeetingNotesDoc = async (ev: EnrichedCalendarEvent) => {
-    const dateStr = new Date(ev.start).toLocaleDateString('pt-BR');
-    const selfName = data?.user?.name || 'Você';
-    const attendees = (ev.guests || []).map((g) => `<li>${g.name || g.email} (${g.email})</li>`).join('');
-    const htmlContent = `<h1>Ata de Reunião: ${ev.title}</h1><p><strong>Data:</strong> ${dateStr}</p><p><strong>Local / Meet:</strong> ${ev.meetLink || ev.location || 'Google Meet'}</p><h2>Participantes</h2><ul>${attendees || `<li>${selfName}</li>`}</ul><h2>Pauta & Discussão</h2><p>${ev.description || 'Pontos discutidos na reunião...'}</p><h2>Próximos Passos (Action Items)</h2><ul><li>[ ] Definir próximos passos</li></ul>`;
+    const dateStr = escapeHtml(new Date(ev.start).toLocaleDateString('pt-BR'));
+    const selfName = escapeHtml(data?.user?.name || 'Você');
+    const safeTitle = escapeHtml(ev.title || 'Reunião');
+    const safeLocation = escapeHtml(ev.meetLink || ev.location || 'Google Meet');
+    const safeDescription = escapeHtml(ev.description || 'Pontos discutidos na reunião...');
+    const attendees = (ev.guests || [])
+      .map((g) => `<li>${escapeHtml(g.name || g.email)} (${escapeHtml(g.email)})</li>`)
+      .join('');
+    const htmlContent = `<h1>Ata de Reunião: ${safeTitle}</h1><p><strong>Data:</strong> ${dateStr}</p><p><strong>Local / Meet:</strong> ${safeLocation}</p><h2>Participantes</h2><ul>${attendees || `<li>${selfName}</li>`}</ul><h2>Pauta &amp; Discussão</h2><p>${safeDescription}</p><h2>Próximos Passos (Action Items)</h2><ul><li>[ ] Definir próximos passos</li></ul>`;
     const created = await bridge.createDriveDocument('doc', `Ata - ${ev.title}`);
     await bridge.saveFileContent(created.id, htmlContent);
     showToast?.('Ata de reunião criada no Google Docs e salva no Drive!');
@@ -792,15 +1048,63 @@ export default function CalendarApp({
     return findConflictingEvents(events, startDate, endDate, editingId);
   }, [showEventModal, entryType, evDate, evStartTime, evEndTime, evIsAllDay, events, editingId]);
 
-  // Suggested slots for "Encontrar um horário" tab
+  const [remoteBusyIntervals, setRemoteBusyIntervals] = useState<Array<{ start: string; end: string }>>([]);
+  const [checkingFreeBusy, setCheckingFreeBusy] = useState(false);
+
+  useEffect(() => {
+    if (!showEventModal || modalTab !== 'findTime' || !evDate) return;
+    const emailsToCheck = Array.from(
+      new Set([data?.user?.email, ...evGuests.map((g) => g.email)].filter((e): e is string => Boolean(e && e.includes('@')))),
+    );
+    if (emailsToCheck.length === 0) {
+      setRemoteBusyIntervals([]);
+      return;
+    }
+    let cancelled = false;
+    setCheckingFreeBusy(true);
+    const [yyyy, mm, dd] = evDate.split('-').map(Number);
+    const dayStart = new Date(yyyy || 2026, (mm || 1) - 1, dd || 1, 0, 0, 0).toISOString();
+    const dayEnd = new Date(yyyy || 2026, (mm || 1) - 1, dd || 1, 23, 59, 59).toISOString();
+    bridge
+      .checkFreeBusy(dayStart, dayEnd, emailsToCheck)
+      .then((res) => {
+        if (cancelled) return;
+        const merged = Object.values(res.busyByEmail || {}).flat();
+        setRemoteBusyIntervals(merged);
+      })
+      .catch(() => {
+        if (!cancelled) setRemoteBusyIntervals([]);
+      })
+      .finally(() => {
+        if (!cancelled) setCheckingFreeBusy(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [showEventModal, modalTab, evDate, evGuests, data?.user?.email]);
+
+  // Suggested slots for "Encontrar um horário" tab (combining local events + Google Calendar FreeBusy API)
   const availableSlotsForModalDate = useMemo(() => {
     if (!evDate) return [];
     const [yyyy, mm, dd] = evDate.split('-').map(Number);
     const targetDay = new Date(yyyy || 2026, (mm || 1) - 1, dd || 1);
-    return suggestAvailableSlots(events, targetDay, modalDurationMins);
-  }, [events, evDate, modalDurationMins]);
+    const syntheticBusy: EnrichedCalendarEvent[] = remoteBusyIntervals.map((interval, idx) => ({
+      id: `fb_${idx}`,
+      title: 'Ocupado',
+      start: interval.start,
+      end: interval.end,
+      calendarId: 'primary',
+      busyStatus: 'busy',
+    }));
+    const activeFindDuration = findTimeDurationMins ?? modalDurationMins;
+    return suggestAvailableSlots([...events, ...syntheticBusy], targetDay, activeFindDuration);
+  }, [events, remoteBusyIntervals, evDate, modalDurationMins, findTimeDurationMins]);
 
   const localGmtLabel = useMemo(() => formatLocalGmtOffset(), []);
+  const secondaryTzLabel = useMemo(
+    () => (secondaryTimeZone ? formatTimezoneShortGmt(secondaryTimeZone, nowTick) : ''),
+    [secondaryTimeZone, nowTick],
+  );
 
   // Precompute active event days for Year view honoring filters, recurrence & multi-day spans
   const yearEventDayKeys = useMemo(() => {
@@ -1115,8 +1419,11 @@ export default function CalendarApp({
           )}
 
           <div className="space-y-1">
-            {calendars.map((cal) => {
-              const canDelete = cal.accessRole === 'owner' && !['primary', 'tasks'].includes(cal.id);
+            {accountScopedCalendars.map((cal) => {
+              const canDelete =
+                cal.accessRole === 'owner' &&
+                !['primary', 'tasks'].includes(cal.id) &&
+                cal.rawCalendarId !== 'primary';
               return (
                 <div
                   key={cal.id}
@@ -1138,7 +1445,14 @@ export default function CalendarApp({
                     >
                       {cal.checked && <Check size={11} className="text-white stroke-[3]" />}
                     </span>
-                    <span className="truncate flex-1">{cal.name}</span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate">{cal.name}</span>
+                      {cal.accountEmail && (
+                        <span className={`block text-[10px] truncate ${textMuted}`}>
+                          {cal.accountEmail}
+                        </span>
+                      )}
+                    </span>
                   </label>
                   {canDelete && (
                     <button
@@ -1185,13 +1499,25 @@ export default function CalendarApp({
           </div>
         )}
         <div className="space-y-2">
-          <div className="flex items-center gap-1.5">
-            <Globe size={13} className={textMuted} />
-            <span className={`text-[11px] font-semibold uppercase tracking-wider ${textMuted}`}>
-              Relógio mundial
-            </span>
+          <div className="flex items-center justify-between gap-1.5">
+            <div className="flex items-center gap-1.5">
+              <Globe size={13} className={textMuted} />
+              <span className={`text-[11px] font-semibold uppercase tracking-wider ${textMuted}`}>
+                Relógio mundial
+              </span>
+            </div>
+            {secondaryTimeZone && (
+              <button
+                type="button"
+                onClick={() => handleToggleSecondaryTimeZone(secondaryTimeZone)}
+                className="text-[10px] text-[#1A73E8] hover:underline"
+                title="Ocultar fuso secundário da grade"
+              >
+                Ocultar
+              </button>
+            )}
           </div>
-          <div className="space-y-1.5">
+          <div className="space-y-1">
             {WORLD_CLOCKS.map((wc) => {
               let formatted = '';
               try {
@@ -1203,11 +1529,25 @@ export default function CalendarApp({
               } catch {
                 formatted = nowTick.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
               }
+              const isPinned = secondaryTimeZone === wc.tz;
               return (
-                <div key={wc.city} className="flex items-center justify-between text-xs">
-                  <span className={textMuted}>{wc.city}</span>
+                <button
+                  key={wc.city}
+                  type="button"
+                  data-testid={`world-clock-${wc.tz.replace(/\//g, '_')}`}
+                  onClick={() => handleToggleSecondaryTimeZone(wc.tz)}
+                  title={isPinned ? 'Remover da grade' : `Mostrar ${wc.city} como fuso secundário na grade`}
+                  className={`w-full flex items-center justify-between text-xs px-1.5 py-1 rounded-lg transition-colors ${
+                    isPinned
+                      ? isDarkMode
+                        ? 'bg-blue-500/15 text-blue-300 font-medium'
+                        : 'bg-blue-50 text-blue-700 font-medium'
+                      : hoverItem
+                  }`}
+                >
+                  <span className={isPinned ? '' : textMuted}>{wc.city}</span>
                   <span className="font-mono font-medium">{formatted}</span>
-                </div>
+                </button>
               );
             })}
           </div>
@@ -1237,8 +1577,7 @@ export default function CalendarApp({
               <GoogleIcons.Calendar className="w-4 h-4 sm:w-5 sm:h-5" />
             </div>
             <div className="hidden sm:block">
-              <h1 className="text-sm sm:text-base font-semibold tracking-tight leading-none">Google Agenda</h1>
-              <span className={`hidden xl:inline text-[11px] ${textMuted}`}>Sincronizado em tempo real</span>
+              <h1 className="text-sm sm:text-base font-semibold tracking-[-0.02em] leading-none">Google Agenda</h1>
             </div>
           </div>
 
@@ -1278,12 +1617,24 @@ export default function CalendarApp({
           </h2>
         </div>
 
-        {/* Search + View Switcher + Utilities */}
+        {/* Search + Account Switcher + View Switcher + Utilities */}
         <div className="flex items-center gap-1.5 sm:gap-2.5 w-full sm:w-auto justify-between sm:justify-end">
+          <AccountSwitcherBar
+            accounts={connectedAccounts}
+            selectedAccountId={selectedAccountId}
+            onSelectAccount={setSelectedAccountId}
+            onAddAccount={() => handleAddGoogleAccount()}
+            onReconnectAccount={(acc) => handleAddGoogleAccount(acc.email)}
+            onRemoveAccount={handleRemoveGoogleAccount}
+            isDarkMode={isDarkMode}
+            busy={isAddingAccount}
+            compact
+            alignRight
+          />
           <div
             className={`flex items-center gap-2 px-2.5 py-1.5 rounded-xl border ${borderSubtle} ${
               isDarkMode ? 'bg-white/5' : 'bg-black/[0.03]'
-            } flex-1 sm:flex-none sm:w-44 lg:w-56 xl:w-64 min-w-0`}
+            } flex-1 sm:flex-none sm:w-40 lg:w-48 xl:w-56 min-w-0`}
           >
             <Search size={14} className={`${textMuted} shrink-0`} />
             <input
@@ -1358,10 +1709,27 @@ export default function CalendarApp({
           />
 
           <button
+            type="button"
+            data-testid="calendar-refresh-btn"
+            onClick={handleSyncCalendar}
+            disabled={isSyncingCalendar}
+            className={`p-2 rounded-lg border ${borderSubtle} ${hoverItem} transition-colors flex items-center justify-center min-w-[32px] min-h-[32px] shrink-0 disabled:opacity-60`}
+            title={
+              lastCalendarSyncAt
+                ? `Atualizar agenda (Última sincronização: ${new Date(lastCalendarSyncAt).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })})`
+                : 'Atualizar agenda'
+            }
+            aria-label="Atualizar agenda"
+          >
+            <RefreshCw size={15} className={isSyncingCalendar ? 'animate-spin text-[#1A73E8]' : ''} />
+          </button>
+
+          <button
             data-testid="calendar-import-ics-btn"
             onClick={() => icsFileInputRef.current?.click()}
             className={`hidden sm:flex p-2 rounded-lg border ${borderSubtle} ${hoverItem} transition-colors items-center justify-center shrink-0`}
             title="Importar agenda (.ics)"
+            aria-label="Importar agenda (.ics)"
           >
             <Upload size={15} />
           </button>
@@ -1453,6 +1821,15 @@ export default function CalendarApp({
               {/* Column Headers + All-Day Row */}
               <div className={`border-b ${borderSubtle} shrink-0`}>
                 <div className="flex">
+                  {secondaryTimeZone && (
+                    <div
+                      data-testid="calendar-secondary-tz-header"
+                      className={`w-12 sm:w-14 shrink-0 border-r ${borderSubtle} flex items-end justify-center pb-2 text-[9px] font-medium ${textMuted}`}
+                      title={`Fuso secundário: ${secondaryTimeZone}`}
+                    >
+                      {secondaryTzLabel}
+                    </div>
+                  )}
                   <div className={`w-14 sm:w-16 shrink-0 border-r ${borderSubtle} flex items-end justify-center pb-2 text-[10px] ${textMuted}`}>
                     {localGmtLabel}
                   </div>
@@ -1494,14 +1871,14 @@ export default function CalendarApp({
                             {colDate.getDate()}
                           </button>
 
-                          {/* Working Location Native Pill */}
+                          {/* Working Location subtle unboxed trigger */}
                           <button
                             type="button"
                             onClick={() => cycleWorkingLocation(colDate)}
                             title="Alternar local de trabalho (Escritório / Casa / Remoto)"
-                            className={`mt-1 px-2 py-0.5 rounded-full text-[10px] font-medium flex items-center gap-1 border ${borderSubtle} ${hoverItem}`}
+                            className={`mt-1 px-1.5 py-0.5 rounded-md text-[10px] font-medium flex items-center gap-1 opacity-60 hover:opacity-100 transition-opacity ${hoverItem}`}
                           >
-                            <MapPin size={9} className="text-blue-400 shrink-0" />
+                            <MapPin size={9} className="text-[#0071E3] dark:text-[#0A84FF] shrink-0" />
                             <span className="truncate">{workingLocations[formatToInputDate(colDate)] || 'Escritório'}</span>
                           </button>
 
@@ -1510,7 +1887,7 @@ export default function CalendarApp({
                             <div className="w-full mt-1.5 space-y-1">
                               {allDayEvents.slice(0, 2).map((ade) => (
                                 <button
-                                  key={ade.id}
+                                  key={getCalendarEventKey(ade)}
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     setSelectedEvent(ade);
@@ -1533,8 +1910,24 @@ export default function CalendarApp({
 
               {/* Scrollable 24-Hour Grid */}
               <div ref={gridScrollRef} className="flex-1 overflow-y-auto custom-scrollbar flex relative">
+                {/* Secondary Timezone Column (Optional) */}
+                {secondaryTimeZone && (
+                  <div
+                    data-testid="calendar-secondary-tz-column"
+                    className={`w-12 sm:w-14 h-max shrink-0 border-r ${borderSubtle} select-none opacity-80`}
+                  >
+                    {Array.from({ length: 24 }, (_, h) => (
+                      <div key={h} className="h-[56px] relative">
+                        <span className={`absolute -top-2 right-1.5 text-[9px] font-mono ${textMuted}`}>
+                          {h === 0 ? '' : formatHourInTimeZone(h, activeColumns[0] || currentDate, secondaryTimeZone)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
                 {/* Hour Labels */}
-                <div className={`w-14 sm:w-16 shrink-0 border-r ${borderSubtle} select-none`}>
+                <div className={`w-14 sm:w-16 h-max shrink-0 border-r ${borderSubtle} select-none`}>
                   {Array.from({ length: 24 }, (_, h) => (
                     <div key={h} className="h-[56px] relative">
                       <span className={`absolute -top-2 right-2 text-[10px] font-mono ${textMuted}`}>
@@ -1601,7 +1994,7 @@ export default function CalendarApp({
 
                           return (
                             <div
-                              key={ev.id}
+                              key={getCalendarEventKey(ev)}
                               draggable={ev.entryType !== 'task'}
                               onDragStart={() => setDraggedEventId(ev.id)}
                               data-testid={`calendar-event-chip-${ev.id}`}
@@ -1692,7 +2085,7 @@ export default function CalendarApp({
                       <div className="space-y-1 overflow-hidden">
                         {dayEvents.slice(0, 3).map((ev) => (
                           <button
-                            key={ev.id}
+                            key={getCalendarEventKey(ev)}
                             draggable={ev.entryType !== 'task'}
                             onDragStart={() => setDraggedEventId(ev.id)}
                             onClick={(e) => {
@@ -1818,7 +2211,7 @@ export default function CalendarApp({
 
                             return (
                               <div
-                                key={ev.id}
+                                key={getCalendarEventKey(ev)}
                                 onClick={() => setSelectedEvent(ev)}
                                 className={`flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 p-2.5 rounded-xl border ${borderSubtle} ${hoverItem} cursor-pointer transition-all`}
                               >
@@ -1922,6 +2315,11 @@ export default function CalendarApp({
                             minute: '2-digit',
                           })}`}
                     </p>
+                    {selectedEvent.accountEmail && (
+                      <p className="text-[11px] opacity-90 mt-1">
+                        Conta: {selectedEvent.accountEmail}
+                      </p>
+                    )}
                   </div>
 
                   <div className="flex items-center gap-1 shrink-0">
@@ -1973,6 +2371,7 @@ export default function CalendarApp({
                         <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border ${borderSubtle} text-[11px]`}>
                           <Repeat size={11} className="text-blue-400" />
                           {RECURRENCE_LABELS[selectedEvent.recurrenceRule]}
+                          {selectedEvent.recurrenceUntil ? ` · até ${selectedEvent.recurrenceUntil}` : ''}
                         </span>
                       )}
                       {selectedEvent.notificationMinutes && (
@@ -2004,9 +2403,46 @@ export default function CalendarApp({
                     </div>
                   )}
 
+                  {/* Drive Attachments */}
+                  {selectedEvent.attachments && selectedEvent.attachments.length > 0 && (
+                    <div className="space-y-1.5" data-testid="event-detail-attachments">
+                      <div className="flex items-center gap-1.5">
+                        <Paperclip size={13} className={textMuted} />
+                        <span className={`font-semibold uppercase tracking-wider text-[10px] ${textMuted}`}>
+                          Anexos ({selectedEvent.attachments.length})
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {selectedEvent.attachments.map((att) => (
+                          <button
+                            key={att.id}
+                            type="button"
+                            onClick={() => {
+                              const lowerType = (att.type || '').toLowerCase();
+                              const targetApp =
+                                lowerType.includes('sheet') || lowerType.includes('spreadsheet')
+                                  ? 'sheets'
+                                  : lowerType.includes('slide') || lowerType.includes('presentation')
+                                  ? 'slides'
+                                  : lowerType.includes('doc') || lowerType.includes('document')
+                                  ? 'docs'
+                                  : 'drive';
+                              setSelectedEvent(null);
+                              onOpenApp?.(targetApp, { id: att.id, name: att.name });
+                            }}
+                            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border ${borderSubtle} ${hoverItem} text-[11px] font-medium max-w-full`}
+                          >
+                            <FileText size={12} className="text-[#1A73E8] shrink-0" />
+                            <span className="truncate">{att.name}</span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
                   {/* Google Meet CTA */}
                   {selectedEvent.meetLink && (
-                    <div className={`p-3 rounded-2xl border ${borderSubtle} flex items-center justify-between gap-2`}>
+                    <div className={`p-3 rounded-2xl border ${borderSubtle} flex flex-col sm:flex-row sm:items-center justify-between gap-2.5`}>
                       <div className="flex items-center gap-2.5 min-w-0">
                         <div className="w-8 h-8 rounded-xl bg-blue-500/15 text-blue-400 flex items-center justify-center shrink-0">
                           <Video size={16} />
@@ -2016,15 +2452,28 @@ export default function CalendarApp({
                           <div className={`text-[11px] truncate ${textMuted}`}>{selectedEvent.meetLink}</div>
                         </div>
                       </div>
-                      <button
-                        onClick={() => {
-                          setSelectedEvent(null);
-                          onOpenApp?.('meet', { roomCode: selectedEvent.meetLink });
-                        }}
-                        className="px-3 py-1.5 rounded-xl bg-[#1A73E8] text-white font-semibold text-xs hover:bg-[#1557B0] shrink-0"
-                      >
-                        Participar
-                      </button>
+                      <div className="flex items-center gap-2 shrink-0 justify-end">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedEvent(null);
+                            onOpenApp?.('meet', { roomCode: selectedEvent.meetLink });
+                          }}
+                          className={`px-3 py-1.5 rounded-xl border ${borderSubtle} font-medium text-xs hover:bg-black/5 dark:hover:bg-white/10 shrink-0`}
+                        >
+                          Sala interna
+                        </button>
+                        {buildOfficialMeetUrl(selectedEvent.meetLink) && (
+                          <a
+                            href={buildOfficialMeetUrl(selectedEvent.meetLink) || '#'}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="px-3 py-1.5 rounded-xl bg-[#1A73E8] text-white font-semibold text-xs hover:bg-[#1557B0] inline-flex items-center gap-1.5 shrink-0"
+                          >
+                            Google Meet <ExternalLink size={12} />
+                          </a>
+                        )}
+                      </div>
                     </div>
                   )}
 
@@ -2249,27 +2698,51 @@ export default function CalendarApp({
                         type="text"
                         value={evTitle}
                         onChange={(e) => setEvTitle(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && evTitle.trim()) {
+                            e.preventDefault();
+                            handleSaveEvent();
+                          } else if (e.key === 'Escape') {
+                            e.preventDefault();
+                            setShowEventModal(false);
+                          }
+                        }}
                         placeholder={`Adicionar título (${ENTRY_TYPE_META[entryType].label})`}
                         className={`w-full text-lg font-semibold pb-2 border-b ${borderSubtle} bg-transparent outline-none focus:border-[#1A73E8]`}
                         autoFocus
                       />
 
-                      {/* Date & Time Row */}
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      {/* Date & Time Row (with Multi-day End Date) */}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                         <div>
-                          <label className={`block text-[11px] mb-1 ${textMuted}`}>Data</label>
+                          <label className={`block text-[11px] mb-1 ${textMuted}`}>Data de início</label>
                           <input
                             data-testid="event-date-input"
                             type="date"
                             value={evDate}
-                            onChange={(e) => setEvDate(e.target.value)}
+                            onChange={(e) => {
+                              const nextStart = e.target.value;
+                              setEvDate(nextStart);
+                              if (!evEndDate || evEndDate < nextStart) setEvEndDate(nextStart);
+                            }}
+                            className={`w-full px-3 py-2 rounded-xl border ${borderSubtle} bg-transparent outline-none`}
+                          />
+                        </div>
+                        <div>
+                          <label className={`block text-[11px] mb-1 ${textMuted}`}>Data de término</label>
+                          <input
+                            data-testid="event-end-date-input"
+                            type="date"
+                            min={evDate || undefined}
+                            value={evEndDate || evDate}
+                            onChange={(e) => setEvEndDate(e.target.value)}
                             className={`w-full px-3 py-2 rounded-xl border ${borderSubtle} bg-transparent outline-none`}
                           />
                         </div>
                         {!evIsAllDay && (
                           <>
                             <div>
-                              <label className={`block text-[11px] mb-1 ${textMuted}`}>Início</label>
+                              <label className={`block text-[11px] mb-1 ${textMuted}`}>Hora de início</label>
                               <input
                                 data-testid="event-start-time-input"
                                 type="time"
@@ -2279,7 +2752,7 @@ export default function CalendarApp({
                               />
                             </div>
                             <div>
-                              <label className={`block text-[11px] mb-1 ${textMuted}`}>Término</label>
+                              <label className={`block text-[11px] mb-1 ${textMuted}`}>Hora de término</label>
                               <input
                                 data-testid="event-end-time-input"
                                 type="time"
@@ -2335,9 +2808,10 @@ export default function CalendarApp({
                       )}
 
                       {/* All-day & Recurrence */}
-                      <div className="flex flex-wrap items-center gap-4">
+                      <div className="flex flex-wrap items-center gap-3">
                         <label className="flex items-center gap-2 cursor-pointer">
                           <input
+                            data-testid="event-allday-checkbox"
                             type="checkbox"
                             checked={evIsAllDay}
                             onChange={(e) => setEvIsAllDay(e.target.checked)}
@@ -2360,10 +2834,25 @@ export default function CalendarApp({
                             <option value="daily">Todos os dias</option>
                             <option value="weekdays">Todos os dias úteis (Seg–Sex)</option>
                             <option value="weekly">Semanalmente</option>
+                            <option value="biweekly">Quinzenalmente (a cada 2 semanas)</option>
                             <option value="monthly">Mensalmente</option>
                             <option value="yearly">Anualmente</option>
                           </select>
                         </div>
+
+                        {evRecurrence !== 'none' && (
+                          <div className="flex items-center gap-1.5">
+                            <span className={`text-[11px] ${textMuted}`}>Até</span>
+                            <input
+                              data-testid="event-recurrence-until-input"
+                              type="date"
+                              min={evDate || undefined}
+                              value={evRecurrenceUntil}
+                              onChange={(e) => setEvRecurrenceUntil(e.target.value)}
+                              className={`px-2.5 py-1.5 rounded-xl border ${borderSubtle} bg-transparent outline-none text-xs`}
+                            />
+                          </div>
+                        )}
                       </div>
 
                       {/* Focus Time / Out of Office Auto-Decline toggle */}
@@ -2471,21 +2960,58 @@ export default function CalendarApp({
                             </div>
                           )}
                           {evGuests.length > 0 && (
-                            <div className="flex flex-wrap gap-1.5">
-                              {evGuests.map((g) => (
-                                <span
-                                  key={g.email}
-                                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border ${borderSubtle}`}
-                                >
-                                  <span>{g.name || g.email}</span>
-                                  <button
-                                    type="button"
-                                    onClick={() => setEvGuests((prev) => prev.filter((x) => x.email !== g.email))}
+                            <div className="space-y-2">
+                              <div className="flex flex-wrap gap-1.5">
+                                {evGuests.map((g) => (
+                                  <span
+                                    key={g.email}
+                                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border ${borderSubtle}`}
                                   >
-                                    <X size={12} />
-                                  </button>
-                                </span>
-                              ))}
+                                    <span>{g.name || g.email}</span>
+                                    <button
+                                      type="button"
+                                      onClick={() => setEvGuests((prev) => prev.filter((x) => x.email !== g.email))}
+                                    >
+                                      <X size={12} />
+                                    </button>
+                                  </span>
+                                ))}
+                              </div>
+                              <div className={`flex flex-wrap gap-3 text-[11px] ${textMuted}`}>
+                                <label className="flex items-center gap-1.5 cursor-pointer">
+                                  <input
+                                    type="checkbox"
+                                    checked={Boolean(evGuestPermissions.canInviteOthers)}
+                                    onChange={(e) =>
+                                      setEvGuestPermissions((p) => ({ ...p, canInviteOthers: e.target.checked }))
+                                    }
+                                    className="rounded"
+                                  />
+                                  <span>Convidar outras pessoas</span>
+                                </label>
+                                <label className="flex items-center gap-1.5 cursor-pointer">
+                                  <input
+                                    type="checkbox"
+                                    checked={Boolean(evGuestPermissions.canSeeOtherGuests)}
+                                    onChange={(e) =>
+                                      setEvGuestPermissions((p) => ({ ...p, canSeeOtherGuests: e.target.checked }))
+                                    }
+                                    className="rounded"
+                                  />
+                                  <span>Ver lista de convidados</span>
+                                </label>
+                                <label className="flex items-center gap-1.5 cursor-pointer">
+                                  <input
+                                    type="checkbox"
+                                    checked={Boolean(evGuestPermissions.canModify)}
+                                    onChange={(e) =>
+                                      setEvGuestPermissions((p) => ({ ...p, canModify: e.target.checked }))
+                                    }
+                                    className="rounded"
+                                  />
+                                  <span>Editar evento</span>
+                                </label>
+                              </div>
                             </div>
                           )}
                         </div>
@@ -2515,6 +3041,7 @@ export default function CalendarApp({
                             {calendars.map((c) => (
                               <option key={c.id} value={c.id}>
                                 {c.name}
+                                {c.accountEmail ? ` (${c.accountEmail})` : ''}
                               </option>
                             ))}
                           </select>
@@ -2531,6 +3058,93 @@ export default function CalendarApp({
                           className={`w-full px-3 py-2 rounded-xl border ${borderSubtle} bg-transparent outline-none resize-none`}
                         />
                       </div>
+
+                      {/* Drive Attachments Picker */}
+                      {entryType !== 'task' && (
+                        <div className="space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className={`text-[11px] ${textMuted}`}>Anexos do Drive</span>
+                            <div className="flex items-center gap-3">
+                              <button
+                                type="button"
+                                data-testid="event-google-picker-btn"
+                                disabled={openingGooglePicker}
+                                onClick={handleAttachViaGooglePicker}
+                                className="inline-flex items-center gap-1 min-h-[28px] px-2 rounded-lg text-[11px] font-medium text-[#1A73E8] hover:bg-[#1A73E8]/10 disabled:opacity-50"
+                              >
+                                <HardDrive size={12} />
+                                {openingGooglePicker ? 'Abrindo…' : 'Google Picker'}
+                              </button>
+                              <button
+                                type="button"
+                                data-testid="event-attach-drive-btn"
+                                onClick={() => setShowDrivePicker((v) => !v)}
+                                className="inline-flex items-center gap-1 min-h-[28px] text-[11px] font-medium text-[#1A73E8] hover:underline"
+                              >
+                                <Paperclip size={12} />
+                                {showDrivePicker ? 'Fechar lista' : 'Anexar do Drive'}
+                              </button>
+                            </div>
+                          </div>
+                          {evAttachments.length > 0 && (
+                            <div className="flex flex-wrap gap-1.5">
+                              {evAttachments.map((att) => (
+                                <span
+                                  key={att.id}
+                                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl border ${borderSubtle} text-[11px]`}
+                                >
+                                  <FileText size={12} className="text-[#1A73E8] shrink-0" />
+                                  <span className="max-w-[200px] truncate">{att.name}</span>
+                                  <button
+                                    type="button"
+                                    aria-label={`Remover anexo ${att.name}`}
+                                    onClick={() =>
+                                      setEvAttachments((prev) => prev.filter((a) => a.id !== att.id))
+                                    }
+                                  >
+                                    <X size={12} />
+                                  </button>
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                          {showDrivePicker && (
+                            <div className={`rounded-xl border ${borderSubtle} p-2 max-h-32 overflow-y-auto custom-scrollbar space-y-1`}>
+                              {drivePickerFiles.length === 0 ? (
+                                <p className={`text-[11px] text-center py-2 ${textMuted}`}>
+                                  Nenhum arquivo disponível no Drive.
+                                </p>
+                              ) : (
+                                drivePickerFiles.slice(0, 12).map((file) => {
+                                  const alreadyAttached = evAttachments.some((a) => a.id === file.id);
+                                  return (
+                                    <button
+                                      key={file.id}
+                                      type="button"
+                                      onClick={() => {
+                                        if (!alreadyAttached) {
+                                          setEvAttachments((prev) => [
+                                            ...prev,
+                                            { id: file.id, name: file.name, type: file.type },
+                                          ]);
+                                        }
+                                        setShowDrivePicker(false);
+                                      }}
+                                      disabled={alreadyAttached}
+                                      className={`w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg text-left text-xs ${hoverItem} disabled:opacity-50`}
+                                    >
+                                      <span className="truncate">{file.name}</span>
+                                      <span className={`text-[10px] shrink-0 ${textMuted}`}>
+                                        {alreadyAttached ? 'Anexado' : '+ Anexar'}
+                                      </span>
+                                    </button>
+                                  );
+                                })
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
 
                       {/* Notification, Busy/Free & Visibility Row */}
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -2608,10 +3222,32 @@ export default function CalendarApp({
                   ) : (
                     /* TAB: ENCONTRAR UM HORÁRIO (Free/Busy Slot Suggester) */
                     <div className="space-y-3">
-                      <p className={textMuted}>
-                        Horários livres recomendados para todos os participantes em{' '}
-                        <strong>{evDate}</strong>:
-                      </p>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className={textMuted}>
+                          Horários livres recomendados em <strong>{evDate}</strong>
+                          {checkingFreeBusy ? ' (consultando...)' : ''}:
+                        </p>
+                        <div className="flex items-center gap-1">
+                          {[30, 45, 60, 90].map((mins) => {
+                            const active = (findTimeDurationMins ?? modalDurationMins) === mins;
+                            return (
+                              <button
+                                key={mins}
+                                type="button"
+                                data-testid={`find-time-duration-${mins}`}
+                                onClick={() => setFindTimeDurationMins(mins)}
+                                className={`px-2 py-1 rounded-lg text-[11px] font-medium transition-colors ${
+                                  active
+                                    ? 'bg-[#1A73E8] text-white'
+                                    : `border ${borderSubtle} ${hoverItem}`
+                                }`}
+                              >
+                                {mins}m
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
                       <div className="space-y-2">
                         {availableSlotsForModalDate.length === 0 ? (
                           <div className={`p-4 rounded-2xl border ${borderSubtle} text-center ${textMuted}`}>
@@ -2696,6 +3332,8 @@ export default function CalendarApp({
                 <div className="space-y-2 text-xs">
                   {[
                     ['T', 'Ir para Hoje'],
+                    ['J ou N', 'Próximo período'],
+                    ['K ou P', 'Período anterior'],
                     ['C', 'Criar novo evento'],
                     ['D ou 1', 'Visualização Dia'],
                     ['X ou 2', 'Visualização 4 dias'],

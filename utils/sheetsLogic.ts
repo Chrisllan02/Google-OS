@@ -1,3 +1,5 @@
+import { sanitizeCsvCell } from './sanitize';
+
 export type NumberFormatType =
   | 'automatic'
   | 'currency_brl'
@@ -168,6 +170,10 @@ export function cellIdToCoord(cellId: string): { r: number; c: number } | null {
   return { r, c };
 }
 
+const MAX_EXPAND_RANGE_CELLS = 5000;
+const MAX_EXPAND_ROW_INDEX = 1000;
+const MAX_EXPAND_COL_INDEX = 200;
+
 export function expandRange(rangeStr: string, namedRanges: NamedRange[] = []): string[] {
   const trimmed = rangeStr.trim();
   const named = namedRanges.find((nr) => nr.name.toUpperCase() === trimmed.toUpperCase());
@@ -175,7 +181,8 @@ export function expandRange(rangeStr: string, namedRanges: NamedRange[] = []): s
 
   if (!target.includes(':')) {
     const single = cellIdToCoord(target);
-    return single ? [coordToCellId(single.r, single.c)] : [];
+    if (!single || single.r > MAX_EXPAND_ROW_INDEX || single.c > MAX_EXPAND_COL_INDEX) return [];
+    return [coordToCellId(single.r, single.c)];
   }
 
   const [startPart, endPart] = target.split(':');
@@ -187,6 +194,10 @@ export function expandRange(rangeStr: string, namedRanges: NamedRange[] = []): s
   const rMax = Math.max(start.r, end.r);
   const cMin = Math.min(start.c, end.c);
   const cMax = Math.max(start.c, end.c);
+  if (rMax > MAX_EXPAND_ROW_INDEX || cMax > MAX_EXPAND_COL_INDEX) return [];
+
+  const totalCells = (rMax - rMin + 1) * (cMax - cMin + 1);
+  if (totalCells > MAX_EXPAND_RANGE_CELLS) return [];
 
   const ids: string[] = [];
   for (let r = rMin; r <= rMax; r++) {
@@ -1539,7 +1550,8 @@ export function exportCellsToDelimited(
     const rowVals: string[] = [];
     for (let c = 0; c <= lastNonEmptyCol; c++) {
       const id = coordToCellId(r, c);
-      const disp = evaluateCell(id, cells, namedRanges, new Set(), allSheets).display;
+      const rawDisp = evaluateCell(id, cells, namedRanges, new Set(), allSheets).display;
+      const disp = sanitizeCsvCell(rawDisp, { allowNegativeNumbers: true });
       if (disp.includes(delimiter) || disp.includes('"') || disp.includes('\n')) {
         rowVals.push(`"${disp.replace(/"/g, '""')}"`);
       } else {

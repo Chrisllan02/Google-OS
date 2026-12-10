@@ -1,26 +1,262 @@
-import { initializeApp } from 'firebase/app';
+import { getApps, initializeApp, type FirebaseApp } from 'firebase/app';
 import {
+  browserPopupRedirectResolver,
   getAuth,
   GoogleAuthProvider,
+  inMemoryPersistence,
+  initializeAuth,
   signInWithPopup,
   signOut,
   onAuthStateChanged,
+  type Auth,
   type User,
 } from 'firebase/auth';
+import {
+  collection,
+  doc,
+  getDoc,
+  getDocFromServer,
+  getDocs,
+  getFirestore,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+  type Firestore,
+} from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
-import { WORKSPACE_SCOPES } from './googleWorkspaceApi';
+import { WORKSPACE_SCOPES, setOnWorkspaceUnauthorized } from './googleWorkspaceApi';
+import { extractFirebaseUserPhotoUrl, isPhotoUrl } from './avatars';
+import {
+  CONNECTED_ACCOUNTS_STORAGE_KEY,
+  DEFAULT_GOOGLE_CAPABILITIES,
+  filterAccounts,
+  loadStoredAccounts,
+  normalizeAccountId,
+  removeAccountRecord,
+  saveStoredAccounts,
+  serializeAccountsForStorage,
+  upsertAccountRecord,
+  type AccountFilter,
+  type ConnectedAccountRecord,
+  type GoogleAccountRecord,
+} from './accountsStore';
+import { registerConnector, resolveAccountStatus } from './connectorRegistry';
 
 const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
-const googleProvider = new GoogleAuthProvider();
-for (const scope of WORKSPACE_SCOPES) {
-  googleProvider.addScope(scope);
+const configuredDbId = (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId;
+export const db: Firestore = configuredDbId ? getFirestore(app, configuredDbId) : getFirestore(app);
+
+const SECONDARY_AUTH_APP_NAME = 'workspace-multi-account-auth';
+let secondaryAuthInstance: Auth | null = null;
+
+function getSecondaryGoogleAuth(): Auth {
+  if (secondaryAuthInstance) return secondaryAuthInstance;
+  const existing = getApps().find((a: FirebaseApp) => a.name === SECONDARY_AUTH_APP_NAME);
+  const secondaryApp = existing ?? initializeApp(firebaseConfig, SECONDARY_AUTH_APP_NAME);
+  try {
+    secondaryAuthInstance = initializeAuth(secondaryApp, {
+      persistence: inMemoryPersistence,
+      popupRedirectResolver: browserPopupRedirectResolver,
+    });
+  } catch {
+    secondaryAuthInstance = getAuth(secondaryApp);
+  }
+  return secondaryAuthInstance;
 }
 
-// OAuth access token is kept strictly in memory (never localStorage/sessionStorage).
+export function formatGoogleAuthError(err: unknown): string {
+  const code = typeof err === 'object' && err && 'code' in err ? String((err as { code?: unknown }).code || '') : '';
+  const msg = err instanceof Error ? err.message : String(err || '');
+  if (code === 'auth/popup-blocked' || msg.includes('popup-blocked')) {
+    return 'O navegador bloqueou a janela de login do Google. Libere pop-ups para este endereço e tente novamente.';
+  }
+  if (code === 'auth/popup-closed-by-user' || msg.includes('popup-closed-by-user')) {
+    return '';
+  }
+  if (code === 'auth/cancelled-popup-request' || msg.includes('cancelled-popup-request')) {
+    return 'Já existe uma janela de login do Google aberta. Conclua ou feche a janela anterior e tente novamente.';
+  }
+  if (code === 'auth/unauthorized-domain' || msg.includes('unauthorized-domain')) {
+    return 'Este endereço ainda não está autorizado para login Google no projeto Firebase.';
+  }
+  if (code === 'auth/network-request-failed' || msg.includes('network-request-failed')) {
+    return 'Falha de rede ao conectar com o Google. Verifique sua conexão e tente novamente.';
+  }
+  return msg || 'Não foi possível conectar a conta Google.';
+}
+
+function buildGoogleProvider(options?: {
+  loginHint?: string;
+  forceAccountPicker?: boolean;
+  forceConsent?: boolean;
+}): GoogleAuthProvider {
+  const provider = new GoogleAuthProvider();
+  for (const scope of WORKSPACE_SCOPES) {
+    provider.addScope(scope);
+  }
+  const customParams: Record<string, string> = {
+    include_granted_scopes: 'true',
+  };
+  if (options?.forceAccountPicker && options?.forceConsent) {
+    customParams.prompt = 'select_account consent';
+  } else if (options?.forceAccountPicker) {
+    customParams.prompt = 'select_account';
+  } else if (options?.forceConsent) {
+    customParams.prompt = 'consent';
+  }
+  if (options?.loginHint?.trim()) {
+    customParams.login_hint = options.loginHint.trim();
+    if (!customParams.prompt) customParams.prompt = 'select_account';
+  }
+  provider.setCustomParameters(customParams);
+  return provider;
+}
+
+let firestoreReachable = true;
+
+async function testConnection(): Promise<void> {
+  if (typeof window === 'undefined') return;
+  try {
+    await getDocFromServer(doc(db, 'test', 'connection'));
+    firestoreReachable = true;
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    if (msg.includes('the client is offline')) {
+      firestoreReachable = false;
+    }
+  }
+}
+void testConnection();
+
+// OAuth access tokens stay strictly in JS memory per account (never localStorage/sessionStorage).
+const WORKSPACE_TOKEN_TTL_MS = 55 * 60 * 1000;
 let isSigningIn = false;
-let cachedAccessToken: string | null = null;
+let primaryAccountId: string | null = null;
+const accountTokenMap = new Map<string, { token: string; issuedAt: number }>();
+const tokenExpiryListeners = new Set<(expired: boolean) => void>();
+const accountsListeners = new Set<(accounts: ConnectedAccountRecord[]) => void>();
+
+function notifyTokenExpiry(expired: boolean): void {
+  tokenExpiryListeners.forEach((cb) => {
+    try {
+      cb(expired);
+    } catch {
+      // ignore listener errors
+    }
+  });
+}
+
+function getGoogleAccountStatusById(accountId: string, now = Date.now()): 'connected' | 'disconnected' {
+  const entry = accountTokenMap.get(normalizeAccountId(accountId));
+  return entry && now - entry.issuedAt < WORKSPACE_TOKEN_TTL_MS ? 'connected' : 'disconnected';
+}
+
+export function getConnectedAccountsWithStatus(
+  filter?: AccountFilter,
+  now = Date.now(),
+): ConnectedAccountRecord[] {
+  const stored = loadStoredAccounts(filter);
+  return stored.map((acc) => ({
+    ...acc,
+    status: resolveAccountStatus(acc, now),
+  }));
+}
+
+export function getGoogleAccountsWithStatus(now = Date.now()): GoogleAccountRecord[] {
+  return getConnectedAccountsWithStatus({ provider: 'google' }, now);
+}
+
+function notifyAccountsChanged(): void {
+  const snapshot = getConnectedAccountsWithStatus();
+  accountsListeners.forEach((cb) => {
+    try {
+      cb(snapshot);
+    } catch {
+      // ignore listener errors
+    }
+  });
+}
+
+export function subscribeConnectedAccounts(
+  cb: (accounts: ConnectedAccountRecord[]) => void,
+  filter?: AccountFilter,
+): () => void {
+  const wrapped = (allAccounts: ConnectedAccountRecord[]) => {
+    cb(filterAccounts(allAccounts, filter));
+  };
+  accountsListeners.add(wrapped);
+  return () => {
+    accountsListeners.delete(wrapped);
+  };
+}
+
+export function subscribeGoogleAccounts(cb: (accounts: GoogleAccountRecord[]) => void): () => void {
+  return subscribeConnectedAccounts(cb, { provider: 'google' });
+}
+
+export function invalidateWorkspaceAccessToken(accountId?: string): void {
+  if (accountId) {
+    const norm = normalizeAccountId(accountId);
+    const removed = accountTokenMap.delete(norm);
+    if (primaryAccountId === norm) {
+      primaryAccountId = accountTokenMap.keys().next().value ?? null;
+    }
+    if (removed) {
+      notifyAccountsChanged();
+      if (accountTokenMap.size === 0) notifyTokenExpiry(true);
+    }
+    return;
+  }
+  const hadAny = accountTokenMap.size > 0;
+  accountTokenMap.clear();
+  primaryAccountId = null;
+  if (hadAny) {
+    notifyAccountsChanged();
+    notifyTokenExpiry(true);
+  }
+}
+
+export function invalidateWorkspaceAccessTokenByToken(failedToken?: string): void {
+  if (failedToken) {
+    for (const [accId, entry] of Array.from(accountTokenMap.entries())) {
+      if (entry.token === failedToken) {
+        invalidateWorkspaceAccessToken(accId);
+        return;
+      }
+    }
+    return;
+  }
+  invalidateWorkspaceAccessToken();
+}
+
+setOnWorkspaceUnauthorized((failedToken) => {
+  invalidateWorkspaceAccessTokenByToken(failedToken);
+});
+
+export function subscribeTokenExpiry(cb: (expired: boolean) => void): () => void {
+  tokenExpiryListeners.add(cb);
+  return () => {
+    tokenExpiryListeners.delete(cb);
+  };
+}
+
+export function isWorkspaceTokenExpired(now = Date.now(), accountId?: string): boolean {
+  if (accountId) {
+    const entry = accountTokenMap.get(normalizeAccountId(accountId));
+    if (!entry) return false;
+    return now - entry.issuedAt >= WORKSPACE_TOKEN_TTL_MS;
+  }
+  if (accountTokenMap.size === 0) return false;
+  for (const entry of accountTokenMap.values()) {
+    if (now - entry.issuedAt < WORKSPACE_TOKEN_TTL_MS) return false;
+  }
+  return true;
+}
 
 export enum OperationType {
   CREATE = 'create',
@@ -48,6 +284,19 @@ export interface FirestoreErrorInfo {
   };
 }
 
+function maskEmailForLog(email?: string | null): string | null {
+  if (!email) return null;
+  const [local, domain] = email.split('@');
+  if (!domain) return '***';
+  return `${local.slice(0, 1)}***@${domain}`;
+}
+
+function maskUidForLog(uid?: string | null): string | null {
+  if (!uid) return null;
+  if (uid.length <= 6) return '***';
+  return `${uid.slice(0, 3)}…${uid.slice(-3)}`;
+}
+
 export function handleFirestoreError(
   error: unknown,
   operationType: OperationType,
@@ -56,15 +305,15 @@ export function handleFirestoreError(
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
-      userId: auth.currentUser?.uid ?? null,
-      email: auth.currentUser?.email ?? null,
+      userId: maskUidForLog(auth.currentUser?.uid),
+      email: maskEmailForLog(auth.currentUser?.email),
       emailVerified: auth.currentUser?.emailVerified ?? null,
       isAnonymous: auth.currentUser?.isAnonymous ?? null,
       tenantId: auth.currentUser?.tenantId ?? null,
       providerInfo:
         auth.currentUser?.providerData?.map((provider) => ({
           providerId: provider.providerId,
-          email: provider.email,
+          email: maskEmailForLog(provider.email),
         })) ?? [],
     },
     operationType,
@@ -76,59 +325,494 @@ export function handleFirestoreError(
 
 const VALID_ID_REGEX = /^[a-zA-Z0-9_-]+$/;
 const MAX_ID_LEN = 128;
+const MAX_FIRESTORE_TEXT_BYTES = 190_000;
 
 export function sanitizeFirestoreId(rawKey: string): string {
   const cleaned = rawKey.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, MAX_ID_LEN);
   return cleaned && VALID_ID_REGEX.test(cleaned) ? cleaned : 'store_default';
 }
 
-export function getWorkspaceAccessToken(): string | null {
-  return cachedAccessToken;
+export function getWorkspaceAccessToken(accountId?: string): string | null {
+  const now = Date.now();
+  if (accountId) {
+    const norm = normalizeAccountId(accountId);
+    const entry = accountTokenMap.get(norm);
+    if (!entry) return null;
+    if (now - entry.issuedAt >= WORKSPACE_TOKEN_TTL_MS) {
+      invalidateWorkspaceAccessToken(norm);
+      return null;
+    }
+    return entry.token;
+  }
+
+  // Prefer primary account token, otherwise first valid connected account token
+  if (primaryAccountId) {
+    const primary = accountTokenMap.get(primaryAccountId);
+    if (primary) {
+      if (now - primary.issuedAt < WORKSPACE_TOKEN_TTL_MS) {
+        return primary.token;
+      }
+      invalidateWorkspaceAccessToken(primaryAccountId);
+    }
+  }
+  for (const [accId, entry] of Array.from(accountTokenMap.entries())) {
+    if (now - entry.issuedAt < WORKSPACE_TOKEN_TTL_MS) {
+      primaryAccountId = accId;
+      return entry.token;
+    }
+    invalidateWorkspaceAccessToken(accId);
+  }
+  return null;
 }
 
-export function hasWorkspaceAccessToken(): boolean {
-  return Boolean(cachedAccessToken);
+export function getConnectedAccountIds(): string[] {
+  const now = Date.now();
+  const active: string[] = [];
+  for (const [accId, entry] of Array.from(accountTokenMap.entries())) {
+    if (now - entry.issuedAt < WORKSPACE_TOKEN_TTL_MS) {
+      active.push(accId);
+    } else {
+      accountTokenMap.delete(accId);
+    }
+  }
+  return active;
 }
 
-export async function signInWithGoogle(): Promise<{ user: User; accessToken: string | null }> {
+export function hasWorkspaceAccessToken(accountId?: string): boolean {
+  return Boolean(getWorkspaceAccessToken(accountId));
+}
+
+export async function signInWithGoogle(options?: {
+  loginHint?: string;
+  forceAccountPicker?: boolean;
+  forceConsent?: boolean;
+}): Promise<{ user: User; accessToken: string | null; account: ConnectedAccountRecord | null }> {
   try {
     isSigningIn = true;
-    const result = await signInWithPopup(auth, googleProvider);
+    const provider = buildGoogleProvider(options);
+    const result = await signInWithPopup(auth, provider);
     const credential = GoogleAuthProvider.credentialFromResult(result);
-    cachedAccessToken = credential?.accessToken ?? null;
-    return { user: result.user, accessToken: cachedAccessToken };
+    const accessToken = credential?.accessToken ?? null;
+    const email = (result.user.email || '').trim();
+    const accountId = normalizeAccountId(email);
+    let resolvedPhoto = extractFirebaseUserPhotoUrl(result.user);
+    if (!resolvedPhoto && accessToken) {
+      resolvedPhoto = (await fetchGoogleProfilePhoto(accessToken)) ?? undefined;
+    }
+
+    let account: ConnectedAccountRecord | null = null;
+    if (accountId) {
+      if (accessToken) {
+        accountTokenMap.set(accountId, { token: accessToken, issuedAt: Date.now() });
+        primaryAccountId = accountId;
+        notifyTokenExpiry(false);
+      }
+      const existing = loadStoredAccounts();
+      const updated = upsertAccountRecord(existing, {
+        provider: 'google',
+        identifier: email,
+        email,
+        name: result.user.displayName || email.split('@')[0] || 'Usuário',
+        avatar: resolvedPhoto,
+        externalId: result.user.uid,
+        capabilities: [...DEFAULT_GOOGLE_CAPABILITIES],
+        status: accessToken ? 'connected' : 'disconnected',
+      });
+      saveStoredAccounts(updated);
+      account = updated.find((a) => a.id === accountId) || null;
+      notifyAccountsChanged();
+      if (result.user.uid) {
+        void persistWorkspaceStore(
+          result.user.uid,
+          CONNECTED_ACCOUNTS_STORAGE_KEY,
+          serializeAccountsForStorage(updated),
+        );
+      }
+    }
+
+    void ensureUserProfileDocument(result.user, resolvedPhoto);
+    return { user: result.user, accessToken, account };
+  } catch (err) {
+    const friendly = formatGoogleAuthError(err);
+    if (!friendly) throw err;
+    throw new Error(friendly);
   } finally {
     isSigningIn = false;
   }
 }
 
+export async function addGoogleAccountWithPopup(
+  loginHint?: string,
+  options?: { forceConsent?: boolean },
+): Promise<{
+  user: User;
+  accessToken: string | null;
+  account: ConnectedAccountRecord | null;
+}> {
+  // If no primary Firebase user is signed in yet, establish the primary session directly.
+  if (!auth.currentUser) {
+    return signInWithGoogle({
+      forceAccountPicker: true,
+      forceConsent: options?.forceConsent,
+      loginHint,
+    });
+  }
+
+  // Use an isolated in-memory secondary Auth instance so adding 2nd/3rd/corporate Google accounts
+  // NEVER signs out or replaces auth.currentUser or wipes existing accounts' tokens & calendars.
+  const secondaryAuth = getSecondaryGoogleAuth();
+  try {
+    isSigningIn = true;
+    const provider = buildGoogleProvider({
+      forceAccountPicker: true,
+      forceConsent: options?.forceConsent ?? true,
+      loginHint,
+    });
+    const result = await signInWithPopup(secondaryAuth, provider);
+    const credential = GoogleAuthProvider.credentialFromResult(result);
+    const accessToken = credential?.accessToken ?? null;
+    const email = (result.user.email || '').trim();
+    const accountId = normalizeAccountId(email);
+    let resolvedPhoto = extractFirebaseUserPhotoUrl(result.user);
+    if (!resolvedPhoto && accessToken) {
+      resolvedPhoto = (await fetchGoogleProfilePhoto(accessToken)) ?? undefined;
+    }
+
+    let account: ConnectedAccountRecord | null = null;
+    if (accountId) {
+      if (accessToken) {
+        accountTokenMap.set(accountId, { token: accessToken, issuedAt: Date.now() });
+        if (!primaryAccountId) primaryAccountId = accountId;
+        notifyTokenExpiry(false);
+      }
+      const existing = loadStoredAccounts();
+      const updated = upsertAccountRecord(existing, {
+        provider: 'google',
+        identifier: email,
+        email,
+        name: result.user.displayName || email.split('@')[0] || 'Usuário',
+        avatar: resolvedPhoto,
+        externalId: result.user.uid,
+        capabilities: [...DEFAULT_GOOGLE_CAPABILITIES],
+        status: accessToken ? 'connected' : 'disconnected',
+      });
+      saveStoredAccounts(updated);
+      account = updated.find((a) => a.id === accountId) || null;
+      notifyAccountsChanged();
+      if (auth.currentUser?.uid) {
+        void persistWorkspaceStore(
+          auth.currentUser.uid,
+          CONNECTED_ACCOUNTS_STORAGE_KEY,
+          serializeAccountsForStorage(updated),
+        );
+      }
+    }
+
+    // Clear the ephemeral secondary auth session immediately so the next "+ Adicionar conta" starts fresh.
+    void signOut(secondaryAuth).catch(() => {});
+    return { user: result.user, accessToken, account };
+  } catch (err) {
+    const friendly = formatGoogleAuthError(err);
+    if (!friendly) throw err;
+    throw new Error(friendly);
+  } finally {
+    isSigningIn = false;
+  }
+}
+
+export function removeConnectedAccountSession(accountId: string): ConnectedAccountRecord[] {
+  const norm = normalizeAccountId(accountId);
+  accountTokenMap.delete(norm);
+  if (primaryAccountId === norm) {
+    primaryAccountId = accountTokenMap.keys().next().value ?? null;
+  }
+  const updated = removeAccountRecord(loadStoredAccounts(), norm);
+  saveStoredAccounts(updated);
+  if (auth.currentUser?.uid) {
+    void persistWorkspaceStore(
+      auth.currentUser.uid,
+      CONNECTED_ACCOUNTS_STORAGE_KEY,
+      serializeAccountsForStorage(updated),
+    );
+  }
+  notifyAccountsChanged();
+  if (accountTokenMap.size === 0) {
+    notifyTokenExpiry(false);
+  }
+  return getConnectedAccountsWithStatus();
+}
+
+export function removeGoogleAccountSession(accountId: string): GoogleAccountRecord[] {
+  removeConnectedAccountSession(accountId);
+  return getGoogleAccountsWithStatus();
+}
+
+registerConnector({
+  id: 'google',
+  label: 'Google Workspace',
+  shortLabel: 'Google',
+  capabilities: DEFAULT_GOOGLE_CAPABILITIES,
+  async connect(hint?: string) {
+    const { account, accessToken } = await addGoogleAccountWithPopup(hint);
+    return { account, accessToken };
+  },
+  disconnect(accountId: string) {
+    removeConnectedAccountSession(accountId);
+  },
+  getAccountStatus(accountId: string, now?: number) {
+    return getGoogleAccountStatusById(accountId, now);
+  },
+  getAccessToken(accountId?: string) {
+    return getWorkspaceAccessToken(accountId);
+  },
+});
+
 export async function signOutGoogle(): Promise<void> {
-  cachedAccessToken = null;
+  accountTokenMap.clear();
+  primaryAccountId = null;
+  notifyTokenExpiry(false);
+  notifyAccountsChanged();
   await signOut(auth);
 }
 
 export function subscribeAuth(cb: (user: User | null, accessToken: string | null) => void): () => void {
   return onAuthStateChanged(auth, (user) => {
     if (!user) {
-      cachedAccessToken = null;
-      cb(null, null);
-      return;
+      if (accountTokenMap.size === 0) {
+        primaryAccountId = null;
+        notifyTokenExpiry(false);
+        cb(null, null);
+        return;
+      }
     }
-    if (!isSigningIn && !cachedAccessToken) {
+    if (user?.email) {
+      const existing = loadStoredAccounts();
+      const norm = normalizeAccountId(user.email);
+      const userPhoto = extractFirebaseUserPhotoUrl(user);
+      const existingRecord = existing.find((a) => a.id === norm);
+      const shouldUpsert =
+        Boolean(norm) &&
+        (!existingRecord || (Boolean(userPhoto) && !isPhotoUrl(existingRecord.avatar)));
+      if (shouldUpsert) {
+        const updated = upsertAccountRecord(existing, {
+          provider: 'google',
+          identifier: user.email,
+          email: user.email,
+          name: user.displayName || user.email.split('@')[0] || 'Usuário',
+          avatar: userPhoto,
+          externalId: user.uid,
+          capabilities: [...DEFAULT_GOOGLE_CAPABILITIES],
+          status: hasWorkspaceAccessToken(norm) ? 'connected' : 'disconnected',
+        });
+        saveStoredAccounts(updated);
+        notifyAccountsChanged();
+      }
+    }
+    const token = getWorkspaceAccessToken();
+    if (!isSigningIn && !token) {
       cb(user, null);
       return;
     }
-    cb(user, cachedAccessToken);
+    cb(user, token);
   });
 }
 
-// Zero-knowledge local-first mode: the platform never stores user workspace data on its servers.
-// All user data stays strictly on the user's device and directly inside their own Google account.
-export async function persistWorkspaceStore(_userId: string, _rawStoreKey: string, _value: unknown): Promise<void> {
-  return Promise.resolve();
+export async function fetchGoogleProfilePhoto(accessToken?: string | null): Promise<string | null> {
+  if (!accessToken) return null;
+  try {
+    const res = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (!res.ok) return null;
+    const payload = (await res.json()) as { picture?: unknown };
+    return typeof payload.picture === 'string' && isPhotoUrl(payload.picture)
+      ? payload.picture.trim()
+      : null;
+  } catch {
+    return null;
+  }
 }
 
-export async function loadUserWorkspaceStores(_userId: string): Promise<Record<string, unknown>> {
-  return Promise.resolve({});
+const ensuredProfiles = new Set<string>();
+
+async function ensureUserProfileDocument(user: User | null, overridePhotoUrl?: string): Promise<boolean> {
+  if (!user || !user.emailVerified || !firestoreReachable) return false;
+  const uid = sanitizeFirestoreId(user.uid);
+  if (uid !== user.uid) return false;
+  if (ensuredProfiles.has(uid)) return true;
+
+  const profilePath = `users/${uid}`;
+  const ref = doc(db, 'users', uid);
+  try {
+    const snap = await getDoc(ref);
+    const displayName = (user.displayName || user.email?.split('@')[0] || 'Usuário').slice(0, 120);
+    const email = (user.email || '').slice(0, 254);
+    const rawPhoto = overridePhotoUrl || extractFirebaseUserPhotoUrl(user);
+    const photoURL = rawPhoto ? rawPhoto.slice(0, 1000) : undefined;
+    if (email.length < 3) return false;
+
+    if (!snap.exists()) {
+      await setDoc(ref, {
+        uid,
+        displayName,
+        email,
+        ...(photoURL ? { photoURL } : {}),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(ref, {
+        displayName,
+        email,
+        ...(photoURL ? { photoURL } : {}),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    ensuredProfiles.add(uid);
+    return true;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes('permission') || msg.includes('PERMISSION_DENIED')) {
+      try {
+        handleFirestoreError(err, OperationType.WRITE, profilePath);
+      } catch {
+        // Logged structured error; keep app functional offline
+      }
+    }
+    return false;
+  }
 }
 
+function serializeStoreForFirestore(value: unknown): string | null {
+  try {
+    const json = JSON.stringify(value);
+    if (json.length <= MAX_FIRESTORE_TEXT_BYTES) return json;
+    // Strip oversized inline base64 images/blobs before persisting to Firestore (1MB doc cap / 200KB rule cap)
+    const stripped = JSON.stringify(value, (_key, val) => {
+      if (typeof val === 'string' && val.startsWith('data:') && val.length > 8000) {
+        return '';
+      }
+      return val;
+    });
+    return stripped.length <= MAX_FIRESTORE_TEXT_BYTES ? stripped : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function persistWorkspaceStore(userId: string, rawStoreKey: string, value: unknown): Promise<void> {
+  const currentUser = auth.currentUser;
+  if (!firestoreReachable || !currentUser || !currentUser.emailVerified || currentUser.uid !== userId) {
+    return;
+  }
+  const safeUid = sanitizeFirestoreId(userId);
+  const storeKey = sanitizeFirestoreId(rawStoreKey);
+  if (safeUid !== userId) return;
+
+  const serialized = serializeStoreForFirestore(value);
+  if (serialized === null) return;
+
+  const hasProfile = await ensureUserProfileDocument(currentUser);
+  if (!hasProfile) return;
+
+  const docPath = `users/${safeUid}/workspace/${storeKey}`;
+  const ref = doc(db, 'users', safeUid, 'workspace', storeKey);
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      await setDoc(ref, {
+        ownerId: safeUid,
+        storeKey,
+        textValue: serialized,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(ref, {
+        textValue: serialized,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    try {
+      handleFirestoreError(err, OperationType.WRITE, docPath);
+    } catch {
+      // Structured error logged; keep local cache intact
+    }
+  }
+}
+
+export async function loadUserWorkspaceStores(userId: string): Promise<Record<string, unknown>> {
+  const currentUser = auth.currentUser;
+  if (!firestoreReachable || !currentUser || currentUser.uid !== userId) {
+    return {};
+  }
+  const safeUid = sanitizeFirestoreId(userId);
+  if (safeUid !== userId) return {};
+
+  const colPath = `users/${safeUid}/workspace`;
+  try {
+    const q = query(collection(db, 'users', safeUid, 'workspace'), where('ownerId', '==', safeUid));
+    const snap = await getDocs(q);
+    const out: Record<string, unknown> = {};
+    snap.forEach((docSnap) => {
+      const data = docSnap.data() as { storeKey?: string; textValue?: string; items?: unknown[]; record?: Record<string, unknown> };
+      const key = data.storeKey || docSnap.id;
+      if (typeof data.textValue === 'string') {
+        try {
+          out[key] = JSON.parse(data.textValue);
+        } catch {
+          out[key] = data.textValue;
+        }
+      } else if (Array.isArray(data.items)) {
+        out[key] = data.items;
+      } else if (data.record && typeof data.record === 'object') {
+        out[key] = data.record;
+      }
+    });
+    return out;
+  } catch (err) {
+    try {
+      handleFirestoreError(err, OperationType.LIST, colPath);
+    } catch {
+      // Structured error logged
+    }
+    return {};
+  }
+}
+
+export function subscribeWorkspaceStore<T>(
+  userId: string,
+  rawStoreKey: string,
+  onData: (value: T) => void,
+): () => void {
+  const currentUser = auth.currentUser;
+  if (!firestoreReachable || !currentUser || currentUser.uid !== userId) {
+    return () => {};
+  }
+  const safeUid = sanitizeFirestoreId(userId);
+  const storeKey = sanitizeFirestoreId(rawStoreKey);
+  const docPath = `users/${safeUid}/workspace/${storeKey}`;
+  const ref = doc(db, 'users', safeUid, 'workspace', storeKey);
+  return onSnapshot(
+    ref,
+    (snap) => {
+      if (!snap.exists()) return;
+      const data = snap.data() as { textValue?: string };
+      if (typeof data.textValue === 'string') {
+        try {
+          onData(JSON.parse(data.textValue) as T);
+        } catch {
+          // ignore malformed payload
+        }
+      }
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.GET, docPath);
+      } catch {
+        // Logged structured error
+      }
+    },
+  );
+}

@@ -1,0 +1,84 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  DEFAULT_GOOGLE_CAPABILITIES,
+  mergeConnectedAccounts,
+  serializeAccountsForStorage,
+  upsertAccountRecord,
+  type ConnectedAccountRecord,
+} from './accountsStore';
+
+test('serializeAccountsForStorage strips transient status and preserves non-sensitive account metadata only', () => {
+  const accounts: ConnectedAccountRecord[] = upsertAccountRecord([], {
+    provider: 'google',
+    email: 'Alice@Empresa.com',
+    name: 'Alice',
+    externalId: 'uid_alice_123',
+    status: 'connected',
+    capabilities: [...DEFAULT_GOOGLE_CAPABILITIES],
+  });
+
+  const serialized = serializeAccountsForStorage(accounts);
+  assert.equal(serialized.length, 1);
+  assert.equal(serialized[0].id, 'alice@empresa.com');
+  assert.equal(serialized[0].email, 'Alice@Empresa.com');
+  assert.equal(serialized[0].externalId, 'uid_alice_123');
+  assert.equal('status' in serialized[0], false);
+  assert.equal('backoffUntilMs' in serialized[0], false);
+  assert.equal('accessToken' in serialized[0], false);
+});
+
+test('mergeConnectedAccounts merges Firestore remote accounts while preserving active local sessions', () => {
+  const local = upsertAccountRecord([], {
+    provider: 'google',
+    email: 'principal@gmail.com',
+    name: 'Conta Principal',
+    externalId: 'uid_1',
+    status: 'connected',
+    lastSyncAt: 2000,
+    capabilities: ['mail', 'calendar'],
+  });
+
+  const remoteRaw = [
+    {
+      id: 'principal@gmail.com',
+      provider: 'google',
+      identifier: 'principal@gmail.com',
+      email: 'principal@gmail.com',
+      name: 'Conta Principal Antiga',
+      color: '#2563EB',
+      addedAt: 1000,
+      lastSyncAt: 1500,
+      capabilities: ['mail', 'calendar', 'chat', 'drive'],
+      externalId: 'uid_1',
+    },
+    {
+      id: 'trabalho@empresa.com',
+      provider: 'google',
+      identifier: 'trabalho@empresa.com',
+      email: 'trabalho@empresa.com',
+      name: 'Trabalho',
+      color: '#059669',
+      addedAt: 1200,
+      lastSyncAt: 1800,
+      capabilities: ['mail', 'calendar', 'chat'],
+      externalId: 'uid_2',
+    },
+  ];
+
+  const merged = mergeConnectedAccounts(local, remoteRaw);
+  assert.equal(merged.length, 2);
+
+  const primary = merged.find((a) => a.id === 'principal@gmail.com');
+  const work = merged.find((a) => a.id === 'trabalho@empresa.com');
+
+  assert.ok(primary);
+  assert.equal(primary.status, 'connected');
+  assert.equal(primary.lastSyncAt, 2000);
+  assert.ok(primary.capabilities.includes('chat'));
+  assert.ok(primary.capabilities.includes('drive'));
+
+  assert.ok(work);
+  assert.equal(work.status, 'disconnected');
+  assert.equal(work.name, 'Trabalho');
+});

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, lazy, Suspense } from 'react';
+import React, { useState, useEffect, useMemo, useRef, lazy, Suspense } from 'react';
 import {
   Search, LayoutGrid, Loader2, Mail, HardDrive, FileText,
   FileSpreadsheet, Presentation, Video, Plus, X, ArrowRight,
@@ -18,6 +18,7 @@ import {
   type AppOpenPayload,
   type AuroraSettings,
   type CalendarEvent,
+  type ChatSpace,
   type CloudUserProfile,
   type DashboardData,
   type EmailItem,
@@ -27,10 +28,42 @@ import {
   type TaskItem,
   type TaskList,
 } from './utils/GASBridge';
+import {
+  normalizeAccountId,
+  type ConnectedAccountRecord,
+} from './utils/accountsStore';
+import {
+  extractAccountOrganization,
+  filterAccountsByOrganization,
+  filterChatSpacesByOrganization,
+  filterEmailsByOrganization,
+  filterEventsByAccount,
+  filterEventsByOrganization,
+  filterLauncherAppsByOrganization,
+  groupAccountsByOrganization,
+} from './utils/multiAccountLogic';
+import { deduplicateCalendarEvents, getCalendarEventKey } from './utils/calendarLogic';
+import { deduplicateAndGroupEmailsByThread, emailBelongsToFolder } from './utils/mailLogic';
 import { askGemini, GeminiUnavailableError } from "./utils/gemini";
-import { hasWorkspaceAccessToken, signInWithGoogle, signOutGoogle, subscribeAuth } from './utils/firebase';
-import { makeInitialsAvatar } from './utils/avatars';
+import {
+  fetchGoogleProfilePhoto,
+  hasWorkspaceAccessToken,
+  isWorkspaceTokenExpired,
+  signInWithGoogle,
+  signOutGoogle,
+  subscribeAuth,
+  subscribeConnectedAccounts,
+  subscribeTokenExpiry,
+} from './utils/firebase';
+import {
+  extractFirebaseUserPhotoUrl,
+  isPhotoUrl,
+  makeInitialsAvatar,
+  resolvePreferredAvatar,
+} from './utils/avatars';
 import { GoogleSignInButton } from './components/GoogleSignInButton';
+import AccountSwitcherBar from './components/AccountSwitcherBar';
+import OrganizationSelectorDropdown from './components/OrganizationSelectorDropdown';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAStatusBar';
 import { WorkspaceConfirmDialog } from './components/WorkspaceConfirmDialog';
 
@@ -95,8 +128,48 @@ export default function App() {
   const [chatHistory, setChatHistory] = useState<Array<{role: 'user' | 'assistant', text: string, sources?: GroundingSource[]}>>([]);
   const [activeApp, setActiveApp] = useState<{type: string, data?: AppOpenPayload} | null>(null);
   const [cloudUser, setCloudUser] = useState<CloudUserProfile | null>(null);
+  const [profileAvatarFailed, setProfileAvatarFailed] = useState(false);
   const [hasWorkspaceToken, setHasWorkspaceToken] = useState<boolean>(() => hasWorkspaceAccessToken());
+  const [workspaceTokenExpired, setWorkspaceTokenExpired] = useState<boolean>(false);
   const [authBusy, setAuthBusy] = useState(false);
+  const [connectedAccounts, setConnectedAccounts] = useState<ConnectedAccountRecord[]>(() =>
+    bridge.getConnectedAccounts({ provider: 'google' }),
+  );
+  const [homeAccountFilter, setHomeAccountFilter] = useState<'all' | string>('all');
+  const [selectedOrgId, setSelectedOrgId] = useState<'all' | string>('all');
+  const [widgetTransitionTick, setWidgetTransitionTick] = useState(0);
+
+  const organizations = useMemo(
+    () => groupAccountsByOrganization(connectedAccounts),
+    [connectedAccounts],
+  );
+  const orgScopedAccounts = useMemo(
+    () => filterAccountsByOrganization(connectedAccounts, selectedOrgId),
+    [connectedAccounts, selectedOrgId],
+  );
+
+  useEffect(() => {
+    if (selectedOrgId === 'all') return;
+    if (!organizations.some((org) => org.id === selectedOrgId)) {
+      setSelectedOrgId('all');
+    }
+  }, [organizations, selectedOrgId]);
+
+  const handleSelectOrganization = (nextOrgId: 'all' | string) => {
+    setSelectedOrgId(nextOrgId);
+    setWidgetTransitionTick((prev) => prev + 1);
+    if (nextOrgId !== 'all' && homeAccountFilter !== 'all') {
+      const currentOrg = extractAccountOrganization(homeAccountFilter).id;
+      if (currentOrg !== nextOrgId) {
+        setHomeAccountFilter('all');
+      }
+    }
+  };
+
+  const handleSelectHomeAccount = (nextAccountId: 'all' | string) => {
+    setHomeAccountFilter(nextAccountId);
+    setWidgetTransitionTick((prev) => prev + 1);
+  };
 
   const [activeTab, setActiveTab] = useState('');
   const [menuSearchActive, setMenuSearchActive] = useState(false);
@@ -258,37 +331,86 @@ export default function App() {
 
     const unsubscribe = subscribeAuth(async (firebaseUser, accessToken) => {
       if (firebaseUser) {
+        const displayName = firebaseUser.displayName || firebaseUser.email?.split('@')[0] || 'Usuário';
+        const storedAccounts = bridge.getConnectedAccounts({ provider: 'google' });
+        const matchedStored = firebaseUser.email
+          ? storedAccounts.find((a) => normalizeAccountId(a.email) === normalizeAccountId(firebaseUser.email || ''))
+          : undefined;
+        let photoUrl = extractFirebaseUserPhotoUrl(firebaseUser);
+        if (!photoUrl && accessToken) {
+          photoUrl = (await fetchGoogleProfilePhoto(accessToken)) ?? undefined;
+        }
         const profile: CloudUserProfile = {
           uid: firebaseUser.uid,
-          name: firebaseUser.displayName || firebaseUser.email?.split('@')[0] || 'Usuário',
+          name: displayName,
           email: firebaseUser.email || '',
-          avatar: firebaseUser.photoURL || makeInitialsAvatar(firebaseUser.displayName || firebaseUser.email || 'U'),
+          avatar: resolvePreferredAvatar([photoUrl, matchedStored?.avatar], displayName),
         };
         setCloudUser(profile);
+        setProfileAvatarFailed(false);
         setHasWorkspaceToken(Boolean(accessToken));
+        if (accessToken) setWorkspaceTokenExpired(false);
         const hydrated = await bridge.hydrateFromCloud(profile);
         setData(hydrated);
       } else {
         setCloudUser(null);
+        setProfileAvatarFailed(false);
         setHasWorkspaceToken(false);
+        setWorkspaceTokenExpired(false);
         bridge.setCloudUser(null);
       }
     });
-    return () => unsubscribe();
+    const unsubscribeExpiry = subscribeTokenExpiry((expired) => {
+      setWorkspaceTokenExpired(expired);
+      if (expired) {
+        setHasWorkspaceToken(hasWorkspaceAccessToken());
+      }
+    });
+    const unsubscribeAccounts = subscribeConnectedAccounts(() => {
+      const hasAny = hasWorkspaceAccessToken();
+      setHasWorkspaceToken(hasAny);
+      if (hasAny) setWorkspaceTokenExpired(false);
+    });
+    return () => {
+      unsubscribe();
+      unsubscribeExpiry();
+      unsubscribeAccounts();
+    };
   }, []);
+
+  useEffect(() => {
+    if (!hasWorkspaceToken) return;
+    const timer = setInterval(() => {
+      if (isWorkspaceTokenExpired()) {
+        setHasWorkspaceToken(false);
+        setWorkspaceTokenExpired(true);
+      }
+    }, 60_000);
+    return () => clearInterval(timer);
+  }, [hasWorkspaceToken]);
 
   const handleGoogleSignIn = async () => {
     setAuthBusy(true);
     try {
-      const { user, accessToken } = await signInWithGoogle();
+      const { user, accessToken, account } = await signInWithGoogle();
+      const displayName = user.displayName || user.email?.split('@')[0] || 'Usuário';
+      let photoUrl = extractFirebaseUserPhotoUrl(user);
+      if (!photoUrl && account && isPhotoUrl(account.avatar)) {
+        photoUrl = account.avatar;
+      }
+      if (!photoUrl && accessToken) {
+        photoUrl = (await fetchGoogleProfilePhoto(accessToken)) ?? undefined;
+      }
       const profile: CloudUserProfile = {
         uid: user.uid,
-        name: user.displayName || user.email?.split('@')[0] || 'Usuário',
+        name: displayName,
         email: user.email || '',
-        avatar: user.photoURL || makeInitialsAvatar(user.displayName || user.email || 'U'),
+        avatar: resolvePreferredAvatar([photoUrl, account?.avatar], displayName),
       };
       setCloudUser(profile);
+      setProfileAvatarFailed(false);
       setHasWorkspaceToken(Boolean(accessToken));
+      if (accessToken) setWorkspaceTokenExpired(false);
       const hydrated = await bridge.hydrateFromCloud(profile);
       setData(hydrated);
       addToast(
@@ -297,8 +419,15 @@ export default function App() {
           : `Conectado como ${user.displayName || user.email}.`,
       );
       setShowProfileMenu(false);
-    } catch {
-      addToast('Não foi possível entrar com sua conta Google agora.');
+    } catch (err) {
+      const code = (err as { code?: string })?.code || '';
+      if (code === 'auth/popup-blocked') {
+        addToast('O navegador bloqueou a janela de login do Google. Libere pop-ups e clique em Conectar novamente.');
+      } else if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        addToast('Login do Google cancelado. Clique em Conectar quando quiser sincronizar o Gmail ao vivo.');
+      } else {
+        addToast('Não foi possível conectar sua conta Google agora. Tente novamente.');
+      }
     } finally {
       setAuthBusy(false);
     }
@@ -389,6 +518,55 @@ export default function App() {
 
   const updateEmails = (newEmails: EmailItem[]) => {
       setData(prev => prev ? { ...prev, emails: newEmails } : null);
+  };
+
+  const updateChatSpaces = (newSpaces: ChatSpace[]) => {
+      setData(prev => prev ? { ...prev, chatSpaces: newSpaces } : null);
+  };
+
+  const refreshDashboardData = async () => {
+      const fresh = await bridge.getInitialData();
+      setData(fresh);
+      setConnectedAccounts(bridge.getConnectedAccounts({ provider: 'google' }));
+  };
+
+  useEffect(() => {
+      const unsub = bridge.subscribeConnectedAccounts((all) => {
+          setConnectedAccounts(all.filter((acc) => acc.provider === 'google'));
+      });
+      return unsub;
+  }, []);
+
+  const handleAddGoogleAccount = async (loginHint?: string) => {
+      setAuthBusy(true);
+      try {
+          const res = await bridge.addGoogleAccount(loginHint);
+          const fresh = await bridge.syncAllConnectedChannels();
+          setData(fresh);
+          setConnectedAccounts(bridge.getConnectedAccounts({ provider: 'google' }));
+          setHasWorkspaceToken(hasWorkspaceAccessToken());
+          addToast(
+              res.account?.email
+                  ? `Conta ${res.account.email} adicionada e sincronizada.`
+                  : 'Conta Google adicionada com sucesso.',
+          );
+      } catch (err) {
+          const msg = err instanceof Error ? err.message : '';
+          if (msg && !msg.toLowerCase().includes('popup-closed')) {
+              addToast(msg);
+          }
+      } finally {
+          setAuthBusy(false);
+      }
+  };
+
+  const handleRemoveGoogleAccount = async (accountId: string) => {
+      await bridge.disconnectAccount(accountId);
+      if (homeAccountFilter === accountId) {
+          setHomeAccountFilter('all');
+      }
+      await refreshDashboardData();
+      addToast('Conta Google removida da visão unificada.');
   };
 
   const handleSyncTaskToCalendar = (task: TaskItem) => {
@@ -838,7 +1016,7 @@ export default function App() {
         });
     } catch (error) {
         const text = error instanceof GeminiUnavailableError
-            ? "Para interagir com a inteligência artificial Gemini, configure a variável GEMINI_API_KEY nas configurações do ambiente."
+            ? "Configure sua IA local (Ollama/LM Studio) ou sua chave Gemini em Configurações → IA e Offline."
             : "Desculpe, não consegui processar sua solicitação no momento.";
         setChatHistory(prev => [...prev.filter(m => m.text), { role: 'assistant', text }]);
     } finally {
@@ -885,33 +1063,69 @@ export default function App() {
   }
 
   const quickCreateApps = [
+    { id: 'unified', label: "Central", icon: <GoogleIcons.UnifiedHub className="w-6 h-6 glass-icon-svg" />, color: '#1A73E8' },
     { id: 'search', label: "Pesquisar", icon: <GeminiLogo className="w-6 h-6 glass-icon-svg" />, color: '#4285F4' },
     { id: 'mail', label: "Gmail", icon: <GoogleIcons.Gmail className="w-6 h-6 glass-icon-svg" />, color: '#EA4335' },
-    { id: 'drive', label: "Drive", icon: <GoogleIcons.Drive className="w-6 h-6 glass-icon-svg" />, color: '#0F9D58' },
     { id: 'calendar', label: "Agenda", icon: <GoogleIcons.Calendar className="w-6 h-6 glass-icon-svg" />, color: '#1A73E8' },
+    { id: 'chat', label: "Chat", icon: <GoogleIcons.Chat className="w-6 h-6 glass-icon-svg" />, color: '#00AC47' },
+    { id: 'drive', label: "Drive", icon: <GoogleIcons.Drive className="w-6 h-6 glass-icon-svg" />, color: '#0F9D58' },
     { id: 'doc', label: "Docs", icon: <GoogleIcons.Docs className="w-6 h-6 glass-icon-svg" />, color: '#4285F4' },
     { id: 'sheet', label: "Sheets", icon: <GoogleIcons.Sheets className="w-6 h-6 glass-icon-svg" />, color: '#0F9D58' },
     { id: 'slide', label: "Slides", icon: <GoogleIcons.Slides className="w-6 h-6 glass-icon-svg" />, color: '#FBBC04' },
+    { id: 'forms', label: "Forms", icon: <GoogleIcons.Forms className="w-6 h-6 glass-icon-svg" />, color: '#7248B9' },
     { id: 'tasks', label: "Tarefas", icon: <GoogleIcons.Tasks className="w-6 h-6 glass-icon-svg" />, color: '#1A73E8' },
     { id: 'keep', label: "Keep", icon: <GoogleIcons.Keep className="w-6 h-6 glass-icon-svg" />, color: '#FBBC04' },
     { id: 'meet', label: "Meet", icon: <GoogleIcons.Meet className="w-6 h-6 glass-icon-svg" />, color: '#00832D' },
   ];
 
   const launcherApps = [
+      { id: 'unified', label: 'Central', icon: <GoogleIcons.UnifiedHub className="w-8 h-8 glass-icon-svg"/> },
       { id: 'mail', label: 'Gmail', icon: <GoogleIcons.Gmail className="w-8 h-8 glass-icon-svg"/> },
-      { id: 'drive', label: 'Drive', icon: <GoogleIcons.Drive className="w-8 h-8 glass-icon-svg"/> },
       { id: 'calendar', label: 'Agenda', icon: <GoogleIcons.Calendar className="w-8 h-8 glass-icon-svg"/> },
+      { id: 'chat', label: 'Chat', icon: <GoogleIcons.Chat className="w-8 h-8 glass-icon-svg"/> },
+      { id: 'drive', label: 'Drive', icon: <GoogleIcons.Drive className="w-8 h-8 glass-icon-svg"/> },
       { id: 'meet', label: 'Meet', icon: <GoogleIcons.Meet className="w-8 h-8 glass-icon-svg"/> },
       { id: 'doc', label: 'Docs', icon: <GoogleIcons.Docs className="w-8 h-8 glass-icon-svg"/> },
       { id: 'sheet', label: 'Sheets', icon: <GoogleIcons.Sheets className="w-8 h-8 glass-icon-svg"/> },
       { id: 'slide', label: 'Slides', icon: <GoogleIcons.Slides className="w-8 h-8 glass-icon-svg"/> },
+      { id: 'forms', label: 'Forms', icon: <GoogleIcons.Forms className="w-8 h-8 glass-icon-svg"/> },
       { id: 'tasks', label: 'Tarefas', icon: <GoogleIcons.Tasks className="w-8 h-8 glass-icon-svg"/> },
       { id: 'keep', label: 'Keep', icon: <GoogleIcons.Keep className="w-8 h-8 glass-icon-svg"/> },
       { id: 'search', label: 'Busca', icon: <GoogleIcons.Search className="w-8 h-8 glass-icon-svg"/> },
       { id: 'security', label: 'Segurança', icon: <GoogleIcons.Security className="w-8 h-8 glass-icon-svg"/> },
       { id: 'permissions', label: 'Permissões', icon: <GoogleIcons.Contacts className="w-8 h-8 glass-icon-svg"/> },
-      { id: 'settings', label: 'Ajustes', icon: <GoogleIcons.Settings className="w-8 h-8 glass-icon-svg"/> },
+      { id: 'settings', label: 'Configurações', icon: <GoogleIcons.Settings className="w-8 h-8 glass-icon-svg"/> },
   ];
+
+  const filteredQuickCreateApps = filterLauncherAppsByOrganization(
+      quickCreateApps,
+      selectedOrgId,
+      organizations,
+  );
+  const filteredLauncherApps = filterLauncherAppsByOrganization(
+      launcherApps,
+      selectedOrgId,
+      organizations,
+  );
+  const selectedOrgObj =
+      selectedOrgId === 'all'
+          ? null
+          : organizations.find((org) => org.id === selectedOrgId) ?? null;
+
+  const matchedProfileAccount = connectedAccounts.find(
+      (acc) =>
+          (cloudUser?.email &&
+              normalizeAccountId(acc.email) === normalizeAccountId(cloudUser.email)) ||
+          (data.user.email &&
+              normalizeAccountId(acc.email) === normalizeAccountId(data.user.email)),
+  );
+  const preferredProfileAvatar = resolvePreferredAvatar(
+      [cloudUser?.avatar, matchedProfileAccount?.avatar, data.user.avatar],
+      data.user.name,
+  );
+  const activeProfileAvatarSrc = profileAvatarFailed
+      ? makeInitialsAvatar(data.user.name)
+      : preferredProfileAvatar;
 
   const isAppOpen = !!activeApp;
   const glassCard = "glass-surface rounded-3xl transition-all duration-300 flex flex-col justify-between";
@@ -967,6 +1181,8 @@ export default function App() {
               onUpdateNotes={updateNotes}
               onUpdateEvents={updateEvents}
               onUpdateEmails={updateEmails}
+              onUpdateChatSpaces={updateChatSpaces}
+              onRefreshDashboard={refreshDashboardData}
               showToast={addToast}
               toggleTheme={handleToggleTheme}
               isDarkMode={darkMode}
@@ -987,13 +1203,45 @@ export default function App() {
               onSignInGoogle={handleGoogleSignIn}
               onSignOutGoogle={handleGoogleSignOut}
               onSyncGoogleWorkspace={handleSyncGoogleWorkspace}
+              selectedOrgId={selectedOrgId}
+              onSelectOrg={handleSelectOrganization}
           />
       )}
 
       <WorkspaceConfirmDialog isDarkMode={darkMode} />
       <OfflineIndicator />
+      {cloudUser && workspaceTokenExpired && (
+        <div
+          role="status"
+          data-testid="workspace-token-expired-banner"
+          className={`fixed top-16 right-3 sm:right-6 z-[70] max-w-[calc(100vw-24px)] flex items-center gap-2.5 px-3.5 py-2.5 rounded-2xl border shadow-xl backdrop-blur-xl text-xs ${
+            darkMode
+              ? 'bg-[#202124]/95 border-amber-400/35 text-white'
+              : 'bg-white/95 border-amber-500/40 text-[#202124]'
+          }`}
+        >
+          <AlertCircle size={16} className="text-amber-500 shrink-0" />
+          <span className="font-medium">Sessão Google expirada. Reconecte para sincronizar.</span>
+          <button
+            type="button"
+            disabled={authBusy}
+            onClick={handleGoogleSignIn}
+            className="px-3 py-1.5 rounded-full bg-[#1A73E8] hover:bg-[#1557B0] text-white font-semibold whitespace-nowrap transition-colors disabled:opacity-60"
+          >
+            {authBusy ? 'Conectando...' : 'Reconectar'}
+          </button>
+          <button
+            type="button"
+            aria-label="Dispensar aviso de sessão expirada"
+            onClick={() => setWorkspaceTokenExpired(false)}
+            className={`p-1 rounded-full ${darkMode ? 'hover:bg-white/10 text-white/60' : 'hover:bg-black/5 text-black/50'}`}
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
 
-      <div className={`fixed bottom-4 sm:bottom-8 left-0 right-0 z-[60] flex justify-center items-center gap-2 sm:gap-3 px-2 sm:px-4 pointer-events-none transition-all duration-500 ${aiMode ? 'opacity-0 translate-y-20' : 'opacity-100 translate-y-0'}`}>
+      <div className={`fixed bottom-3.5 sm:bottom-6 left-0 right-0 z-[60] flex justify-center items-center gap-2 sm:gap-2.5 px-2 sm:px-4 pointer-events-none transition-all duration-500 ${aiMode ? 'opacity-0 translate-y-20' : 'opacity-100 translate-y-0'}`}>
           <button 
               type="button"
               onClick={(e) => {
@@ -1018,12 +1266,12 @@ export default function App() {
               aria-label="Home"
           >
               <div className="glass-body"></div>
-              <Home size={22} className="home-icon" />
+              <Home size={21} strokeWidth={1.9} className="home-icon" />
           </button>
 
           <div 
-              className={`relative flex items-center glass-surface px-2 sm:px-2.5 rounded-full gap-1 sm:gap-1.5 max-w-[calc(100vw-84px)] overflow-x-auto no-scrollbar pointer-events-auto transition-all duration-300 ${isAppOpen ? 'opacity-95' : 'opacity-100'}`}
-              style={{ height: '54px' }}
+              className={`relative flex items-center glass-surface px-2 sm:px-2.5 rounded-full gap-1 sm:gap-1.5 max-w-[calc(100vw-84px)] overflow-x-auto no-scrollbar mask-fade-right sm:[mask-image:none] sm:[-webkit-mask-image:none] pointer-events-auto transition-all duration-300 ${isAppOpen ? 'opacity-95' : 'opacity-100'}`}
+              style={{ height: '56px' }}
           >
               {menuSearchActive ? (
                   <div className="flex items-center px-3 sm:px-4 py-2 w-[min(500px,calc(100vw-100px))] animate-in fade-in zoom-in duration-300">
@@ -1031,25 +1279,43 @@ export default function App() {
                       <input 
                           ref={menuInputRef}
                           type="text" 
-                          placeholder="Pesquise ou fale com o Gemini" 
-                          className={`flex-1 min-w-0 bg-transparent outline-none ${darkMode ? 'text-white placeholder:text-white/40' : 'text-black placeholder:text-black/40'} h-full text-sm sm:text-base font-light`}
+                          placeholder="Pesquise no Workspace ou fale com a IA" 
+                          className={`flex-1 min-w-0 bg-transparent outline-none ${darkMode ? 'text-white placeholder:text-white/40' : 'text-[#1D1D1F] placeholder:text-[#6E6E73]'} h-full text-sm sm:text-base font-normal`}
                           value={searchQuery}
                           onChange={(e) => setSearchQuery(e.target.value)}
-                          onKeyDown={(e) => e.key === 'Enter' && handleSendMessage()}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              handleSendMessage();
+                            } else if (e.key === 'Escape') {
+                              setMenuSearchActive(false);
+                            }
+                          }}
                           autoFocus
                       />
                       <button
                           type="button"
+                          aria-label="Buscar no Workspace"
+                          title="Buscar no Workspace"
+                          onClick={() => {
+                            setMenuSearchActive(false);
+                            openApp('search');
+                          }}
+                          className={`p-2 rounded-full ml-1 shrink-0 transition-all ${darkMode ? 'hover:bg-white/10 text-[#0A84FF]' : 'hover:bg-black/[0.06] text-[#0071E3]'} active:scale-90`}
+                      >
+                          <Search size={17} />
+                      </button>
+                      <button
+                          type="button"
                           aria-label="Fechar busca"
                           onClick={() => { setMenuSearchActive(false); setSearchQuery(''); }}
-                          className={`p-2 rounded-full ml-2 shrink-0 transition-all ${darkMode ? 'hover:bg-white/10 text-white/70' : 'hover:bg-black/10 text-black/70'} active:scale-90`}
+                          className={`p-2 rounded-full ml-1 shrink-0 transition-all ${darkMode ? 'hover:bg-white/10 text-white/70' : 'hover:bg-black/[0.06] text-black/60'} active:scale-90`}
                       >
                           <X size={18} />
                       </button>
                   </div>
               ) : (
                   <>
-                      {quickCreateApps.map((app) => {
+                      {filteredQuickCreateApps.map((app) => {
                           const isActive = activeTab === app.id;
 
                           return (
@@ -1059,15 +1325,15 @@ export default function App() {
                                 data-testid={`dock-app-${app.id}`}
                                 aria-label={app.label}
                                 onClick={() => app.id === 'search' ? toggleSearch() : openApp(app.id)}
-                                className={`group relative flex items-center justify-center w-10 h-10 sm:w-11 sm:h-11 rounded-full shrink-0 transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-90 ${
+                                className={`group relative flex items-center justify-center w-10 h-10 sm:w-11 sm:h-11 rounded-full shrink-0 transition-all duration-300 ease-[cubic-bezier(0.16,1,0.3,1)] active:scale-90 ${
                                     isActive 
-                                        ? (darkMode ? 'bg-white/[0.18] shadow-[0_0_16px_rgba(255,255,255,0.22)]' : 'bg-blue-500/15 shadow-[0_0_16px_rgba(66,133,244,0.20)]')
-                                        : (darkMode ? 'hover:bg-white/[0.10]' : 'hover:bg-black/[0.06]')
+                                        ? (darkMode ? 'bg-white/[0.16]' : 'bg-[#0071E3]/[0.11]')
+                                        : (darkMode ? 'hover:bg-white/[0.09]' : 'hover:bg-black/[0.05]')
                                 }`}
                                 title={app.label}
                             >
-                                <div className={`w-6 h-6 flex items-center justify-center shrink-0 origin-center transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
-                                    isActive ? 'scale-110' : 'scale-100 group-hover:scale-110'
+                                <div className={`w-6 h-6 flex items-center justify-center shrink-0 origin-center transition-transform duration-300 ease-[cubic-bezier(0.16,1,0.3,1)] ${
+                                    isActive ? 'scale-108' : 'scale-100 group-hover:scale-112 group-hover:-translate-y-0.5'
                                 }`}>
                                     {React.cloneElement(app.icon as React.ReactElement<{ className?: string; glass?: boolean }>, {
                                         className: `w-6 h-6 shrink-0 block glass-icon-svg ${isActive ? 'active' : ''}`,
@@ -1075,9 +1341,9 @@ export default function App() {
                                     })}
                                 </div>
                                 {isActive && (
-                                    <div className={`w-1 h-1 rounded-full absolute bottom-1 left-1/2 -translate-x-1/2 ${darkMode ? 'bg-white shadow-[0_0_6px_#fff]' : 'bg-blue-600 shadow-[0_0_6px_#2563eb]'}`}></div>
+                                    <div className={`w-1 h-1 rounded-full absolute bottom-1 left-1/2 -translate-x-1/2 ${darkMode ? 'bg-white' : 'bg-[#0071E3]'}`}></div>
                                 )}
-                                <span className={`hidden sm:block absolute -top-9 left-1/2 -translate-x-1/2 opacity-0 group-hover:opacity-100 pointer-events-none px-2.5 py-1 rounded-lg text-[11px] font-medium tracking-wide transition-all duration-200 backdrop-blur-md border shadow-lg whitespace-nowrap z-50 ${darkMode ? 'bg-black/85 text-white border-white/10' : 'bg-gray-900/90 text-white border-black/10'}`}>
+                                <span className={`hidden sm:block absolute -top-9 left-1/2 -translate-x-1/2 opacity-0 group-hover:opacity-100 group-hover:-translate-y-0.5 pointer-events-none px-2.5 py-1 rounded-xl text-[11px] font-medium tracking-[-0.01em] transition-all duration-200 backdrop-blur-xl border shadow-lg whitespace-nowrap z-50 ${darkMode ? 'bg-[#1D1D1F]/90 text-white border-white/15' : 'bg-[#1D1D1F]/90 text-white border-black/10'}`}>
                                     {app.label}
                                 </span>
                             </button>
@@ -1088,11 +1354,15 @@ export default function App() {
           </div>
       </div>
 
-      <div className="max-w-7xl mx-auto p-3 sm:p-4 md:px-8 md:pt-5 md:pb-24 flex flex-col min-h-screen md:h-screen relative z-10 pb-28">
+      <div
+        aria-hidden={isAppOpen}
+        inert={isAppOpen || undefined}
+        className={`max-w-7xl mx-auto p-3 sm:p-4 md:px-8 md:pt-5 md:pb-24 flex flex-col min-h-screen md:h-screen relative z-10 pb-28 ${isAppOpen ? 'pointer-events-none invisible' : ''}`}
+      >
         <header className={`relative z-40 mb-3 sm:mb-4 min-h-14 sm:h-16 shrink-0 flex items-center px-1 sm:px-2 justify-between gap-2 transition-all duration-700 ${aiMode ? 'opacity-0 -translate-y-10 pointer-events-none' : 'opacity-100 translate-y-0'}`}>
             <div className="flex flex-col justify-center animate-in fade-in duration-300 relative z-10 min-w-0">
-                <h1 className="text-xl sm:text-3xl md:text-4xl font-semibold text-white drop-shadow-[0_2px_10px_rgba(15,23,42,0.45)] tracking-tight truncate">
-                   {getGreeting()}{(nickname || cloudUser?.name) ? <>, <span>{nickname || cloudUser!.name.split(' ')[0]}</span></> : null}
+                <h1 className="text-2xl sm:text-3xl md:text-[34px] font-semibold text-white drop-shadow-[0_2px_12px_rgba(15,23,42,0.38)] tracking-[-0.03em] leading-tight truncate">
+                   {getGreeting()}{(nickname || cloudUser?.name) ? <>, <span className="font-semibold">{nickname || cloudUser!.name.split(' ')[0]}</span></> : null}
                 </h1>
             </div>
             <div className="flex items-center gap-1.5 sm:gap-3 animate-in fade-in duration-300 relative z-10 shrink-0">
@@ -1170,15 +1440,55 @@ export default function App() {
                         <GoogleIcons.AppsGrid className="w-5 h-5" glass={darkMode} />
                     </button>
                     {showAppLauncher && (
-                        <div className="absolute top-14 right-0 w-[340px] max-w-[calc(100vw-24px)] glass-popover rounded-3xl p-4 z-50 animate-in fade-in zoom-in duration-200 grid grid-cols-3 gap-2.5 max-h-[440px] overflow-y-auto custom-scrollbar">
-                            {launcherApps.map((app) => (
-                                <button key={app.id} type="button" onClick={() => openApp(app.id)} className={`flex flex-col items-center justify-center p-3 rounded-2xl ${darkMode ? 'hover:bg-white/[0.08]' : 'hover:bg-white/60'} transition-all gap-2 group`}>
-                                    <div className="w-8 h-8 flex items-center justify-center group-hover:scale-115 group-hover:-translate-y-1 transition-all duration-200">
-                                        {React.cloneElement(app.icon as React.ReactElement<{ className?: string; glass?: boolean }>, { glass: false, className: 'w-8 h-8 glass-icon-svg' })}
-                                    </div>
-                                    <span className={`text-xs font-medium ${darkMode ? 'text-white/70 group-hover:text-white' : 'text-black/70 group-hover:text-black'} transition-colors`}>{app.label}</span>
-                                </button>
-                            ))}
+                        <div
+                            data-testid="google-app-launcher-popover"
+                            className="absolute top-14 right-0 w-[356px] max-w-[calc(100vw-24px)] glass-popover rounded-3xl p-4 z-50 animate-dropdown-reveal-right flex flex-col gap-3"
+                        >
+                            <div className={`flex flex-col gap-2 pb-3 border-b ${cardHeaderBorder}`}>
+                                <div className="flex items-center justify-between gap-2">
+                                    <span className={`text-xs font-semibold uppercase tracking-wide ${subTextColor}`}>
+                                        Google-OS Apps
+                                    </span>
+                                    <span className={`text-xs tabular-nums ${subTextColor}`}>
+                                        {filteredLauncherApps.length} apps
+                                    </span>
+                                </div>
+                                <OrganizationSelectorDropdown
+                                    organizations={organizations}
+                                    selectedOrgId={selectedOrgId}
+                                    onSelectOrg={handleSelectOrganization}
+                                    onAddAccount={() => {
+                                        setShowAppLauncher(false);
+                                        handleAddGoogleAccount();
+                                    }}
+                                    isDarkMode={darkMode}
+                                    compact
+                                    alignRight
+                                    fullWidth
+                                    context="launcher"
+                                    busy={authBusy}
+                                />
+                            </div>
+                            <div
+                                key={selectedOrgId}
+                                data-testid="google-app-launcher-grid"
+                                className="grid grid-cols-3 gap-2 max-h-[340px] overflow-y-auto custom-scrollbar animate-widget-switch"
+                            >
+                                {filteredLauncherApps.map((app) => (
+                                    <button
+                                        key={app.id}
+                                        type="button"
+                                        data-testid={`launcher-app-${app.id}`}
+                                        onClick={() => openApp(app.id)}
+                                        className={`flex flex-col items-center justify-center p-3 rounded-2xl ${darkMode ? 'hover:bg-white/[0.08]' : 'hover:bg-white/60'} transition-all gap-2 group cursor-pointer`}
+                                    >
+                                        <div className="w-8 h-8 flex items-center justify-center group-hover:scale-115 group-hover:-translate-y-1 transition-all duration-200">
+                                            {React.cloneElement(app.icon as React.ReactElement<{ className?: string; glass?: boolean }>, { glass: false, className: 'w-8 h-8 glass-icon-svg' })}
+                                        </div>
+                                        <span className={`text-xs font-medium ${darkMode ? 'text-white/70 group-hover:text-white' : 'text-black/70 group-hover:text-black'} transition-colors`}>{app.label}</span>
+                                    </button>
+                                ))}
+                            </div>
                         </div>
                     )}
                 </div>
@@ -1191,12 +1501,32 @@ export default function App() {
                         title={data.user.name}
                         className={`w-10 h-10 shrink-0 rounded-full overflow-hidden border ${darkMode ? 'border-white/20 hover:ring-white/20' : 'border-white/80 hover:ring-black/10'} hover:ring-2 cursor-pointer transition-all shadow-sm p-0`}
                     >
-                        <img src={data.user.avatar} alt={data.user.name} className="w-full h-full object-cover" />
+                        <img
+                            src={activeProfileAvatarSrc}
+                            alt={data.user.name}
+                            referrerPolicy="no-referrer"
+                            onError={() => {
+                                if (!profileAvatarFailed && isPhotoUrl(preferredProfileAvatar)) {
+                                    setProfileAvatarFailed(true);
+                                }
+                            }}
+                            className="w-full h-full object-cover"
+                        />
                     </button>
                     {showProfileMenu && (
                         <div className="absolute top-12 right-0 w-80 max-w-[calc(100vw-24px)] glass-popover rounded-3xl p-2 z-50 animate-in fade-in slide-in-from-top-2 duration-200 overflow-hidden">
                             <div className={`p-4 border-b ${cardHeaderBorder} flex flex-col items-center text-center`}>
-                                <img src={data.user.avatar} alt={data.user.name} className={`w-16 h-16 rounded-full mb-3 border-2 ${darkMode ? 'border-white/15' : 'border-white/80'} shadow-lg object-cover`} />
+                                <img
+                                    src={activeProfileAvatarSrc}
+                                    alt={data.user.name}
+                                    referrerPolicy="no-referrer"
+                                    onError={() => {
+                                        if (!profileAvatarFailed && isPhotoUrl(preferredProfileAvatar)) {
+                                            setProfileAvatarFailed(true);
+                                        }
+                                    }}
+                                    className={`w-16 h-16 rounded-full mb-3 border-2 ${darkMode ? 'border-white/15' : 'border-white/80'} shadow-lg object-cover`}
+                                />
                                 <h3 className={`font-medium text-base ${textColor}`}>{data.user.name}</h3>
                                 <p className={`${subTextColor} text-sm mb-3`}>{data.user.email}</p>
                                 {cloudUser ? (
@@ -1227,7 +1557,74 @@ export default function App() {
                                     />
                                 )}
                             </div>
+                            {/* Connected Google accounts list inside Profile Menu */}
+                            <div className={`p-2.5 border-b ${cardHeaderBorder} space-y-1.5`}>
+                                <div className="flex items-center justify-between px-1.5">
+                                    <span className={`text-[11px] font-semibold uppercase tracking-wider ${subTextColor}`}>
+                                        Contas unificadas ({connectedAccounts.length})
+                                    </span>
+                                    <button
+                                        type="button"
+                                        disabled={authBusy}
+                                        onClick={() => { setShowProfileMenu(false); handleAddGoogleAccount(); }}
+                                        data-testid="profile-add-google-account"
+                                        className="text-xs font-medium text-[#1A73E8] dark:text-[#8AB4F8] hover:underline min-h-[28px] cursor-pointer disabled:opacity-50"
+                                    >
+                                        + Adicionar conta
+                                    </button>
+                                </div>
+                                {connectedAccounts.length > 0 ? (
+                                    <div className="max-h-36 overflow-y-auto space-y-1">
+                                        {connectedAccounts.map((acc) => (
+                                            <div key={acc.id} className={`flex items-center justify-between gap-2 px-2 py-1.5 rounded-xl ${darkMode ? 'bg-white/[0.04]' : 'bg-black/[0.03]'}`}>
+                                                <div className="flex items-center gap-2 min-w-0">
+                                                    {isPhotoUrl(acc.avatar) ? (
+                                                        <img
+                                                            src={acc.avatar}
+                                                            alt={acc.name || acc.email}
+                                                            referrerPolicy="no-referrer"
+                                                            onError={(e) => {
+                                                                e.currentTarget.onerror = null;
+                                                                e.currentTarget.src = makeInitialsAvatar(acc.name || acc.email || 'G', acc.color || '#1A73E8');
+                                                            }}
+                                                            className="w-6 h-6 rounded-full object-cover shrink-0 ring-1 ring-black/10 dark:ring-white/15"
+                                                        />
+                                                    ) : (
+                                                        <span
+                                                            className="w-6 h-6 rounded-full shrink-0 flex items-center justify-center text-[10px] font-semibold text-white"
+                                                            style={{ backgroundColor: acc.color || '#1A73E8' }}
+                                                            aria-hidden="true"
+                                                        >
+                                                            {(acc.name || acc.email || 'G').charAt(0).toUpperCase()}
+                                                        </span>
+                                                    )}
+                                                    <div className="min-w-0">
+                                                        <div className={`text-xs font-medium truncate ${textColor}`}>{acc.name || acc.email}</div>
+                                                        <div className={`text-[10px] truncate ${subTextColor}`}>{acc.email}</div>
+                                                    </div>
+                                                </div>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => handleRemoveGoogleAccount(acc.id)}
+                                                    aria-label={`Remover ${acc.email}`}
+                                                    className={`p-1.5 rounded-lg shrink-0 ${darkMode ? 'text-white/50 hover:text-red-400 hover:bg-red-500/10' : 'text-black/45 hover:text-red-600 hover:bg-red-500/10'}`}
+                                                >
+                                                    <Trash2 size={13} />
+                                                </button>
+                                            </div>
+                                        ))}
+                                    </div>
+                                ) : (
+                                    <p className={`text-xs px-1.5 ${subTextColor}`}>
+                                        Conecte várias contas Google para unificar Gmail, Agenda e Chat.
+                                    </p>
+                                )}
+                            </div>
                             <div className="flex flex-col gap-1 p-1">
+                                <button type="button" onClick={() => { setShowProfileMenu(false); openApp('unified'); }} className={`flex items-center gap-4 px-4 py-3 rounded-xl ${darkMode ? 'hover:bg-white/8 text-white/90' : 'hover:bg-white/60 text-black/85'} text-sm font-medium transition-colors text-left`}>
+                                    <div className="w-8 flex justify-center"><GoogleIcons.UnifiedHub className="w-5 h-5"/></div>
+                                    Central Multi-Contas
+                                </button>
                                 <button type="button" onClick={() => { setShowProfileMenu(false); openApp('permissions'); }} className={`flex items-center gap-4 px-4 py-3 rounded-xl ${darkMode ? 'hover:bg-white/8 text-white/80' : 'hover:bg-white/60 text-black/80'} text-sm transition-colors text-left`}>
                                     <div className="w-8 flex justify-center"><GoogleIcons.Contacts className="w-5 h-5"/></div>
                                     Contas e permissões
@@ -1257,7 +1654,13 @@ export default function App() {
                 const nowMs = Date.now();
                 const allTasks = data.tasks || [];
 
-                const sortedEvents = [...(data.events || [])]
+                const scopedHomeEvents = deduplicateCalendarEvents(
+                    filterEventsByAccount(
+                        filterEventsByOrganization(data.events || [], selectedOrgId),
+                        homeAccountFilter,
+                    )
+                );
+                const sortedEvents = [...scopedHomeEvents]
                     .sort((a: CalendarEvent, b: CalendarEvent) => new Date(a.start).getTime() - new Date(b.start).getTime());
 
                 const todayDate = new Date();
@@ -1265,11 +1668,17 @@ export default function App() {
                     (ev: CalendarEvent) => new Date(ev.start).toDateString() === selectedAgendaDate.toDateString()
                 );
                 const timelineEvents = eventsForSelectedDay.length > 0 ? eventsForSelectedDay : sortedEvents.slice(0, 4);
-                const activeEventId = timelineEvents.some((ev: CalendarEvent) => ev.id === selectedEventId)
+                const fallbackActiveEvent =
+                    timelineEvents.find((ev: CalendarEvent) => new Date(ev.end).getTime() >= nowMs) || timelineEvents[0] || null;
+                const activeEventId = timelineEvents.some(
+                    (ev: CalendarEvent) => getCalendarEventKey(ev) === selectedEventId || ev.id === selectedEventId
+                )
                     ? selectedEventId
-                    : (timelineEvents.find((ev: CalendarEvent) => new Date(ev.end).getTime() >= nowMs)?.id || timelineEvents[0]?.id || null);
+                    : (fallbackActiveEvent ? getCalendarEventKey(fallbackActiveEvent) : null);
 
-                const activeEventObj = timelineEvents.find((ev: CalendarEvent) => ev.id === activeEventId);
+                const activeEventObj = timelineEvents.find(
+                    (ev: CalendarEvent) => getCalendarEventKey(ev) === activeEventId || ev.id === activeEventId
+                );
                 const activeEventHour = activeEventObj ? new Date(activeEventObj.start).getHours() : todayDate.getHours();
                 const highlightedHour = selectedAgendaHour !== null ? selectedAgendaHour : activeEventHour;
 
@@ -1283,7 +1692,7 @@ export default function App() {
                         label24,
                         isSelected: hour === highlightedHour,
                         hasEvents: Boolean(matchingEvent),
-                        matchingEventId: matchingEvent?.id || null
+                        matchingEventId: matchingEvent ? getCalendarEventKey(matchingEvent) : null
                     };
                 });
 
@@ -1293,11 +1702,26 @@ export default function App() {
                     : new Intl.DateTimeFormat('pt-BR', { weekday: 'long' }).format(selectedAgendaDate).replace(/^\w/, c => c.toUpperCase());
                 const agendaDateSubtitle = new Intl.DateTimeFormat('pt-BR', { day: 'numeric', month: 'short', year: 'numeric' }).format(selectedAgendaDate);
 
-                const allEmails = (data.emails || []).filter((e: EmailItem) => (!e.folder || e.folder === 'inbox') && !e.isMuted);
+                const normHomeAcc = homeAccountFilter !== 'all' ? normalizeAccountId(homeAccountFilter) : '';
+                const allEmails = filterEmailsByOrganization(
+                    deduplicateAndGroupEmailsByThread(data.emails || []),
+                    selectedOrgId,
+                ).filter((e: EmailItem) => {
+                    if (!emailBelongsToFolder(e, 'inbox') || e.isMuted) return false;
+                    if (!normHomeAcc) return true;
+                    return normalizeAccountId(e.accountId || e.accountEmail || '') === normHomeAcc;
+                });
                 const unreadInboxCount = allEmails.filter((e: EmailItem) => !e.read).length;
                 const filteredEmails = inboxFilter === 'priority'
                     ? allEmails.filter((e: EmailItem, idx: number) => e.isStarred || e.isImportant || idx < 2 || e.subject?.toLowerCase().includes('urgente') || e.subject?.toLowerCase().includes('revisão'))
                     : allEmails;
+                const homeChatSpaces = filterChatSpacesByOrganization(
+                    data.chatSpaces || [],
+                    selectedOrgId,
+                ).filter((sp: ChatSpace) =>
+                    !normHomeAcc || normalizeAccountId(sp.accountId || sp.accountEmail || '') === normHomeAcc,
+                );
+                const unreadChatCount = homeChatSpaces.reduce((sum, sp) => sum + Math.max(0, sp.unreadCount || 0), 0);
 
                 const sortedNotes = [...(data.notes || [])]
                     .filter((n: NoteItem) => !n.trashed && !n.archived)
@@ -1669,37 +2093,43 @@ export default function App() {
                                     {/* Right/Bottom Column: Animated Vertical Timeline */}
                                     <div className={`flex-1 overflow-y-auto custom-scrollbar pr-1 space-y-2 pt-0.5 min-h-0 max-h-[320px] md:max-h-none ${showMonthGrid ? '@[520px]:col-span-7' : '@[520px]:col-span-12'}`}>
                                         {timelineEvents.length === 0 ? (
-                                            <div className={`h-full min-h-[140px] flex flex-col items-center justify-center text-center px-4 py-6 rounded-2xl border border-dashed ${darkMode ? 'border-white/15 bg-white/[0.02]' : 'border-black/10 bg-black/[0.02]'}`}>
-                                                <p className={`text-xs font-semibold ${textColor}`}>Nenhum compromisso agendado</p>
-                                                <p className={`text-[11px] mt-1 max-w-[240px] ${subTextColor}`}>
+                                            <div className="h-full min-h-[152px] flex flex-col items-center justify-center text-center px-5 py-7">
+                                                <div className={`w-10 h-10 rounded-2xl flex items-center justify-center mb-3 ${darkMode ? 'bg-white/[0.06]' : 'bg-black/[0.04]'}`}>
+                                                    <GoogleIcons.Calendar className="w-5 h-5 opacity-85" />
+                                                </div>
+                                                <p className={`text-[13px] font-semibold tracking-[-0.01em] ${textColor}`}>Nenhum compromisso agendado</p>
+                                                <p className={`text-xs mt-1 max-w-[260px] leading-relaxed ${subTextColor}`}>
                                                     {cloudUser
-                                                        ? 'Adicione um evento abaixo ou clique em sincronizar no seu perfil.'
-                                                        : 'Entre com sua conta Google para carregar sua Agenda ou crie um compromisso local abaixo.'}
+                                                        ? 'Adicione um evento abaixo ou sincronize no seu perfil.'
+                                                        : 'Entre com sua conta Google para carregar sua Agenda ou agende abaixo.'}
                                                 </p>
                                                 {!cloudUser && (
                                                     <button
                                                         type="button"
                                                         onClick={handleGoogleSignIn}
                                                         disabled={authBusy}
-                                                        className="mt-3 min-h-[32px] px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-semibold transition-colors disabled:opacity-60"
+                                                        className={`mt-3.5 min-h-[34px] px-4 py-1.5 rounded-full text-xs font-semibold text-white transition-all active:scale-[0.98] disabled:opacity-60 shadow-sm ${
+                                                            darkMode ? 'bg-[#0A84FF] hover:bg-[#2392FF]' : 'bg-[#0071E3] hover:bg-[#0077ED]'
+                                                        }`}
                                                     >
                                                         Entrar com o Google
                                                     </button>
                                                 )}
                                             </div>
                                         ) : timelineEvents.map((ev: CalendarEvent, idx: number) => {
-                                            const isSelected = ev.id === activeEventId;
+                                            const eventKey = getCalendarEventKey(ev);
+                                            const isSelected = ev.id === activeEventId || eventKey === activeEventId;
                                             const isLast = idx === timelineEvents.length - 1;
                                             const startTimeStr = new Date(ev.start).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', hour12: false });
                                             const guests = Array.isArray(ev.guests) ? ev.guests : [];
 
                                             return (
                                                 <div
-                                                    key={ev.id}
+                                                    key={eventKey}
                                                     onClick={() => {
                                                         if (!isSelected) {
                                                             playAgendaSound('select');
-                                                            setSelectedEventId(ev.id);
+                                                            setSelectedEventId(eventKey);
                                                         } else {
                                                             playAgendaSound('tick');
                                                             openApp('calendar', { event: ev });
@@ -1735,15 +2165,25 @@ export default function App() {
                                                             </p>
                                                             <div className="flex items-center justify-between mt-2.5 gap-2">
                                                                 <div className="flex items-center -space-x-2 overflow-hidden">
-                                                                    {guests.slice(0, 4).map((g: EventGuest, gIdx: number) => (
-                                                                        <img
-                                                                            key={gIdx}
-                                                                            src={g.avatar}
-                                                                            alt={g.name || 'Participante'}
-                                                                            title={g.name || g.email}
-                                                                            className="w-6 h-6 @[320px]:w-7 @[320px]:h-7 rounded-full object-cover ring-2 ring-[#2563EB] shadow-sm transition-transform duration-200 hover:scale-115 hover:z-10"
-                                                                        />
-                                                                    ))}
+                                                                    {guests.slice(0, 4).map((g: EventGuest, gIdx: number) => {
+                                                                        const guestLabel = g.name || g.email || 'Participante';
+                                                                        const guestPalette = ['#0F9D58', '#F59E0B', '#EC4899', '#8B5CF6'];
+                                                                        const guestAvatar = resolvePreferredAvatar([g.avatar], guestLabel, guestPalette[gIdx % guestPalette.length]);
+                                                                        return (
+                                                                            <img
+                                                                                key={g.email || `${guestLabel}-${gIdx}`}
+                                                                                src={guestAvatar}
+                                                                                alt={guestLabel}
+                                                                                title={g.name || g.email}
+                                                                                referrerPolicy="no-referrer"
+                                                                                onError={(e) => {
+                                                                                    e.currentTarget.onerror = null;
+                                                                                    e.currentTarget.src = makeInitialsAvatar(guestLabel, guestPalette[gIdx % guestPalette.length]);
+                                                                                }}
+                                                                                className="w-6 h-6 @[320px]:w-7 @[320px]:h-7 rounded-full object-cover ring-2 ring-white/60 shadow-sm transition-transform duration-200 hover:scale-115 hover:z-10"
+                                                                            />
+                                                                        );
+                                                                    })}
                                                                     {guests.length > 4 && (
                                                                         <span className="w-6 h-6 @[320px]:w-7 @[320px]:h-7 rounded-full bg-white/20 backdrop-blur-md ring-2 ring-[#2563EB] text-[10px] font-bold flex items-center justify-center text-white">
                                                                             +{guests.length - 4}
@@ -1797,18 +2237,28 @@ export default function App() {
                                                             </div>
                                                             <div className="flex items-center justify-between gap-2 mt-0.5 min-w-0">
                                                                 <p className={`text-[11px] ${subTextColor} truncate`}>
+                                                                    {ev.accountEmail ? `${ev.accountEmail} · ` : ''}
                                                                     {ev.description || ev.location || 'Calendário Principal'}
                                                                 </p>
                                                                 {guests.length > 0 && (
                                                                     <div className="flex items-center -space-x-1.5 shrink-0 opacity-80 group-hover:opacity-100 transition-opacity">
-                                                                        {guests.slice(0, 3).map((g: EventGuest, gIdx: number) => (
-                                                                            <img
-                                                                                key={gIdx}
-                                                                                src={g.avatar}
-                                                                                alt={g.name || ''}
-                                                                                className="w-4 h-4 rounded-full object-cover ring-1 ring-black/10 dark:ring-white/20"
-                                                                            />
-                                                                        ))}
+                                                                        {guests.slice(0, 3).map((g: EventGuest, gIdx: number) => {
+                                                                            const guestLabel = g.name || g.email || 'Participante';
+                                                                            const guestAvatar = resolvePreferredAvatar([g.avatar], guestLabel);
+                                                                            return (
+                                                                                <img
+                                                                                    key={g.email || `${guestLabel}-${gIdx}`}
+                                                                                    src={guestAvatar}
+                                                                                    alt={guestLabel}
+                                                                                    referrerPolicy="no-referrer"
+                                                                                    onError={(e) => {
+                                                                                        e.currentTarget.onerror = null;
+                                                                                        e.currentTarget.src = makeInitialsAvatar(guestLabel);
+                                                                                    }}
+                                                                                    className="w-4 h-4 rounded-full object-cover ring-1 ring-black/10 dark:ring-white/20"
+                                                                                />
+                                                                            );
+                                                                        })}
                                                                     </div>
                                                                 )}
                                                             </div>
@@ -1899,13 +2349,13 @@ export default function App() {
                                             </span>
                                         </div>
                                     </div>
-                                    <div className={`flex items-center p-0.5 rounded-lg border text-[10px] font-medium shrink-0 ${darkMode ? 'bg-black/30 border-white/10' : 'bg-black/[0.04] border-black/10'}`}>
+                                    <div className={`flex items-center p-0.5 rounded-xl text-[11px] font-medium shrink-0 ${darkMode ? 'bg-white/[0.08]' : 'bg-black/[0.05]'}`}>
                                         <button
                                             type="button"
                                             onClick={() => setInboxFilter('all')}
-                                            className={`min-h-[28px] px-2.5 py-0.5 rounded-md transition-all ${
+                                            className={`min-h-[28px] px-3 py-0.5 rounded-[10px] transition-all ${
                                                 inboxFilter === 'all'
-                                                    ? (darkMode ? 'bg-white/15 text-white shadow-sm' : 'bg-white text-black shadow-sm')
+                                                    ? (darkMode ? 'bg-white/15 text-white shadow-xs' : 'bg-white text-[#1D1D1F] shadow-xs')
                                                     : `${subTextColor} hover:opacity-80`
                                             }`}
                                         >
@@ -1914,9 +2364,9 @@ export default function App() {
                                         <button
                                             type="button"
                                             onClick={() => setInboxFilter('priority')}
-                                            className={`min-h-[28px] px-2.5 py-0.5 rounded-md transition-all ${
+                                            className={`min-h-[28px] px-3 py-0.5 rounded-[10px] transition-all ${
                                                 inboxFilter === 'priority'
-                                                    ? (darkMode ? 'bg-white/15 text-white shadow-sm' : 'bg-white text-black shadow-sm')
+                                                    ? (darkMode ? 'bg-white/15 text-white shadow-xs' : 'bg-white text-[#1D1D1F] shadow-xs')
                                                     : `${subTextColor} hover:opacity-80`
                                             }`}
                                         >
@@ -1927,9 +2377,12 @@ export default function App() {
 
                                 <div className="flex-1 overflow-y-auto custom-scrollbar pr-1 min-h-0 grid grid-cols-1 @[520px]:grid-cols-2 gap-1.5 content-start">
                                     {filteredEmails.length === 0 ? (
-                                        <div className={`col-span-full flex flex-col items-center justify-center text-center px-4 py-7 rounded-2xl border border-dashed ${darkMode ? 'border-white/15 bg-white/[0.02]' : 'border-black/10 bg-black/[0.02]'}`}>
-                                            <p className={`text-xs font-semibold ${textColor}`}>Caixa de entrada vazia</p>
-                                            <p className={`text-[11px] mt-1 max-w-[260px] ${subTextColor}`}>
+                                        <div className="col-span-full flex flex-col items-center justify-center text-center px-5 py-8">
+                                            <div className={`w-10 h-10 rounded-2xl flex items-center justify-center mb-3 ${darkMode ? 'bg-white/[0.06]' : 'bg-black/[0.04]'}`}>
+                                                <GoogleIcons.Gmail className="w-5 h-5 opacity-85" />
+                                            </div>
+                                            <p className={`text-[13px] font-semibold tracking-[-0.01em] ${textColor}`}>Caixa de entrada vazia</p>
+                                            <p className={`text-xs mt-1 max-w-[260px] leading-relaxed ${subTextColor}`}>
                                                 {cloudUser
                                                     ? 'Nenhum e-mail encontrado neste filtro.'
                                                     : 'Conecte sua conta Google para carregar seus e-mails reais do Gmail.'}
@@ -1939,7 +2392,9 @@ export default function App() {
                                                     type="button"
                                                     onClick={handleGoogleSignIn}
                                                     disabled={authBusy}
-                                                    className="mt-3 min-h-[32px] px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-semibold transition-colors disabled:opacity-60"
+                                                    className={`mt-3.5 min-h-[34px] px-4 py-1.5 rounded-full text-xs font-semibold text-white transition-all active:scale-[0.98] disabled:opacity-60 shadow-sm ${
+                                                        darkMode ? 'bg-[#0A84FF] hover:bg-[#2392FF]' : 'bg-[#0071E3] hover:bg-[#0077ED]'
+                                                    }`}
                                                 >
                                                     Entrar com o Google
                                                 </button>
@@ -1949,7 +2404,7 @@ export default function App() {
                                         const isPriority = e.isImportant || idx === 0 || e.subject?.toLowerCase().includes('urgente');
                                         return (
                                             <div
-                                                key={e.id}
+                                                key={e.threadId || e.id}
                                                 onClick={() => openApp('mail', { ...data, initialEmailId: e.id })}
                                                 className={`p-2.5 glass-item rounded-xl cursor-pointer group transition-all flex items-start gap-2.5 min-w-0 ${!e.read ? 'border-l-2 border-l-blue-500' : 'opacity-85 hover:opacity-100'}`}
                                             >
@@ -1969,11 +2424,13 @@ export default function App() {
                                                                 aria-label={e.isStarred ? 'Remover estrela' : 'Marcar com estrela'}
                                                                 onClick={async (ev) => {
                                                                     ev.stopPropagation();
+                                                                    const action = e.isStarred ? 'unstar' : 'star';
+                                                                    const confirmed = await bridge.batchManageEmails([e.id], action);
+                                                                    if (!confirmed) return;
                                                                     const next = (data.emails || []).map((item: EmailItem) =>
                                                                         String(item.id) === String(e.id) ? { ...item, isStarred: !item.isStarred } : item
                                                                     );
                                                                     updateEmails(next);
-                                                                    await bridge.saveAllEmails(next);
                                                                 }}
                                                                 className={`w-7 h-7 flex items-center justify-center rounded ${e.isStarred ? 'text-amber-400' : 'opacity-0 group-hover:opacity-60 hover:!opacity-100'} transition-opacity`}
                                                             >
@@ -1985,6 +2442,20 @@ export default function App() {
                                                     <p className={`text-xs ${!e.read ? 'font-semibold' : 'font-normal'} ${textColor} truncate mt-0.5`}>{e.subject}</p>
                                                     {e.preview && (
                                                         <p className={`text-[10px] ${subTextColor} truncate mt-0.5`}>{e.preview}</p>
+                                                    )}
+                                                    {e.accountEmail && (
+                                                        <span className={`inline-flex items-center gap-1 text-[10px] ${subTextColor} mt-0.5 truncate max-w-full`}>
+                                                            <span
+                                                                className="w-1.5 h-1.5 rounded-full shrink-0"
+                                                                style={{
+                                                                    backgroundColor:
+                                                                        connectedAccounts.find(
+                                                                            (a) => a.id === normalizeAccountId(e.accountId || e.accountEmail),
+                                                                        )?.color || '#1A73E8',
+                                                                }}
+                                                            />
+                                                            <span className="truncate">{e.accountEmail}</span>
+                                                        </span>
                                                     )}
                                                 </div>
                                             </div>
@@ -2032,9 +2503,67 @@ export default function App() {
                 const postItModule = leftModules.find((m) => m.id === 'postits');
 
                 return (
-                    <div ref={homeGridRef} className="w-full flex-1 md:min-h-0 flex flex-col pb-2">
+                    <div ref={homeGridRef} className="w-full flex-1 md:min-h-0 flex flex-col pb-2 gap-3">
+                        {/* Compact Multi-Account & Organization Unified Strip */}
+                        <div className={`relative z-30 w-full flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-2xl glass-surface transition-opacity duration-500 ${aiMode ? 'opacity-25 pointer-events-none' : 'opacity-100'}`}>
+                            <div className="flex flex-wrap items-center gap-2 min-w-0">
+                                <OrganizationSelectorDropdown
+                                    organizations={organizations}
+                                    selectedOrgId={selectedOrgId}
+                                    onSelectOrg={handleSelectOrganization}
+                                    onAddAccount={() => handleAddGoogleAccount()}
+                                    isDarkMode={darkMode}
+                                    compact
+                                    context="widgets"
+                                    busy={authBusy}
+                                />
+                                <AccountSwitcherBar
+                                    accounts={orgScopedAccounts}
+                                    selectedAccountId={homeAccountFilter}
+                                    onSelectAccount={handleSelectHomeAccount}
+                                    onAddAccount={() => handleAddGoogleAccount()}
+                                    onReconnectAccount={(acc) => handleAddGoogleAccount(acc.email)}
+                                    onRemoveAccount={handleRemoveGoogleAccount}
+                                    isDarkMode={darkMode}
+                                    busy={authBusy}
+                                    compact
+                                    allLabel={selectedOrgObj ? `Contas ${selectedOrgObj.label}` : 'Todas as contas'}
+                                />
+                            </div>
+                            <div className="flex items-center gap-2 ml-auto">
+                                {selectedOrgId !== 'personal' && (
+                                    <button
+                                        type="button"
+                                        onClick={() => openApp('chat')}
+                                        data-testid="home-open-chat-btn"
+                                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[36px] rounded-xl text-xs font-medium glass-item transition-colors cursor-pointer ${textColor}`}
+                                    >
+                                        <GoogleIcons.Chat className="w-4 h-4 shrink-0" />
+                                        <span>Chat</span>
+                                        {unreadChatCount > 0 && (
+                                            <span className="px-1.5 py-0.5 rounded-md bg-[#00AC47] text-white text-[10px] font-semibold tabular-nums">
+                                                {unreadChatCount}
+                                            </span>
+                                        )}
+                                    </button>
+                                )}
+                                <button
+                                    type="button"
+                                    onClick={() => openApp('unified')}
+                                    data-testid="home-open-unified-btn"
+                                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 min-h-[36px] rounded-xl text-xs font-medium bg-[#1A73E8] hover:bg-[#1557B0] text-white transition-colors cursor-pointer shadow-xs"
+                                >
+                                    <GoogleIcons.UnifiedHub className="w-4 h-4 shrink-0" />
+                                    <span>Central Unificada</span>
+                                </button>
+                            </div>
+                        </div>
+
                         {isAnyDockedRight && dockedRightModule ? (
-                            <div className={`w-full flex-1 md:min-h-0 flex flex-col md:grid md:grid-cols-12 gap-4 lg:gap-5 md:items-stretch transition-all duration-700 ease-[cubic-bezier(0.23,1,0.32,1)] ${aiMode ? 'opacity-30 scale-[0.98] blur-sm pointer-events-none' : 'opacity-100 scale-100 blur-0'}`}>
+                            <div
+                                data-testid="home-active-widgets"
+                                className={`w-full flex-1 md:min-h-0 flex flex-col md:grid md:grid-cols-12 gap-4 lg:gap-5 md:items-stretch transition-all duration-700 ease-[cubic-bezier(0.23,1,0.32,1)] ${widgetTransitionTick > 0 ? (widgetTransitionTick % 2 === 1 ? 'animate-widget-switch-a' : 'animate-widget-switch-b') : ''} ${aiMode ? 'opacity-30 scale-[0.98] blur-sm pointer-events-none' : 'opacity-100 scale-100 blur-0'}`}
+                            >
                                 {/* Left / Center Workspace Area (Tasks, Inbox & Floating Post-its filling 100% of left space) */}
                                 <div className={`col-span-12 ${getSpanClass(leftColSpan)} w-full md:min-h-0 flex flex-col gap-4 lg:gap-5`}>
                                     <div className="w-full flex flex-col md:grid md:grid-cols-12 gap-4 lg:gap-5 auto-rows-min shrink-0">
@@ -2053,7 +2582,10 @@ export default function App() {
                                 </div>
                             </div>
                         ) : (
-                            <div className={`w-full flex-1 md:min-h-0 flex flex-col md:grid md:grid-cols-12 gap-4 lg:gap-5 auto-rows-min transition-all duration-700 ease-[cubic-bezier(0.23,1,0.32,1)] ${aiMode ? 'opacity-30 scale-[0.98] blur-sm pointer-events-none' : 'opacity-100 scale-100 blur-0'}`}>
+                            <div
+                                data-testid="home-active-widgets"
+                                className={`w-full flex-1 md:min-h-0 flex flex-col md:grid md:grid-cols-12 gap-4 lg:gap-5 auto-rows-min transition-all duration-700 ease-[cubic-bezier(0.23,1,0.32,1)] ${widgetTransitionTick > 0 ? (widgetTransitionTick % 2 === 1 ? 'animate-widget-switch-a' : 'animate-widget-switch-b') : ''} ${aiMode ? 'opacity-30 scale-[0.98] blur-sm pointer-events-none' : 'opacity-100 scale-100 blur-0'}`}
+                            >
                                 {homeModules.map((mod) => renderModuleById(mod, false))}
                             </div>
                         )}

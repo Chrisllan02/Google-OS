@@ -14,20 +14,34 @@ import {
   Minimize2, Maximize2, Printer,
   Smile, RemoveFormatting, RefreshCw,
   Loader2, MailOpen, Wand2, Globe, Lock, ShieldAlert, ReplyAll,
-  Pin, VolumeX, Keyboard, Link as LinkIcon
+  Pin, VolumeX, Keyboard, Link as LinkIcon, ExternalLink,
+  Upload, Users, UserPlus, HardDrive
 } from 'lucide-react';
 import { GoogleIcons } from '../GoogleIcons';
 import {
   bridge,
+  AccountProviderId,
   CalendarEvent,
+  CloudUserProfile,
+  ConnectedAccountRecord,
   ContactItem,
   DashboardData,
   EmailAttachment,
+  GmailSyncMeta,
   NoteItem,
   TaskItem,
 } from '../../utils/GASBridge';
+import {
+  formatShortAccountTag,
+  getProviderLabel,
+  normalizeAccountId,
+  pickAccountColor,
+} from '../../utils/accountsStore';
 import { askGemini } from '../../utils/gemini';
 import { sanitizeHtml, escapeHtml } from '../../utils/sanitize';
+import { buildOfficialMeetUrl, generateMeetingCode } from '../../utils/meetLogic';
+import { getCalendarEventKey } from '../../utils/calendarLogic';
+import { EmailHtmlFrame } from '../EmailHtmlFrame';
 import {
   EmailItem,
   EmailThreadMessage,
@@ -41,6 +55,19 @@ import {
   applyAutoFilterRules,
   getSmartRepliesForEmail,
   BatchEmailAction,
+  buildRemoteGmailSearchQuery,
+  buildReplyAllRecipients,
+  computeFolderCounts,
+  deduplicateAndGroupEmailsByThread,
+  detectLikelyPortuguese,
+  emailBelongsToFolder,
+  extractReadableEmailText,
+  filterVisibleEmailLabels,
+  formatEmailDateTime,
+  formatEmailFullDateTime,
+  formatGmailSyncPauseLabel,
+  resolveEmailTimestampMs,
+  sanitizeSidebarLabels,
 } from '../../utils/mailLogic';
 const TasksApp = lazy(() => import('./TasksApp'));
 const KeepApp = lazy(() => import('./KeepApp'));
@@ -54,6 +81,9 @@ interface MailAppProps {
   onUpdateNotes?: (notes: NoteItem[]) => void;
   showToast?: (msg: string) => void;
   isDarkMode?: boolean;
+  cloudUser?: CloudUserProfile | null;
+  hasWorkspaceToken?: boolean;
+  onSignInGoogle?: () => void;
 }
 
 const fileToBase64 = (file: File): Promise<string> => {
@@ -206,6 +236,9 @@ export default function MailApp({
   onUpdateNotes,
   showToast,
   isDarkMode = false,
+  cloudUser,
+  hasWorkspaceToken = false,
+  onSignInGoogle,
 }: MailAppProps) {
   const appHeaderClass = `h-14 sm:h-16 px-3 sm:px-6 flex items-center justify-between gap-2 shrink-0 border-b backdrop-blur-xl z-20 ${
     isDarkMode ? 'border-white/5 bg-black/20' : 'border-black/10 bg-white'
@@ -258,16 +291,49 @@ export default function MailApp({
     from: '',
     to: '',
     subject: '',
+    hasWords: '',
+    excludeWords: '',
+    filename: '',
+    after: '',
+    before: '',
     hasAttachment: false,
     unreadOnly: false,
   });
-  const [customLabels, setCustomLabels] = useState<MailLabel[]>([
-    { id: 'label_project', name: 'Projetos', colorClass: 'text-blue-400' },
-    { id: 'label_finance', name: 'Financeiro', colorClass: 'text-emerald-400' },
-    { id: 'label_personal', name: 'Pessoal', colorClass: 'text-amber-400' },
-  ]);
+  const [ruleActionDraft, setRuleActionDraft] = useState<{
+    applyLabelId: string;
+    markImportant: boolean;
+    markStarred: boolean;
+    archiveImmediately: boolean;
+  }>({
+    applyLabelId: '',
+    markImportant: true,
+    markStarred: false,
+    archiveImmediately: false,
+  });
+  const [customLabels, setCustomLabels] = useState<MailLabel[]>([]);
+  const [accounts, setAccounts] = useState<ConnectedAccountRecord[]>(() =>
+    bridge.getConnectedAccounts({ capability: 'mail' }),
+  );
+  const [selectedAccountId, setSelectedAccountId] = useState<'all' | string>('all');
+  const [showAccountMenu, setShowAccountMenu] = useState(false);
+  const [isAddingAccount, setIsAddingAccount] = useState(false);
+  const [composeAccountId, setComposeAccountId] = useState<string>('');
+  const [composeAccountLocked, setComposeAccountLocked] = useState<boolean>(false);
+  const accountMenuRef = useRef<HTMLDivElement>(null);
+  const emlInputRef = useRef<HTMLInputElement>(null);
+  const [syncMeta, setSyncMeta] = useState<GmailSyncMeta>(() => bridge.getGmailSyncMeta('all'));
+  const [isSyncing, setIsSyncing] = useState(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [backoffNowMs, setBackoffNowMs] = useState<number>(() => Date.now());
+  const [remoteSearchResults, setRemoteSearchResults] = useState<EmailItem[] | null>(null);
+  const [isSearchingRemote, setIsSearchingRemote] = useState(false);
   const [isCreatingLabel, setIsCreatingLabel] = useState(false);
   const [newLabelName, setNewLabelName] = useState('');
+  const [newLabelColor, setNewLabelColor] = useState<string>('text-blue-400');
+  const [customSnoozeAt, setCustomSnoozeAt] = useState<string>('');
+  const [customScheduleAt, setCustomScheduleAt] = useState<string>('');
+  const [draftAutoSavedLabel, setDraftAutoSavedLabel] = useState<string>('');
+  const [composeBodyTick, setComposeBodyTick] = useState<number>(0);
   const [autoRules, setAutoRules] = useState<MailAutoFilterRule[]>(() => {
     const defaults: MailAutoFilterRule[] = [
       {
@@ -316,11 +382,19 @@ export default function MailApp({
     }
   });
   const [editingDraftId, setEditingDraftId] = useState<string | null>(null);
+  const [replyThreadMeta, setReplyThreadMeta] = useState<{
+    threadId?: string;
+    inReplyTo?: string;
+    references?: string;
+  } | null>(null);
   const [showLinkPopover, setShowLinkPopover] = useState(false);
   const [linkUrlInput, setLinkUrlInput] = useState('https://');
   const [linkTextInput, setLinkTextInput] = useState('');
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
-  const [composeAttachments, setComposeAttachments] = useState<{ file?: File; name: string; size: string }[]>([]);
+  const [composeAttachments, setComposeAttachments] = useState<
+    { file?: File; name: string; size: string; mimeType?: string; data?: string }[]
+  >([]);
+  const [openingDrivePicker, setOpeningDrivePicker] = useState(false);
   const [composeTo, setComposeTo] = useState(data?.composeTo || '');
   const [composeCc, setComposeCc] = useState('');
   const [composeBcc, setComposeBcc] = useState('');
@@ -371,7 +445,9 @@ export default function MailApp({
   const editorRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const toast = (msg: string) => (showToast ? showToast(msg) : console.log(msg));
+  const toast = (msg: string) => {
+    if (showToast) showToast(msg);
+  };
 
   // Persist mail settings, rules, and custom templates automatically
   useEffect(() => {
@@ -392,15 +468,236 @@ export default function MailApp({
     } catch { /* storage unavailable */ }
   }, [templates]);
 
-  // Load initial emails and labels from GASBridge
+  const lastFocusSyncRef = useRef<number>(0);
+  const activeFolderRef = useRef<MailFolderId>(mailFolder);
+  activeFolderRef.current = mailFolder;
+  const activeEmailIdRef = useRef<string | null>(activeEmailId);
+  activeEmailIdRef.current = activeEmailId;
+  const selectedAccountRef = useRef<'all' | string>(selectedAccountId);
+  selectedAccountRef.current = selectedAccountId;
+
+  useEffect(() => {
+    const unsub = bridge.subscribeConnectedAccounts(
+      (nextAccounts) => {
+        setAccounts(nextAccounts);
+        setSyncMeta(bridge.getGmailSyncMeta(selectedAccountRef.current));
+      },
+      { capability: 'mail' },
+    );
+    const onOutside = (ev: MouseEvent) => {
+      if (accountMenuRef.current && !accountMenuRef.current.contains(ev.target as Node)) {
+        setShowAccountMenu(false);
+      }
+    };
+    document.addEventListener('mousedown', onOutside);
+    return () => {
+      unsub();
+      document.removeEventListener('mousedown', onOutside);
+    };
+  }, []);
+
+  useEffect(() => {
+    setSyncMeta(bridge.getGmailSyncMeta(selectedAccountId));
+  }, [selectedAccountId, accounts]);
+
+  const accountById = useMemo(() => {
+    const map = new Map<string, ConnectedAccountRecord>();
+    for (const acc of accounts) {
+      map.set(acc.id, acc);
+    }
+    return map;
+  }, [accounts]);
+
+  const resolveAccountBadge = (email?: EmailItem | null): { color: string; shortTag: string; fullEmail: string } | null => {
+    if (!email || email.isDemo) return null;
+    const accId = normalizeAccountId(email.accountId || email.accountEmail || '');
+    if (!accId || accId === 'local') return null;
+    const record = accountById.get(accId);
+    const fullEmail = record?.email || email.accountEmail || accId;
+    if (!fullEmail.includes('@')) return null;
+    return {
+      color: record?.color || pickAccountColor(accId),
+      shortTag: formatShortAccountTag(fullEmail),
+      fullEmail,
+    };
+  };
+
+  const isGmailConnected = Boolean(hasWorkspaceToken) || syncMeta.connected || accounts.some((a) => a.status === 'connected');
+  const connectedAccountEmail = syncMeta.accountEmail || cloudUser?.email || data?.user?.email || '';
+  const selectedAccountRecord = selectedAccountId !== 'all' ? accountById.get(selectedAccountId) || null : null;
+  const isDemoMode = useMemo(() => emails.length > 0 && emails.every((e) => Boolean(e.isDemo)), [emails]);
+  const pendingOutboxCount = useMemo(
+    () => emails.filter((e) => Boolean(e.queuedForSend || e.localPendingSync)).length,
+    [emails],
+  );
+  const resolveDefaultComposeAccountId = (): string => {
+    if (selectedAccountId !== 'all' && accountById.has(selectedAccountId)) {
+      return selectedAccountId;
+    }
+    const connected = accounts.find((a) => a.status === 'connected');
+    if (connected) return connected.id;
+    if (accounts[0]) return accounts[0].id;
+    return connectedAccountEmail ? normalizeAccountId(connectedAccountEmail) : '';
+  };
+  const syncPauseLabel = useMemo(
+    () => formatGmailSyncPauseLabel(syncMeta.backoffUntilMs, backoffNowMs),
+    [syncMeta.backoffUntilMs, backoffNowMs],
+  );
+
+  const isAddingAccountRef = useRef(false);
+
+  const handleAddOrReconnectAccount = async (
+    loginHint?: string,
+    providerId: AccountProviderId = 'google',
+  ) => {
+    isAddingAccountRef.current = true;
+    setIsAddingAccount(true);
+    setShowAccountMenu(false);
+    try {
+      const { account, syncResult } = await bridge.connectAccount(providerId, loginHint);
+      if (syncResult) {
+        const deduped = deduplicateAndGroupEmailsByThread(syncResult.emails);
+        const cleanLabels = sanitizeSidebarLabels(syncResult.labels);
+        setEmails(deduped);
+        setCustomLabels(cleanLabels);
+        if (onUpdateEmails) onUpdateEmails(deduped);
+      }
+      setAccounts(bridge.getConnectedAccounts({ capability: 'mail' }));
+      setSyncMeta(bridge.getGmailSyncMeta(selectedAccountRef.current));
+      toast(
+        loginHint
+          ? `Conta ${account.email} reconectada e sincronizada!`
+          : `Conta ${account.email} adicionada à visão unificada!`,
+      );
+    } catch (err) {
+      const code = (err as { code?: string })?.code || '';
+      const providerLabel = getProviderLabel(providerId);
+      if (code === 'auth/popup-blocked') {
+        toast(`Pop-up bloqueado pelo navegador. Libere pop-ups para conectar a conta ${providerLabel}.`);
+      } else if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        toast('Conexão cancelada. Suas outras contas continuam funcionando.');
+      } else {
+        toast(`Não foi possível conectar essa conta ${providerLabel} agora. Tente novamente.`);
+      }
+    } finally {
+      isAddingAccountRef.current = false;
+      setIsAddingAccount(false);
+    }
+  };
+
+  const handleRemoveAccount = async (account: ConnectedAccountRecord) => {
+    const res = await bridge.disconnectAccount(account.id);
+    const deduped = deduplicateAndGroupEmailsByThread(res.emails);
+    const cleanLabels = sanitizeSidebarLabels(res.labels);
+    setEmails(deduped);
+    setCustomLabels(cleanLabels);
+    setAccounts(bridge.getConnectedAccounts({ capability: 'mail' }));
+    if (selectedAccountId === account.id) {
+      setSelectedAccountId('all');
+    }
+    setSyncMeta(bridge.getGmailSyncMeta(selectedAccountId === account.id ? 'all' : selectedAccountId));
+    if (onUpdateEmails) onUpdateEmails(deduped);
+    toast(`Conta ${account.email} removida deste navegador.`);
+  };
+
+  const handleImportEmlFiles = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    const payload: Array<{ name: string; content: string }> = [];
+    for (let i = 0; i < fileList.length; i += 1) {
+      const file = fileList[i];
+      if (!file) continue;
+      try {
+        const content = await file.text();
+        payload.push({ name: file.name, content });
+      } catch {
+        // skip unreadable file
+      }
+    }
+    if (emlInputRef.current) emlInputRef.current.value = '';
+    if (payload.length === 0) {
+      toast('Nenhum arquivo .eml válido encontrado.');
+      return;
+    }
+    const res = await bridge.importEmlFiles(payload, selectedAccountId);
+    const deduped = deduplicateAndGroupEmailsByThread(res.emails);
+    setEmails(deduped);
+    if (onUpdateEmails) onUpdateEmails(deduped);
+    setSyncMeta(bridge.getGmailSyncMeta(selectedAccountId));
+    if (res.importedCount > 0) {
+      setMailFolder('inbox');
+      toast(`${res.importedCount} e-mail(s) .eml importado(s) com sucesso!`);
+    }
+  };
+
+  const runGmailSync = async (options?: { forceFull?: boolean; silent?: boolean; manualRetry?: boolean }) => {
+    setIsSyncing(true);
+    try {
+      const res = await bridge.syncGmailNow({
+        forceFull: options?.forceFull,
+        activeFolder: activeFolderRef.current,
+        manualRetry: options?.manualRetry,
+        targetAccountId: selectedAccountRef.current,
+      });
+      const deduped = deduplicateAndGroupEmailsByThread(res.emails);
+      const cleanLabels = sanitizeSidebarLabels(res.labels);
+      setEmails(deduped);
+      setCustomLabels(cleanLabels);
+      setAccounts(bridge.getConnectedAccounts({ capability: 'mail' }));
+      setSyncMeta(res.meta);
+      setBackoffNowMs(Date.now());
+      setSyncError(res.paused || res.meta.paused ? null : res.error || null);
+      if (onUpdateEmails) onUpdateEmails(deduped);
+
+      if (activeEmailIdRef.current) {
+        const refreshedActive = deduped.find(
+          (e) => String(e.id) === String(activeEmailIdRef.current) || e.threadId === activeEmailIdRef.current,
+        );
+        if (refreshedActive?.messages && refreshedActive.messages.length > 0 && refreshedActive.bodyLoaded !== false) {
+          setActiveThreadMessages(refreshedActive.messages);
+        }
+      }
+
+      if (!options?.silent) {
+        const pauseMsg = formatGmailSyncPauseLabel(res.meta.backoffUntilMs, Date.now());
+        if (pauseMsg) toast(pauseMsg);
+        else if (res.error) toast('Não foi possível sincronizar agora. Tentando novamente em breve.');
+        else toast(res.meta.connected ? 'Gmail sincronizado com sucesso!' : 'Lista atualizada.');
+      }
+    } finally {
+      setIsSyncing(false);
+    }
+  };
+
+  // Live 1s countdown & automatic retry when Gmail API backoff window finishes
+  useEffect(() => {
+    const until = syncMeta.backoffUntilMs;
+    if (!until || until <= Date.now()) return;
+    setBackoffNowMs(Date.now());
+    const timer = setInterval(() => {
+      const now = Date.now();
+      setBackoffNowMs(now);
+      if (now >= until) {
+        clearInterval(timer);
+        if (document.visibilityState === 'visible') {
+          void runGmailSync({ forceFull: false, silent: true });
+        }
+      }
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [syncMeta.backoffUntilMs]);
+
+  // Load initial emails and labels from GASBridge + trigger incremental Gmail sync if connected
   useEffect(() => {
     let mounted = true;
     const init = async () => {
       const [loadedEmails, loadedLabels] = await Promise.all([bridge.getEmails(), bridge.getLabels()]);
       if (!mounted) return;
-      setEmails(loadedEmails);
-      setCustomLabels(loadedLabels);
-      if (onUpdateEmails) onUpdateEmails(loadedEmails);
+      const deduped = deduplicateAndGroupEmailsByThread(loadedEmails);
+      const cleanLabels = sanitizeSidebarLabels(loadedLabels);
+      setEmails(deduped);
+      setCustomLabels(cleanLabels);
+      setSyncMeta(bridge.getGmailSyncMeta());
+      if (onUpdateEmails) onUpdateEmails(deduped);
 
       if (data?.compose || data?.initialPane === 'compose') {
         setActivePane('compose');
@@ -416,18 +713,27 @@ export default function MailApp({
         }
       }
 
-      if (loadedEmails.length > 0) {
+      if (deduped.length > 0) {
         const requested = data?.initialEmailId
-          ? loadedEmails.find((e) => String(e.id) === String(data.initialEmailId))
+          ? deduped.find((e) => String(e.id) === String(data.initialEmailId) || e.threadId === String(data.initialEmailId))
           : null;
-        const firstTarget = requested || loadedEmails.find((e) => e.folder === 'inbox') || loadedEmails[0];
+        const firstTarget = requested || deduped.find((e) => e.folder === 'inbox') || deduped[0];
         if (firstTarget) {
           setActiveEmailId(String(firstTarget.id));
-          const details = await bridge.getThreadDetails(firstTarget.id);
+          const details = await bridge.getThreadDetails(
+            firstTarget.threadId || firstTarget.id,
+            firstTarget.accountId || firstTarget.accountEmail,
+          );
           if (mounted && details.messages) {
             setActiveThreadMessages(details.messages);
+            setSyncMeta(bridge.getGmailSyncMeta(selectedAccountRef.current));
           }
         }
+      }
+
+      if (mounted && (hasWorkspaceToken || bridge.getGmailSyncMeta().connected)) {
+        const cachedRealInboxCount = deduped.filter((e) => !e.isDemo && emailBelongsToFolder(e, 'inbox')).length;
+        void runGmailSync({ forceFull: cachedRealInboxCount < 15, silent: true });
       }
     };
     init();
@@ -436,6 +742,105 @@ export default function MailApp({
     };
   }, []);
 
+  // Reuse coalesced hydration / incremental sync as soon as Google OAuth token becomes active
+  const prevHasTokenRef = useRef<boolean>(hasWorkspaceToken);
+  useEffect(() => {
+    const justConnected = hasWorkspaceToken && !prevHasTokenRef.current;
+    prevHasTokenRef.current = hasWorkspaceToken;
+    if (justConnected && !isAddingAccountRef.current) {
+      const cachedRealInboxCount = emails.filter((e) => !e.isDemo && emailBelongsToFolder(e, 'inbox')).length;
+      void runGmailSync({ forceFull: cachedRealInboxCount < 15, silent: true });
+    }
+  }, [hasWorkspaceToken]);
+
+  // Real-time incremental polling via historyId (15s) + sync on window focus / visibilitychange
+  useEffect(() => {
+    if (!hasWorkspaceToken && !syncMeta.connected) return;
+    const triggerSilentSync = () => {
+      const now = Date.now();
+      if (now - lastFocusSyncRef.current < 5_000) return;
+      lastFocusSyncRef.current = now;
+      if (document.visibilityState === 'visible') {
+        void runGmailSync({ forceFull: false, silent: true });
+      }
+    };
+
+    const interval = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void runGmailSync({ forceFull: false, silent: true });
+      }
+    }, 15_000);
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') triggerSilentSync();
+    };
+
+    window.addEventListener('focus', triggerSilentSync);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener('focus', triggerSilentSync);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [hasWorkspaceToken, syncMeta.connected]);
+
+  // Fetch non-inbox folder threads lazily on folder switch (inbox is already synced via hydration/historyId)
+  useEffect(() => {
+    if (!hasWorkspaceToken && !syncMeta.connected) return;
+    if (mailFolder === 'inbox' || mailFolder === 'snoozed' || mailFolder === 'scheduled') return;
+    let cancelled = false;
+    const loadFolder = async () => {
+      const res = await bridge.syncGmailFolder(mailFolder, selectedAccountId);
+      if (cancelled) return;
+      const deduped = deduplicateAndGroupEmailsByThread(res.emails);
+      setEmails(deduped);
+      setSyncMeta(res.meta);
+      setBackoffNowMs(Date.now());
+      if (onUpdateEmails) onUpdateEmails(deduped);
+    };
+    void loadFolder();
+    return () => {
+      cancelled = true;
+    };
+  }, [mailFolder, hasWorkspaceToken, selectedAccountId]);
+
+  // Debounced remote Gmail API search (makes has:attachment & all Gmail operators work across all connected accounts)
+  useEffect(() => {
+    const remoteQuery = buildRemoteGmailSearchQuery(localSearch, filterCriteria);
+    if (!remoteQuery) {
+      setRemoteSearchResults(null);
+      setIsSearchingRemote(false);
+      return;
+    }
+    if (!hasWorkspaceToken && !syncMeta.connected) {
+      setRemoteSearchResults(null);
+      return;
+    }
+
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      setIsSearchingRemote(true);
+      try {
+        const results = await bridge.searchGmailRemote(remoteQuery, selectedAccountId);
+        if (cancelled) return;
+        setRemoteSearchResults(results);
+        const latestAll = await bridge.getEmails();
+        if (!cancelled) {
+          setEmails(deduplicateAndGroupEmailsByThread(latestAll));
+        }
+      } catch {
+        if (!cancelled) setRemoteSearchResults(null);
+      } finally {
+        if (!cancelled) setIsSearchingRemote(false);
+      }
+    }, 350);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [localSearch, filterCriteria, mailFolder, hasWorkspaceToken, syncMeta.connected, selectedAccountId]);
+
   useEffect(() => {
     if (data?.events) setCalendarEvents(data.events);
     if (data?.tasks) setTasks(data.tasks);
@@ -443,68 +848,132 @@ export default function MailApp({
   }, [data]);
 
   const syncEmails = async (nextEmails: EmailItem[]) => {
-    setEmails(nextEmails);
-    if (onUpdateEmails) onUpdateEmails(nextEmails);
-    await bridge.saveAllEmails(nextEmails);
+    const deduped = deduplicateAndGroupEmailsByThread(nextEmails);
+    setEmails(deduped);
+    if (onUpdateEmails) onUpdateEmails(deduped);
+    await bridge.saveAllEmails(deduped);
+    setSyncMeta(bridge.getGmailSyncMeta(selectedAccountId));
   };
 
-  const activeEmail = useMemo(
-    () => emails.find((e) => String(e.id) === String(activeEmailId)) || null,
-    [emails, activeEmailId]
-  );
+  // Emails scoped to selected account (or unified across all accounts when 'all')
+  const scopedEmails = useMemo(() => {
+    if (selectedAccountId === 'all') return emails;
+    const norm = normalizeAccountId(selectedAccountId);
+    return emails.filter((e) => {
+      const eAcc = normalizeAccountId(e.accountId || e.accountEmail || '');
+      return eAcc === norm;
+    });
+  }, [emails, selectedAccountId]);
 
-  // Filtered emails using pure mailLogic
+  // Filtered emails using pure mailLogic (merged with remote Gmail search results when active)
   const displayedEmails = useMemo(() => {
-    return filterEmails(emails, {
+    const basePool =
+      remoteSearchResults && remoteSearchResults.length > 0
+        ? deduplicateAndGroupEmailsByThread([...remoteSearchResults, ...emails])
+        : emails;
+    return filterEmails(basePool, {
       folder: mailFolder,
       category: inboxCategory,
       searchQuery: localSearch,
       criteria: filterCriteria,
       labels: customLabels,
+      accountId: selectedAccountId,
     });
-  }, [emails, mailFolder, inboxCategory, localSearch, filterCriteria, customLabels]);
+  }, [emails, remoteSearchResults, mailFolder, inboxCategory, localSearch, filterCriteria, customLabels, selectedAccountId]);
+
+  const activeEmail = useMemo(
+    () =>
+      displayedEmails.find((e) => String(e.id) === String(activeEmailId) || (e.threadId && e.threadId === activeEmailId)) ||
+      scopedEmails.find((e) => String(e.id) === String(activeEmailId) || (e.threadId && e.threadId === activeEmailId)) ||
+      null,
+    [displayedEmails, scopedEmails, activeEmailId]
+  );
+
+  // Reading pane strictly follows visible list (folder switch, account switch, search, remote archive/trash)
+  useEffect(() => {
+    if (activePane !== 'email') return;
+    if (displayedEmails.length === 0) {
+      if (activeEmailId !== null) setActiveEmailId(null);
+      if (activeThreadMessages.length > 0) setActiveThreadMessages([]);
+      return;
+    }
+
+    const stillVisible = displayedEmails.find(
+      (e) => String(e.id) === String(activeEmailId) || (e.threadId && e.threadId === activeEmailId),
+    );
+    if (!stillVisible) {
+      const nextItem = displayedEmails[0];
+      setActiveEmailId(String(nextItem.id));
+      setThreadSummary(null);
+      setTranslatedBodyMap({});
+      setCollapsedMsgIds(new Set());
+      let cancelled = false;
+      bridge
+        .getThreadDetails(nextItem.threadId || nextItem.id, nextItem.accountId || nextItem.accountEmail)
+        .then((details) => {
+          if (cancelled) return;
+          if (details.success && details.messages.length > 0) {
+            setActiveThreadMessages(details.messages);
+          } else {
+            setActiveThreadMessages(
+              nextItem.messages && nextItem.messages.length > 0
+                ? nextItem.messages
+                : [
+                    {
+                      id: nextItem.id,
+                      from: nextItem.sender,
+                      fromEmail: nextItem.senderEmail || '',
+                      senderInit: nextItem.senderInit || nextItem.sender[0] || '?',
+                      to: nextItem.to || connectedAccountEmail,
+                      date: formatEmailFullDateTime(resolveEmailTimestampMs(nextItem), nextItem.time),
+                      body: nextItem.body || `<p>${escapeHtml(nextItem.preview || '')}</p>`,
+                      attachments: nextItem.attachments || [],
+                    },
+                  ],
+            );
+          }
+        })
+        .catch(() => undefined);
+      return () => {
+        cancelled = true;
+      };
+    }
+  }, [displayedEmails, activeEmailId, activePane]);
 
   const activeEmailIndex = useMemo(
-    () => displayedEmails.findIndex((e) => String(e.id) === String(activeEmailId)),
+    () =>
+      displayedEmails.findIndex(
+        (e) => String(e.id) === String(activeEmailId) || (e.threadId && e.threadId === activeEmailId),
+      ),
     [displayedEmails, activeEmailId]
   );
 
-  // Folder counts
-  const folderCounts = useMemo(() => {
-    return {
-      inboxUnread: emails.filter((e) => e.folder === 'inbox' && !e.read).length,
-      starred: emails.filter((e) => e.isStarred && e.folder !== 'trash' && e.folder !== 'spam').length,
-      snoozed: emails.filter((e) => e.folder === 'snoozed' || Boolean(e.snoozedUntil)).length,
-      important: emails.filter((e) => e.isImportant && e.folder !== 'trash' && e.folder !== 'spam').length,
-      sent: emails.filter((e) => e.folder === 'sent').length,
-      scheduled: emails.filter((e) => e.folder === 'scheduled').length,
-      drafts: emails.filter((e) => e.folder === 'drafts').length,
-      spam: emails.filter((e) => e.folder === 'spam').length,
-      trash: emails.filter((e) => e.folder === 'trash').length,
-      all: emails.filter((e) => e.folder !== 'trash' && e.folder !== 'spam').length,
-    };
-  }, [emails]);
+  // Real & consistent folder counts scoped to current account view (unified 'all' sums accounts)
+  const folderCounts = useMemo(
+    () => computeFolderCounts(scopedEmails, isGmailConnected ? syncMeta.folderCounts : null),
+    [scopedEmails, isGmailConnected, syncMeta.folderCounts],
+  );
 
   const categoryCounts = useMemo(() => {
-    const inboxItems = emails.filter((e) => e.folder === 'inbox' && !e.read);
+    const inboxConversations = scopedEmails.filter((e) => emailBelongsToFolder(e, 'inbox') && !e.isMuted);
     return {
-      all: inboxItems.length,
-      primary: inboxItems.filter((e) => (e.category || 'primary') === 'primary').length,
-      promotions: inboxItems.filter((e) => e.category === 'promotions').length,
-      social: inboxItems.filter((e) => e.category === 'social').length,
-      updates: inboxItems.filter((e) => e.category === 'updates').length,
+      all: inboxConversations.length,
+      primary: inboxConversations.filter((e) => (e.category || 'primary') === 'primary').length,
+      promotions: inboxConversations.filter((e) => e.category === 'promotions').length,
+      social: inboxConversations.filter((e) => e.category === 'social').length,
+      updates: inboxConversations.filter((e) => e.category === 'updates').length,
     };
-  }, [emails]);
+  }, [scopedEmails]);
 
   const primaryFolders = [
     { id: 'inbox', label: 'Entrada', icon: Inbox, badge: folderCounts.inboxUnread },
     { id: 'starred', label: 'Com estrela', icon: Star, badge: folderCounts.starred },
     { id: 'snoozed', label: 'Adiados', icon: Clock, badge: folderCounts.snoozed },
     { id: 'important', label: 'Importante', icon: Bookmark, badge: folderCounts.important },
-    { id: 'sent', label: 'Enviados', icon: Send, badge: 0 },
+    { id: 'sent', label: 'Enviados', icon: Send, badge: folderCounts.sent },
     { id: 'scheduled', label: 'Agendados', icon: CalendarClock, badge: folderCounts.scheduled },
     { id: 'drafts', label: 'Rascunhos', icon: FileText, badge: folderCounts.drafts },
-    { id: 'all', label: 'Todos', icon: Mail, badge: 0 },
+    { id: 'all', label: 'Todos', icon: Mail, badge: folderCounts.all },
     { id: 'spam', label: 'Spam', icon: AlertOctagon, badge: folderCounts.spam },
     { id: 'trash', label: 'Lixeira', icon: Trash2, badge: folderCounts.trash },
   ];
@@ -554,21 +1023,49 @@ export default function MailApp({
     }
   };
 
+  const GMAIL_REMOTE_ACTIONS = new Set<BatchEmailAction>([
+    'archive',
+    'trash',
+    'spam',
+    'restore',
+    'delete_forever',
+    'read',
+    'unread',
+    'star',
+    'unstar',
+    'important',
+    'unimportant',
+    'add_label',
+    'remove_label',
+  ]);
+
   const handleSingleEmailAction = async (
     emailId: string,
     action: BatchEmailAction,
     payload?: { snoozedUntil?: string; labelId?: string }
   ) => {
-    const removesFromCurrentView = ['archive', 'trash', 'spam', 'delete_forever', 'snooze', 'mute'].includes(action);
-    const next = applyBatchEmailAction(emails, [emailId], action, payload);
-    await syncEmails(next);
+    if (GMAIL_REMOTE_ACTIONS.has(action)) {
+      const confirmed = await bridge.batchManageEmails([emailId], action, payload?.labelId);
+      if (!confirmed) return;
+      const refreshed = await bridge.getEmails();
+      setEmails(refreshed);
+      if (onUpdateEmails) onUpdateEmails(refreshed);
+      setSyncMeta(bridge.getGmailSyncMeta(selectedAccountId));
+    } else {
+      const next = applyBatchEmailAction(emails, [emailId], action, payload);
+      await syncEmails(next);
+    }
 
+    const removesFromCurrentView = ['archive', 'trash', 'spam', 'delete_forever', 'snooze', 'mute'].includes(action);
     if (removesFromCurrentView && String(activeEmailId) === String(emailId)) {
       const remainingVisible = displayedEmails.filter((e) => String(e.id) !== String(emailId));
-      const nextCandidate = remainingVisible[Math.min(activeEmailIndex, remainingVisible.length - 1)] || null;
+      const nextCandidate = remainingVisible[Math.min(Math.max(0, activeEmailIndex), remainingVisible.length - 1)] || null;
       if (nextCandidate) {
         setActiveEmailId(String(nextCandidate.id));
-        const details = await bridge.getThreadDetails(nextCandidate.id);
+        const details = await bridge.getThreadDetails(
+          nextCandidate.threadId || nextCandidate.id,
+          nextCandidate.accountId || nextCandidate.accountEmail,
+        );
         if (details.messages) setActiveThreadMessages(details.messages);
       } else {
         setActiveEmailId(null);
@@ -581,7 +1078,7 @@ export default function MailApp({
     else if (action === 'trash') toast('Conversa movida para a Lixeira');
     else if (action === 'spam') toast('Conversa denunciada como Spam');
     else if (action === 'restore') toast('Conversa movida de volta para a Entrada');
-    else if (action === 'delete_forever') toast('Conversa excluída permanentemente');
+    else if (action === 'delete_forever') toast('Conversa excluída');
     else if (action === 'snooze') toast(`Adiado para ${payload?.snoozedUntil || 'Amanhã, 08:00'}`);
     else if (action === 'pin') toast('Conversa fixada no topo');
     else if (action === 'unpin') toast('Conversa desafixada');
@@ -596,8 +1093,18 @@ export default function MailApp({
     const ids = Array.from(selectedEmailIds) as string[];
     if (ids.length === 0) return;
 
-    const next = applyBatchEmailAction(emails, ids, action, payload);
-    await syncEmails(next);
+    if (GMAIL_REMOTE_ACTIONS.has(action)) {
+      const confirmed = await bridge.batchManageEmails(ids, action, payload?.labelId);
+      if (!confirmed) return;
+      const refreshed = await bridge.getEmails();
+      setEmails(refreshed);
+      if (onUpdateEmails) onUpdateEmails(refreshed);
+      setSyncMeta(bridge.getGmailSyncMeta(selectedAccountId));
+    } else {
+      const next = applyBatchEmailAction(emails, ids, action, payload);
+      await syncEmails(next);
+    }
+
     setSelectedEmailIds(new Set());
     setLastSelectedEmailId(null);
     setShowBatchLabelMenu(false);
@@ -616,39 +1123,49 @@ export default function MailApp({
       mute: 'silenciados',
       pin: 'fixados no topo',
     };
-    toast(`${ids.length} e-mail(s) ${actionLabels[action] || 'atualizados'}.`);
+    toast(`${ids.length} conversa(s) ${actionLabels[action] || 'atualizadas'}.`);
   };
 
   const handleEmptyFolder = async (targetFolder: 'trash' | 'spam') => {
+    const targetIds = emails.filter((e) => e.folder === targetFolder).map((e) => String(e.id));
+    if (targetIds.length > 0) {
+      const confirmed = await bridge.batchManageEmails(targetIds, 'delete_forever');
+      if (!confirmed) return;
+    }
     const remaining = emails.filter((e) => e.folder !== targetFolder);
     await syncEmails(remaining);
     toast(targetFolder === 'trash' ? 'Lixeira esvaziada com sucesso!' : 'Todos os itens de Spam foram excluídos!');
   };
 
   const handleMarkAllAsRead = async () => {
-    const ids = displayedEmails.map((e) => String(e.id));
+    const ids = displayedEmails.filter((e) => !e.read).map((e) => String(e.id));
     if (ids.length === 0) return;
-    const next = applyBatchEmailAction(emails, ids, 'read');
-    await syncEmails(next);
+    const confirmed = await bridge.batchManageEmails(ids, 'read');
+    if (!confirmed) return;
+    const refreshed = await bridge.getEmails();
+    setEmails(refreshed);
+    if (onUpdateEmails) onUpdateEmails(refreshed);
+    setSyncMeta(bridge.getGmailSyncMeta(selectedAccountId));
     toast('Todas as mensagens visíveis foram marcadas como lidas.');
   };
 
   const handleCreateLabel = async () => {
     if (!newLabelName.trim()) return;
-    const colors = ['text-blue-400', 'text-emerald-400', 'text-amber-400', 'text-purple-400', 'text-rose-400'];
-    const randomColor = colors[customLabels.length % colors.length];
-    const created = await bridge.createLabel(newLabelName.trim(), randomColor);
-    setCustomLabels((prev) => [...prev, created]);
+    const chosenColor = newLabelColor || 'text-blue-400';
+    const created = await bridge.createLabel(newLabelName.trim(), chosenColor, selectedAccountId);
+    setCustomLabels((prev) => sanitizeSidebarLabels([...prev, created]));
     setNewLabelName('');
+    setNewLabelColor('text-blue-400');
     setIsCreatingLabel(false);
     toast(`Marcador "${created.name}" criado!`);
   };
 
   const handleDeleteLabel = async (labelId: string, e: React.MouseEvent) => {
     e.stopPropagation();
+    const ok = await bridge.deleteLabel(labelId);
+    if (!ok) return;
     const updated = customLabels.filter((l) => l.id !== labelId);
     setCustomLabels(updated);
-    await bridge.saveLabels(updated);
     if (mailFolder === labelId) setMailFolder('inbox');
     toast('Marcador removido');
   };
@@ -656,7 +1173,11 @@ export default function MailApp({
   // --- EMAIL CLICK & THREAD LOADING ---
   const handleEmailClick = async (email: EmailItem) => {
     if (email.folder === 'drafts') {
-      setEditingDraftId(String(email.id));
+      setEditingDraftId(String(email.draftId || email.id));
+      setReplyThreadMeta(email.threadId ? { threadId: email.threadId } : null);
+      const draftAcc = normalizeAccountId(email.accountId || email.accountEmail || '') || resolveDefaultComposeAccountId();
+      setComposeAccountId(draftAcc);
+      setComposeAccountLocked(Boolean(email.threadId && (email.accountId || email.accountEmail)));
       setComposeTo(email.to || '');
       setComposeCc(email.cc || '');
       setComposeBcc(email.bcc || '');
@@ -676,26 +1197,55 @@ export default function MailApp({
     setActiveEmailId(String(email.id));
     setActivePane('email');
     setMobileView('detail');
-    setLoadingThread(true);
+    // Immediately populate cached messages so switching conversations never flashes blank
+    if (email.messages && email.messages.length > 0) {
+      setActiveThreadMessages(email.messages);
+    } else {
+      setActiveThreadMessages([
+        {
+          id: `msg_${email.id}`,
+          from: email.sender,
+          fromEmail: email.senderEmail || '',
+          senderInit: email.senderInit || email.sender[0] || '?',
+          to: email.to || email.accountEmail || connectedAccountEmail,
+          date: formatEmailFullDateTime(resolveEmailTimestampMs(email), email.time),
+          body: email.body || `<p>${escapeHtml(email.preview || '')}</p>`,
+          attachments: email.attachments || [],
+        },
+      ]);
+    }
+    setLoadingThread(email.bodyLoaded === false);
     setQuickReplyText('');
     setThreadSummary(null);
     setTranslatedBodyMap({});
     setCollapsedMsgIds(new Set());
 
+    // Mark read both locally and bidirectionally in real Gmail API
     if (!email.read) {
-      const next = applyBatchEmailAction(emails, [email.id], 'read');
-      await syncEmails(next);
+      const next = await bridge.markEmailReadSilent(email);
+      setEmails(next);
+      if (onUpdateEmails) onUpdateEmails(next);
+      setSyncMeta(bridge.getGmailSyncMeta(selectedAccountId));
     }
 
     try {
-      const details = await bridge.getThreadDetails(email.id);
+      const wasBodyLoaded = email.bodyLoaded === true;
+      const details = await bridge.getThreadDetails(
+        email.threadId || email.id,
+        email.accountId || email.accountEmail,
+      );
       if (details.success && details.messages && details.messages.length > 0) {
         setActiveThreadMessages(details.messages);
         if (details.messages.length > 2) {
-          // Collapse older messages except the last two by default
           const toCollapse = details.messages.slice(0, -1).map((m: EmailThreadMessage) => m.id);
           setCollapsedMsgIds(new Set(toCollapse));
         }
+        if (!wasBodyLoaded) {
+          const updatedAll = await bridge.getEmails();
+          setEmails(deduplicateAndGroupEmailsByThread(updatedAll));
+        }
+        setSyncMeta(bridge.getGmailSyncMeta(selectedAccountId));
+        setBackoffNowMs(Date.now());
       } else {
         setActiveThreadMessages([
           {
@@ -703,9 +1253,9 @@ export default function MailApp({
             from: email.sender,
             fromEmail: email.senderEmail || '',
             senderInit: email.senderInit || email.sender[0] || '?',
-            to: email.to || data?.user?.email || '',
-            date: email.time,
-            body: sanitizeHtml(email.body || `<p>${escapeHtml(email.preview || '')}</p>`),
+            to: email.to || connectedAccountEmail,
+            date: formatEmailFullDateTime(resolveEmailTimestampMs(email), email.time),
+            body: email.body || `<p>${escapeHtml(email.preview || '')}</p>`,
             attachments: email.attachments || [],
           },
         ]);
@@ -730,44 +1280,72 @@ export default function MailApp({
   };
 
   const handleCreateAutoRuleFromFilter = async () => {
-    if (!filterCriteria.from && !filterCriteria.subject) {
-      toast('Defina ao menos um remetente ou assunto para criar uma regra automática.');
+    if (
+      !filterCriteria.from?.trim() &&
+      !filterCriteria.to?.trim() &&
+      !filterCriteria.subject?.trim() &&
+      !filterCriteria.hasWords?.trim() &&
+      !filterCriteria.hasAttachment
+    ) {
+      toast('Defina ao menos um critério (De, Para, Assunto, Palavras ou Anexo) para criar a regra.');
       return;
     }
-    const newRule: MailAutoFilterRule = {
-      id: `rule_${Date.now()}`,
-      from: filterCriteria.from || undefined,
-      subject: filterCriteria.subject || undefined,
-      applyLabelId: customLabels[0]?.id || 'label_project',
-      markImportant: true,
-    };
-    const updatedRules = [...autoRules, newRule];
+    const createdRule = await bridge.createMailAutoFilter(
+      {
+        from: filterCriteria.from?.trim() || undefined,
+        to: filterCriteria.to?.trim() || undefined,
+        subject: filterCriteria.subject?.trim() || undefined,
+        hasWords: filterCriteria.hasWords?.trim() || undefined,
+        excludeWords: filterCriteria.excludeWords?.trim() || undefined,
+        hasAttachment: filterCriteria.hasAttachment || undefined,
+        applyLabelId: ruleActionDraft.applyLabelId || undefined,
+        markImportant: ruleActionDraft.markImportant || undefined,
+        markStarred: ruleActionDraft.markStarred || undefined,
+        archiveImmediately: ruleActionDraft.archiveImmediately || undefined,
+      },
+      selectedAccountId,
+    );
+    if (!createdRule) return;
+    const updatedRules = [createdRule, ...autoRules];
     setAutoRules(updatedRules);
-    const processed = applyAutoFilterRules(emails, newRule);
+    const processed = applyAutoFilterRules(emails, createdRule);
     await syncEmails(processed);
     setShowFilterPanel(false);
-    toast('Regra de filtro automático criada e aplicada às conversas!');
+    toast('Regra de filtro automático criada e aplicada!');
   };
+
+  // Load remote Gmail filters when opening settings pane
+  useEffect(() => {
+    if (activePane !== 'settings') return;
+    let cancelled = false;
+    bridge.getMailAutoFilters(selectedAccountId).then((loaded) => {
+      if (!cancelled && loaded.length > 0) setAutoRules(loaded);
+    }).catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [activePane, selectedAccountId]);
 
   // --- THREAD AI SUMMARY & TRANSLATION ---
   const handleSummarizeThread = async () => {
     if (!activeEmail) return;
     setIsSummarizing(true);
     const transcript = activeThreadMessages
-      .map((m) => `${m.from} (${m.date}): ${(m.body || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()}`)
+      .map((m) => `${m.from} (${m.date}): ${extractReadableEmailText(m.body || m.plainBody || '')}`)
       .join('\n');
     try {
       const response = await askGemini({
         task: 'generate',
-        prompt: `Resuma esta conversa de e-mail em 3 tópicos curtos e objetivos em português (usando "• "). Assunto: "${activeEmail.subject}".\n\n${transcript.slice(0, 3500)}`,
+        prompt: `Resuma esta conversa de e-mail em 3 tópicos curtos e objetivos em português do Brasil (usando "• "). Assunto: "${activeEmail.subject}".\n\n${transcript.slice(0, 3500)}`,
       });
       setThreadSummary(response.text.trim());
     } catch {
       const senders = Array.from(new Set(activeThreadMessages.map((m) => m.from))).join(', ');
-      const latestBody = (activeThreadMessages[activeThreadMessages.length - 1]?.body || activeEmail.preview)
-        .replace(/<[^>]+>/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim();
+      const latestBody = extractReadableEmailText(
+        activeThreadMessages[activeThreadMessages.length - 1]?.body ||
+          activeThreadMessages[activeThreadMessages.length - 1]?.plainBody ||
+          activeEmail.preview,
+      );
       const attachmentCount = activeThreadMessages.reduce(
         (acc, m) => acc + (m.attachments ? m.attachments.length : 0),
         0
@@ -775,7 +1353,7 @@ export default function MailApp({
       setThreadSummary(
         `• Assunto central: ${activeEmail.subject}\n` +
           `• Participantes (${activeThreadMessages.length} mensagem(ns)): ${senders}\n` +
-          `• Última atualização: ${latestBody.slice(0, 140)}${latestBody.length > 140 ? '...' : ''}` +
+          `• Última atualização: ${latestBody.slice(0, 160)}${latestBody.length > 160 ? '...' : ''}` +
           (attachmentCount > 0 ? `\n• Anexos na conversa: ${attachmentCount} arquivo(s) disponível(is) para download.` : '')
       );
     } finally {
@@ -791,22 +1369,30 @@ export default function MailApp({
       return;
     }
     setIsTranslating(true);
+    const combinedText = activeThreadMessages
+      .map((m) => extractReadableEmailText(m.body || m.plainBody || ''))
+      .join(' ');
+    const isPt = detectLikelyPortuguese(combinedText);
+    const targetLangLabel = isPt ? 'Inglês' : 'Português do Brasil';
     const nextMap: Record<string, string> = {};
+    let hadApiFailure = false;
+
     for (const msg of activeThreadMessages) {
-      const plain = (msg.body || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+      const plain = extractReadableEmailText(msg.body || msg.plainBody || '');
       try {
         const res = await askGemini({
           task: 'generate',
-          prompt: `Traduza o texto a seguir para inglês natural e profissional. Retorne apenas a tradução:\n\n${plain.slice(0, 2000)}`,
+          prompt: `Traduza o texto de e-mail a seguir para ${targetLangLabel} natural e claro. Retorne apenas o texto traduzido:\n\n${plain.slice(0, 2800)}`,
         });
-        nextMap[msg.id] = `<div class="p-2.5 rounded-lg bg-blue-500/15 border border-blue-500/30 mb-2 text-xs font-semibold">🌐 Traduzido para Inglês (IA)</div><p>${escapeHtml(res.text.trim()).replace(/\n/g, '<br/>')}</p>`;
+        nextMap[msg.id] = `<div style="padding:10px 12px;border-radius:10px;background:#eff6ff;border:1px solid #bfdbfe;color:#1e3a8a;margin-bottom:12px;font-size:12px;font-weight:600;">🌐 Traduzido para ${escapeHtml(targetLangLabel)}</div><div style="white-space:pre-wrap;line-height:1.6;">${escapeHtml(res.text.trim())}</div>`;
       } catch {
-        nextMap[msg.id] = `<div class="p-2.5 rounded-lg bg-blue-500/15 border border-blue-500/30 mb-2 text-xs font-semibold">🌐 Tradução indisponível offline — exibindo texto limpo</div><p>${escapeHtml(plain)}</p>`;
+        hadApiFailure = true;
+        nextMap[msg.id] = `<div style="padding:10px 12px;border-radius:10px;background:#fef3c7;border:1px solid #fde68a;color:#92400e;margin-bottom:12px;font-size:12px;font-weight:600;">🌐 Tradução automática indisponível no momento — exibindo texto limpo</div><div style="white-space:pre-wrap;line-height:1.6;">${escapeHtml(plain)}</div>`;
       }
     }
     setTranslatedBodyMap(nextMap);
     setIsTranslating(false);
-    toast('Conversa traduzida para Inglês');
+    toast(hadApiFailure ? 'Serviço de tradução indisponível — texto limpo exibido' : `Conversa traduzida para ${targetLangLabel}`);
   };
 
   // --- CANCEL SCHEDULED SEND ---
@@ -833,31 +1419,56 @@ export default function MailApp({
   };
 
   // --- SNOOZE ---
-  const handleSnooze = async (time: 'today' | 'tomorrow' | 'nextWeek') => {
+  const handleSnooze = async (time: string) => {
     if (!activeEmail) return;
     const labelMap: Record<string, string> = {
       today: 'Hoje, 18:00',
       tomorrow: 'Amanhã, 08:00',
       nextWeek: 'Seg, 08:00',
     };
-    await handleSingleEmailAction(String(activeEmail.id), 'snooze', {
-      snoozedUntil: labelMap[time],
-    });
+    const ok = await bridge.snoozeEmail(String(activeEmail.id), time);
+    if (!ok) {
+      setShowSnoozeMenu(false);
+      return;
+    }
+    const refreshed = await bridge.getEmails();
+    setEmails(refreshed);
+    if (onUpdateEmails) onUpdateEmails(refreshed);
+    setSyncMeta(bridge.getGmailSyncMeta(selectedAccountId));
     setShowSnoozeMenu(false);
+    setCustomSnoozeAt('');
+    const displayLabel =
+      labelMap[time] ||
+      (Number.isFinite(Date.parse(time)) ? formatEmailFullDateTime(Date.parse(time)) : time);
+    toast(`Adiado para ${displayLabel}`);
   };
 
-  // --- DOWNLOAD ATTACHMENT ---
-  const handleDownloadAttachment = async (msgId: string, attIndex: number | string, filename: string) => {
+  const handleUnsnooze = async (email: EmailItem) => {
+    await bridge.unsnoozeEmail(String(email.id));
+    const refreshed = await bridge.getEmails();
+    setEmails(refreshed);
+    if (onUpdateEmails) onUpdateEmails(refreshed);
+    setSyncMeta(bridge.getGmailSyncMeta(selectedAccountId));
+    toast('Conversa devolvida para a Entrada');
+  };
+
+  // --- DOWNLOAD / SAVE ATTACHMENT TO DRIVE ---
+  const handleDownloadAttachment = async (msgId: string, attIndex: number | string, filename: string, accountId?: string) => {
     toast(`Baixando ${filename}...`);
     try {
-      const res = await bridge.getEmailAttachment(msgId, attIndex);
+      const res = await bridge.getEmailAttachment(msgId, attIndex, {
+        name: filename,
+        accountId: accountId || activeEmail?.accountId || activeEmail?.accountEmail,
+      });
       if (res.success && res.data) {
         const link = document.createElement('a');
-        link.href = `data:${res.mimeType || 'text/plain'};base64,${res.data}`;
-        link.download = filename;
+        link.href = `data:${res.mimeType || 'application/octet-stream'};base64,${res.data}`;
+        link.download = res.name || filename;
         document.body.appendChild(link);
         link.click();
         document.body.removeChild(link);
+      } else {
+        toast(res.error || 'Anexo indisponível para download.');
       }
     } catch (e) {
       console.error(e);
@@ -865,7 +1476,37 @@ export default function MailApp({
     }
   };
 
-  // --- CREATE TASK FROM EMAIL ---
+  const handleSaveAttachmentToDrive = async (
+    att: { id?: string | number; messageId?: string; name: string; size?: string; mimeType?: string; data?: string },
+    msgId: string,
+    attIndex: number,
+  ) => {
+    try {
+      let data = att.data;
+      let mimeType = att.mimeType;
+      if (!data) {
+        const res = await bridge.getEmailAttachment(att.messageId || msgId, att.id || attIndex, {
+          name: att.name,
+          accountId: activeEmail?.accountId || activeEmail?.accountEmail,
+        });
+        if (res.success && res.data) {
+          data = res.data;
+          mimeType = res.mimeType || mimeType;
+        }
+      }
+      const saved = await bridge.saveAttachmentToDrive(
+        { name: att.name, size: att.size, mimeType, data },
+        activeEmail ? { subject: activeEmail.subject, sender: activeEmail.sender } : undefined,
+      );
+      if (saved.success) {
+        toast(`"${att.name}" salvo no Google Drive!`);
+      }
+    } catch {
+      toast('Não foi possível salvar o anexo no Drive.');
+    }
+  };
+
+  // --- CREATE TASK & CALENDAR EVENT FROM EMAIL ---
   const handleCreateTaskFromEmail = async (emailObj?: EmailItem | null) => {
     const targetEmail = emailObj || activeEmail;
     if (!targetEmail) return;
@@ -895,6 +1536,23 @@ export default function MailApp({
     }
   };
 
+  const handleCreateEventFromEmail = (emailObj?: EmailItem | null) => {
+    const targetEmail = emailObj || activeEmail;
+    if (!targetEmail) return;
+    const tomorrow = new Date(Date.now() + 24 * 60 * 60 * 1000);
+    setActiveEvent({
+      title: targetEmail.subject || 'Reunião sobre e-mail',
+      date: tomorrow.toISOString().slice(0, 10),
+      startTime: '10:00',
+      endTime: '11:00',
+      location: 'Google Meet',
+      description: `Origem: ${targetEmail.sender}${targetEmail.senderEmail ? ` <${targetEmail.senderEmail}>` : ''}\n${targetEmail.preview || ''}`.trim(),
+    });
+    setActivePane('agenda');
+    setMobileView('detail');
+    toast('Evento pré-preenchido a partir do e-mail.');
+  };
+
   // --- COMPOSER & SEND / UNDO SEND / SCHEDULE SEND ---
   const resetComposerFields = () => {
     if (editorRef.current) editorRef.current.innerHTML = '';
@@ -905,12 +1563,16 @@ export default function MailApp({
     setComposeSubject('');
     setComposeAttachments([]);
     setEditingDraftId(null);
+    setReplyThreadMeta(null);
+    setComposeAccountLocked(false);
     setShowLinkPopover(false);
     setConfidentialMode({ enabled: false, expires: '1 semana', smsPasscode: false });
   };
 
   const openNewComposer = () => {
     resetComposerFields();
+    setComposeAccountId(resolveDefaultComposeAccountId());
+    setComposeAccountLocked(false);
     setActivePane('compose');
     setMobileView('detail');
     setIsComposerMinimized(false);
@@ -976,6 +1638,49 @@ export default function MailApp({
     setLinkTextInput('');
   };
 
+  const handleInsertViaGooglePicker = async () => {
+    if (openingDrivePicker) return;
+    setOpeningDrivePicker(true);
+    try {
+      const targetAccId = composeAccountId || resolveDefaultComposeAccountId() || undefined;
+      const result = await bridge.openDrivePicker({
+        accountId: targetAccId,
+        multiSelect: true,
+        title: 'Inserir arquivos do Google Drive',
+      });
+      if (result.requiresAuth) {
+        toast('Conecte uma conta Google para abrir o Google Picker.');
+        return;
+      }
+      if (result.cancelled || result.pickedItems.length === 0) return;
+
+      const linksHtml = result.pickedItems
+        .map((item) => {
+          const safeName = escapeHtml(item.name);
+          const safeUrl = item.webViewLink || item.url;
+          if (safeUrl) {
+            return `<div style="margin:6px 0;"><a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer" style="color:#1a73e8;text-decoration:underline;font-weight:500;">📎 ${safeName} (Google Drive)</a></div>`;
+          }
+          return `<div style="margin:6px 0;">📎 ${safeName} (Google Drive)</div>`;
+        })
+        .join('');
+
+      if (editorRef.current && linksHtml) {
+        editorRef.current.innerHTML = sanitizeHtml(`${editorRef.current.innerHTML}${linksHtml}`);
+        setComposeBodyTick((t) => t + 1);
+      }
+      toast(
+        result.pickedItems.length === 1
+          ? `"${result.pickedItems[0].name}" inserido via Google Picker.`
+          : `${result.pickedItems.length} links do Drive inseridos via Google Picker.`,
+      );
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Não foi possível abrir o Google Picker.');
+    } finally {
+      setOpeningDrivePicker(false);
+    }
+  };
+
   const handleSendEmail = async () => {
     if (!composeTo.trim() && !composeSubject.trim()) {
       toast('Preencha o destinatário ou assunto para enviar.');
@@ -992,10 +1697,16 @@ export default function MailApp({
       if (att.file) {
         try {
           const base64 = await fileToBase64(att.file);
-          processedAttachments.push({ name: att.name, mimeType: att.file.type, data: base64 });
+          processedAttachments.push({ name: att.name, mimeType: att.file.type || 'application/octet-stream', data: base64 });
         } catch (err) {
           console.error('Erro anexo', err);
         }
+      } else if (att.data) {
+        processedAttachments.push({
+          name: att.name,
+          mimeType: att.mimeType || 'application/octet-stream',
+          data: att.data,
+        });
       }
     }
 
@@ -1005,16 +1716,28 @@ export default function MailApp({
       return;
     }
 
+    const targetAccId = composeAccountId || resolveDefaultComposeAccountId() || undefined;
     const res = await bridge.sendEmail(
       recipient,
       composeSubject || '(Sem assunto)',
       finalBody,
       processedAttachments,
-      { cc: composeCc, bcc: composeBcc, draftId: editingDraftId || undefined }
+      {
+        cc: composeCc,
+        bcc: composeBcc,
+        draftId: editingDraftId || undefined,
+        threadId: replyThreadMeta?.threadId,
+        inReplyTo: replyThreadMeta?.inReplyTo,
+        references: replyThreadMeta?.references,
+        accountId: targetAccId,
+      }
     );
+    if (!res.success) return;
+
     const updatedEmails = await bridge.getEmails();
     setEmails(updatedEmails);
     if (onUpdateEmails) onUpdateEmails(updatedEmails);
+    setSyncMeta(bridge.getGmailSyncMeta(selectedAccountId));
 
     // Setup Undo Send banner
     if (res?.email) {
@@ -1034,7 +1757,13 @@ export default function MailApp({
 
     setIsComposerMinimized(false);
     setActivePane('email');
+    const actingEmailLabel = targetAccId ? accountById.get(normalizeAccountId(targetAccId))?.email || targetAccId : '';
     resetComposerFields();
+    if (res.queued) {
+      toast('E-mail salvo na fila offline — será enviado automaticamente ao conectar!');
+    } else {
+      toast(actingEmailLabel ? `E-mail enviado por ${actingEmailLabel}!` : 'E-mail enviado!');
+    }
   };
 
   const handleUndoSend = async () => {
@@ -1058,25 +1787,27 @@ export default function MailApp({
     toast('Envio cancelado! Mensagem reaberta para edição.');
   };
 
-  const handleScheduleSend = async (time: 'tomorrow' | 'afternoon' | 'monday') => {
+  const handleScheduleSend = async (time: string) => {
     const recipient = composeTo.trim();
     if (!recipient) {
       toast('Informe um destinatário para agendar o envio.');
       return;
     }
     const body = sanitizeHtml(editorRef.current ? editorRef.current.innerHTML : '...');
+    const targetAccId = composeAccountId || resolveDefaultComposeAccountId() || undefined;
     await bridge.scheduleSend(
       recipient,
       composeSubject || '(Sem assunto)',
       body,
       time,
       [],
-      { cc: composeCc, bcc: composeBcc, draftId: editingDraftId || undefined }
+      { cc: composeCc, bcc: composeBcc, draftId: editingDraftId || undefined, accountId: targetAccId }
     );
     const updated = await bridge.getEmails();
     setEmails(updated);
     if (onUpdateEmails) onUpdateEmails(updated);
     setShowScheduleSendMenu(false);
+    setCustomScheduleAt('');
     setIsComposerMinimized(false);
     setMailFolder('scheduled');
     setActivePane('email');
@@ -1084,18 +1815,60 @@ export default function MailApp({
     toast('Envio agendado com sucesso!');
   };
 
-  const handleCloseComposer = async () => {
-    const content = editorRef.current?.innerText.trim() || '';
-    if (content.length > 5 || composeSubject.trim() || composeTo.trim()) {
-      await bridge.saveDraft(composeTo, composeSubject, sanitizeHtml(editorRef.current?.innerHTML || ''), [], {
+  // Debounced silent local draft autosave while composing (never creates duplicate drafts or interrupts user)
+  useEffect(() => {
+    if (activePane !== 'compose') {
+      setDraftAutoSavedLabel('');
+      return;
+    }
+    const contentText = editorRef.current?.innerText.trim() || '';
+    if (!composeTo.trim() && !composeSubject.trim() && contentText.length < 4) {
+      return;
+    }
+    const timer = setTimeout(async () => {
+      const html = sanitizeHtml(editorRef.current?.innerHTML || '');
+      const targetAccId = composeAccountId || resolveDefaultComposeAccountId() || undefined;
+      const saved = await bridge.saveDraft(composeTo, composeSubject, html, [], {
         cc: composeCc,
         bcc: composeBcc,
         draftId: editingDraftId || undefined,
+        threadId: replyThreadMeta?.threadId,
+        accountId: targetAccId,
+        silentLocal: true,
       });
-      const updated = await bridge.getEmails();
-      setEmails(updated);
-      if (onUpdateEmails) onUpdateEmails(updated);
-      toast('Rascunho salvo automaticamente');
+      if (saved.success && saved.email) {
+        if (!editingDraftId) setEditingDraftId(String(saved.email.draftId || saved.email.id));
+        const refreshed = await bridge.getEmails();
+        setEmails(refreshed);
+        if (onUpdateEmails) onUpdateEmails(refreshed);
+        setDraftAutoSavedLabel(`Rascunho salvo às ${new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}`);
+      }
+    }, 6000);
+    return () => clearTimeout(timer);
+  }, [activePane, composeTo, composeCc, composeBcc, composeSubject, composeBodyTick]);
+
+  const handleCloseComposer = async () => {
+    const content = editorRef.current?.innerText.trim() || '';
+    if (content.length > 5 || composeSubject.trim() || composeTo.trim()) {
+      const targetAccId = composeAccountId || resolveDefaultComposeAccountId() || undefined;
+      const saved = await bridge.saveDraft(composeTo, composeSubject, sanitizeHtml(editorRef.current?.innerHTML || ''), [], {
+        cc: composeCc,
+        bcc: composeBcc,
+        draftId: editingDraftId || undefined,
+        threadId: replyThreadMeta?.threadId,
+        accountId: targetAccId,
+      });
+      if (saved.success) {
+        const updated = await bridge.getEmails();
+        setEmails(updated);
+        if (onUpdateEmails) onUpdateEmails(updated);
+        setSyncMeta(bridge.getGmailSyncMeta(selectedAccountId));
+        toast(
+          saved.syncedRemote
+            ? 'Rascunho salvo automaticamente'
+            : 'Rascunho salvo localmente — sincroniza ao conectar',
+        );
+      }
     }
     setIsComposerMinimized(false);
     setActivePane('email');
@@ -1104,8 +1877,15 @@ export default function MailApp({
 
   const handleDiscardDraft = async () => {
     if (editingDraftId) {
-      const next = emails.filter((e) => String(e.id) !== String(editingDraftId));
-      await syncEmails(next);
+      const target = emails.find((e) => String(e.id) === String(editingDraftId) || e.draftId === editingDraftId);
+      if (target) {
+        const ok = await bridge.discardDraft(target);
+        if (!ok) return;
+        const refreshed = await bridge.getEmails();
+        setEmails(refreshed);
+        if (onUpdateEmails) onUpdateEmails(refreshed);
+        setSyncMeta(bridge.getGmailSyncMeta(selectedAccountId));
+      }
     }
     setIsComposerMinimized(false);
     setActivePane('email');
@@ -1118,19 +1898,52 @@ export default function MailApp({
   const handleReply = (replyAll = false) => {
     if (!activeEmail) return;
     setEditingDraftId(null);
-    setComposeTo(activeEmail.senderEmail || activeEmail.sender);
-    if (replyAll && (activeEmail.to || activeEmail.cc)) {
-      setShowCcBcc(true);
-      setComposeCc([activeEmail.to, activeEmail.cc].filter(Boolean).join(', '));
+    const ownerAccId = normalizeAccountId(activeEmail.accountId || activeEmail.accountEmail || '') || resolveDefaultComposeAccountId();
+    setComposeAccountId(ownerAccId);
+    setComposeAccountLocked(Boolean(activeEmail.accountId || activeEmail.accountEmail));
+    const ownerEmail =
+      accountById.get(ownerAccId)?.email || activeEmail.accountEmail || connectedAccountEmail;
+    const lastMsg = activeThreadMessages[activeThreadMessages.length - 1];
+    const replyTarget: EmailItem = lastMsg
+      ? {
+          ...activeEmail,
+          sender: lastMsg.from || activeEmail.sender,
+          senderEmail: lastMsg.fromEmail || activeEmail.senderEmail,
+          to: lastMsg.to || activeEmail.to,
+          cc: lastMsg.cc || activeEmail.cc,
+        }
+      : activeEmail;
+
+    if (replyAll) {
+      const recipients = buildReplyAllRecipients({
+        senderEmail: replyTarget.senderEmail,
+        sender: replyTarget.sender,
+        to: replyTarget.to,
+        cc: replyTarget.cc,
+        selfEmail: ownerEmail,
+      });
+      setComposeTo(recipients.to);
+      setComposeCc(recipients.cc);
+      setShowCcBcc(Boolean(recipients.cc));
     } else {
+      setComposeTo(replyTarget.senderEmail || replyTarget.sender);
       setComposeCc('');
       setShowCcBcc(false);
     }
     setComposeBcc('');
+    setComposeAttachments([]);
     setComposeSubject(
-      activeEmail.subject.startsWith('Re:') ? activeEmail.subject : `Re: ${activeEmail.subject}`
+      /^re:/i.test(activeEmail.subject) ? activeEmail.subject : `Re: ${activeEmail.subject}`
     );
-    const lastMsg = activeThreadMessages[activeThreadMessages.length - 1];
+
+    const msgIdHeader = lastMsg?.messageIdHeader || activeEmail.messageIdHeader;
+    const refs = [lastMsg?.referencesHeader || activeEmail.referencesHeader, msgIdHeader].filter(Boolean).join(' ').trim();
+    setReplyThreadMeta({
+      threadId: activeEmail.threadId || activeEmail.id,
+      inReplyTo: msgIdHeader,
+      references: refs || undefined,
+    });
+
     const quote = lastMsg
       ? `<br/><br/><div class="gmail_quote" style="opacity:0.75;font-size:12px;">Em ${escapeHtml(lastMsg.date || '')}, <strong>${escapeHtml(lastMsg.from || '')}</strong> escreveu:<br/><blockquote style="margin:6px 0 0 8px;border-left:2px solid #3b82f6;padding-left:10px;">${sanitizeHtml(
           lastMsg.body || escapeHtml(lastMsg.plainBody || '')
@@ -1148,17 +1961,49 @@ export default function MailApp({
     }, 60);
   };
 
-  const handleForward = () => {
+  const handleForward = async () => {
     if (!activeEmail) return;
     setEditingDraftId(null);
+    setReplyThreadMeta(null);
+    const ownerAccId = normalizeAccountId(activeEmail.accountId || activeEmail.accountEmail || '') || resolveDefaultComposeAccountId();
+    setComposeAccountId(ownerAccId);
+    setComposeAccountLocked(false);
     setComposeTo('');
     setComposeCc('');
     setComposeBcc('');
     setShowCcBcc(false);
     setComposeSubject(
-      activeEmail.subject.startsWith('Fwd:') ? activeEmail.subject : `Fwd: ${activeEmail.subject}`
+      /^(fwd|enc):/i.test(activeEmail.subject) ? activeEmail.subject : `Fwd: ${activeEmail.subject}`
     );
     const lastMsg = activeThreadMessages[activeThreadMessages.length - 1];
+
+    // Carry forward attachments cleanly in-app
+    const sourceAtts = lastMsg?.attachments?.length ? lastMsg.attachments : activeEmail.attachments || [];
+    const forwardedAtts: { name: string; size: string; mimeType?: string; data?: string }[] = [];
+    for (let i = 0; i < sourceAtts.length; i++) {
+      const att = sourceAtts[i];
+      if (att.data) {
+        forwardedAtts.push({ name: att.name, size: att.size, mimeType: att.mimeType, data: att.data });
+      } else {
+        const fetched = await bridge
+          .getEmailAttachment(att.messageId || lastMsg?.id || String(activeEmail.id), att.id || i, {
+            name: att.name,
+            mimeType: att.mimeType,
+            accountId: activeEmail.accountId || activeEmail.accountEmail,
+          })
+          .catch(() => ({ success: false as const }));
+        if (fetched.success && fetched.data) {
+          forwardedAtts.push({
+            name: att.name,
+            size: att.size,
+            mimeType: fetched.mimeType || att.mimeType,
+            data: fetched.data,
+          });
+        }
+      }
+    }
+    setComposeAttachments(forwardedAtts);
+
     const quote = lastMsg
       ? `<br/><br/>---------- Mensagem encaminhada ----------<br/><strong>De:</strong> ${escapeHtml(lastMsg.from || '')}<br/><strong>Data:</strong> ${escapeHtml(lastMsg.date || '')}<br/><strong>Assunto:</strong> ${escapeHtml(activeEmail.subject || '')}<br/><strong>Para:</strong> ${escapeHtml(lastMsg.to || '')}<br/><br/>${sanitizeHtml(
           lastMsg.body || escapeHtml(lastMsg.plainBody || '')
@@ -1180,31 +2025,40 @@ export default function MailApp({
     const textToSend = (customText ?? quickReplyText).trim();
     if (!activeEmail || !textToSend) return;
     setIsQuickReplying(true);
-    const nowTime = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
-    const selfName = data?.user?.name || 'Você';
-    const selfEmail = data?.user?.email || '';
-    const newReplyMsg: EmailThreadMessage = {
-      id: `msg_reply_${Date.now()}`,
-      from: selfName,
-      fromEmail: selfEmail,
-      senderInit: selfName[0]?.toUpperCase() || 'V',
-      to: activeEmail.senderEmail || activeEmail.sender,
-      date: `Hoje às ${nowTime}`,
-      body: `<p>${escapeHtml(textToSend).replace(/\n/g, '<br/>')}</p>`,
-    };
+    try {
+      const lastMsg = activeThreadMessages[activeThreadMessages.length - 1];
+      const toAddress = lastMsg?.fromEmail || activeEmail.senderEmail || activeEmail.sender;
+      const subject = /^re:/i.test(activeEmail.subject) ? activeEmail.subject : `Re: ${activeEmail.subject}`;
+      const bodyHtml = `<p>${escapeHtml(textToSend).replace(/\n/g, '<br/>')}</p>`;
+      const msgIdHeader = lastMsg?.messageIdHeader || activeEmail.messageIdHeader;
+      const refs = [lastMsg?.referencesHeader || activeEmail.referencesHeader, msgIdHeader].filter(Boolean).join(' ').trim();
+      const ownerAccId = activeEmail.accountId || activeEmail.accountEmail || undefined;
 
-    const nextMessages = [...activeThreadMessages, newReplyMsg];
-    setActiveThreadMessages(nextMessages);
+      const res = await bridge.sendEmail(toAddress, subject, bodyHtml, [], {
+        threadId: activeEmail.threadId || activeEmail.id,
+        inReplyTo: msgIdHeader,
+        references: refs || undefined,
+        accountId: ownerAccId,
+      });
+      if (!res.success) return;
 
-    const updatedEmails = emails.map((e) =>
-      String(e.id) === String(activeEmail.id)
-        ? { ...e, messages: nextMessages, preview: `Você: ${textToSend.slice(0, 90)}`, time: nowTime }
-        : e
-    );
-    await syncEmails(updatedEmails);
-    setQuickReplyText('');
-    setIsQuickReplying(false);
-    toast('Resposta enviada na conversa!');
+      const updatedEmails = await bridge.getEmails();
+      setEmails(updatedEmails);
+      if (onUpdateEmails) onUpdateEmails(updatedEmails);
+      setSyncMeta(bridge.getGmailSyncMeta(selectedAccountId));
+      if (res.email.messages && res.email.messages.length > 0) {
+        setActiveThreadMessages(res.email.messages);
+        setActiveEmailId(String(res.email.id));
+      }
+      setQuickReplyText('');
+      toast(
+        res.queued
+          ? 'Resposta na fila offline — será enviada ao reconectar!'
+          : 'Resposta enviada na conversa!',
+      );
+    } finally {
+      setIsQuickReplying(false);
+    }
   };
 
   const handleAiWrite = async () => {
@@ -1242,19 +2096,23 @@ export default function MailApp({
     }
     const startIso = new Date(`${activeEvent.date}T${activeEvent.startTime || '10:00'}:00`).toISOString();
     const endIso = new Date(`${activeEvent.date}T${activeEvent.endTime || '11:00'}:00`).toISOString();
-    const created = {
+    const resolvedLocation = activeEvent.location.trim() || 'Google Meet';
+    const wantsMeet = /google meet/i.test(resolvedLocation);
+    const created: CalendarEvent = {
       id: `ev_${Date.now()}`,
       title: activeEvent.title.trim(),
       start: startIso,
       end: endIso,
       calendarId: 'primary',
       color: '#2563EB',
-      location: activeEvent.location || 'Google Meet',
-      meetLink: 'https://meet.google.com/new-sync',
+      location: resolvedLocation,
+      ...(wantsMeet ? { meetLink: `https://meet.google.com/${generateMeetingCode()}` } : {}),
       description: activeEvent.description || 'Agendado pelo Gmail Workspace',
     };
-    setCalendarEvents((prev) => [created, ...prev]);
-    await bridge.createCalendarEvent(created);
+    const res = await bridge.createCalendarEvent(created);
+    if (!res.success) return;
+    const persisted = res.event ? { ...created, ...res.event } : created;
+    setCalendarEvents((prev) => [persisted, ...prev]);
     setActiveEvent({ ...activeEvent, title: '', description: '' });
     toast('Compromisso adicionado à Agenda!');
   };
@@ -1324,7 +2182,7 @@ export default function MailApp({
   return (
     <div
       className={`flex flex-col h-full relative transition-colors ${
-        isDarkMode ? 'bg-[#191919] text-white' : 'bg-[#F0F2F5] text-[#202124]'
+        isDarkMode ? 'bg-[#121318] text-[#F5F5F7]' : 'bg-[#F5F5F7] text-[#1D1D1F]'
       }`}
       onContextMenu={(e) => e.preventDefault()}
     >
@@ -1345,7 +2203,21 @@ export default function MailApp({
           </div>
           <button
             type="button"
-            onClick={() => setMailSettings((s) => ({ ...s, vacationResponder: false }))}
+            onClick={async () => {
+              const nextSettings = { ...mailSettings, vacationResponder: false };
+              setMailSettings(nextSettings);
+              await bridge.persistCloudPreference('workspace_mail_settings_v1', nextSettings);
+              const synced = await bridge.saveMailVacationSettings({
+                enableAutoReply: false,
+                responseSubject: mailSettings.vacationSubject,
+                responseBodyPlainText: mailSettings.vacationMessage,
+              });
+              toast(
+                synced
+                  ? 'Resposta automática de férias desativada no Gmail.'
+                  : 'Resposta automática de férias desativada.'
+              );
+            }}
             className="underline font-bold"
           >
             Desativar agora
@@ -1421,20 +2293,325 @@ export default function MailApp({
       )}
 
       {/* Header */}
-      <div className={appHeaderClass}>
+      <div className={`${appHeaderClass} relative z-40`}>
         <div className="flex items-center gap-2.5 min-w-0">
           <GoogleIcons.Gmail className="w-7 h-7 sm:w-8 sm:h-8 shrink-0 hover:-translate-y-0.5 transition-transform drop-shadow-md" />
-          <div className="flex items-center min-w-0">
-            <span className={`text-base sm:text-lg font-medium tracking-tight truncate ${isDarkMode ? 'text-white' : 'text-[#202124]'}`}>
-              Google Gmail
-            </span>
-            <span className={`hidden sm:inline-block ml-2 text-xs px-2 py-0.5 rounded-full whitespace-nowrap ${isDarkMode ? 'bg-white/10 text-white/60' : 'bg-gray-200 text-gray-600'}`}>
-              {folderCounts.inboxUnread} não lidos
-            </span>
+          <div className="flex flex-col lg:flex-row lg:items-baseline gap-0.5 lg:gap-2 min-w-0">
+            <div className="flex items-baseline gap-2 shrink-0">
+              <span className={`text-sm sm:text-lg font-semibold tracking-[-0.02em] whitespace-nowrap shrink-0 ${isDarkMode ? 'text-white' : 'text-[#1D1D1F]'}`}>
+                <span className="hidden sm:inline">Google </span>Gmail
+              </span>
+              <span className={`hidden sm:inline-block text-xs font-medium whitespace-nowrap tabular-nums ${isDarkMode ? 'text-white/50' : 'text-[#6E6E73]'}`}>
+                · {folderCounts.inboxUnread} não lidos
+              </span>
+            </div>
+            <div className="hidden lg:flex items-center gap-1.5 text-[11px] min-w-0">
+              <span
+                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                  isSyncing
+                    ? 'bg-blue-400 animate-pulse'
+                    : syncPauseLabel
+                    ? 'bg-amber-400'
+                    : isGmailConnected
+                    ? 'bg-emerald-500'
+                    : 'bg-amber-400'
+                }`}
+              />
+              <span
+                className={`truncate max-w-[190px] ${isDarkMode ? 'text-white/55' : 'text-[#6E6E73]'}`}
+                title={
+                  selectedAccountRecord
+                    ? selectedAccountRecord.email
+                    : accounts.length > 1
+                    ? `${accounts.length} contas na visão unificada`
+                    : connectedAccountEmail || (isDemoMode ? 'Modo demonstração' : 'Modo local')
+                }
+              >
+                {selectedAccountRecord
+                  ? selectedAccountRecord.email
+                  : accounts.length > 1
+                  ? `${accounts.filter((a) => a.status === 'connected').length}/${accounts.length} contas`
+                  : isGmailConnected
+                  ? connectedAccountEmail || 'Gmail conectado'
+                  : connectedAccountEmail
+                  ? `${connectedAccountEmail} (reconectar)`
+                  : isDemoMode
+                  ? 'Modo demonstração'
+                  : 'Modo local'}
+              </span>
+              {pendingOutboxCount > 0 && (
+                <span className="whitespace-nowrap px-1.5 py-0.5 rounded-md bg-amber-500/15 text-amber-500 font-semibold text-[10px]">
+                  {pendingOutboxCount} na fila
+                </span>
+              )}
+              {!syncPauseLabel && syncMeta.lastSyncAt && (
+                <span className={`whitespace-nowrap tabular-nums ${isDarkMode ? 'text-white/40' : 'text-[#8E8E93]'}`}>
+                  · {isSyncing
+                    ? 'Sincronizando...'
+                    : `Sinc. ${new Date(syncMeta.lastSyncAt).toLocaleTimeString('pt-BR', {
+                        hour: '2-digit',
+                        minute: '2-digit',
+                        second: '2-digit',
+                      })}`}
+                </span>
+              )}
+              {!syncPauseLabel && !syncMeta.lastSyncAt && isSyncing && (
+                <span className={`whitespace-nowrap ${isDarkMode ? 'text-white/40' : 'text-[#8E8E93]'}`}>
+                  · Sincronizando...
+                </span>
+              )}
+              {syncPauseLabel ? (
+                <span
+                  className="text-amber-400 truncate max-w-[240px] xl:max-w-none tabular-nums"
+                  title={syncPauseLabel}
+                >
+                  · {syncPauseLabel}
+                </span>
+              ) : syncError ? (
+                <span
+                  className="text-amber-400 truncate max-w-[200px]"
+                  title="Sincronização temporariamente indisponível — tentando novamente em breve"
+                >
+                  · Sincronização pausada
+                </span>
+              ) : null}
+              {!isGmailConnected && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (accounts[0]) {
+                      void handleAddOrReconnectAccount(accounts[0].email);
+                    } else if (onSignInGoogle) {
+                      onSignInGoogle();
+                    } else {
+                      void handleAddOrReconnectAccount();
+                    }
+                  }}
+                  className="text-blue-500 hover:underline font-medium whitespace-nowrap ml-0.5"
+                >
+                  Conectar
+                </button>
+              )}
+            </div>
           </div>
         </div>
 
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          {/* Multi-Account Quick Switcher */}
+          <div className="relative" ref={accountMenuRef}>
+            <button
+              type="button"
+              onClick={() => setShowAccountMenu((prev) => !prev)}
+              aria-label="Selecionar conta"
+              aria-expanded={showAccountMenu}
+              title={
+                selectedAccountRecord
+                  ? `Filtrado por: ${selectedAccountRecord.email}`
+                  : accounts.length > 0
+                  ? `Todas as contas (${accounts.length})`
+                  : 'Gerenciar contas conectadas'
+              }
+              className={`px-2.5 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors min-h-[34px] border ${
+                isDarkMode
+                  ? 'bg-white/5 hover:bg-white/10 border-white/10 text-white/90'
+                  : 'bg-gray-100 hover:bg-gray-200 border-gray-200/80 text-gray-800'
+              }`}
+            >
+              {selectedAccountRecord ? (
+                <span
+                  className="w-2.5 h-2.5 rounded-full shrink-0 ring-2 ring-white/30"
+                  style={{ backgroundColor: selectedAccountRecord.color }}
+                />
+              ) : accounts.length > 0 ? (
+                <span className="flex items-center -space-x-1 shrink-0">
+                  {accounts.slice(0, 3).map((acc) => (
+                    <span
+                      key={`hdr_dot_${acc.id}`}
+                      className="w-2.5 h-2.5 rounded-full ring-1 ring-white/80"
+                      style={{ backgroundColor: acc.color }}
+                    />
+                  ))}
+                </span>
+              ) : (
+                <Users size={14} className="opacity-70 shrink-0" />
+              )}
+              <span className="hidden sm:inline max-w-[110px] truncate">
+                {selectedAccountRecord
+                  ? formatShortAccountTag(selectedAccountRecord.email)
+                  : accounts.length > 1
+                  ? `Todas (${accounts.length})`
+                  : accounts.length === 1
+                  ? formatShortAccountTag(accounts[0].email)
+                  : 'Contas'}
+              </span>
+              <ChevronDown size={12} className="opacity-60 shrink-0" />
+            </button>
+
+            {showAccountMenu && (
+              <div
+                className={`absolute right-0 top-full mt-2 w-72 sm:w-80 rounded-2xl border shadow-2xl z-50 p-2 space-y-1.5 ${
+                  isDarkMode
+                    ? 'bg-[#252629] border-white/15 text-white'
+                    : 'bg-white border-gray-200 text-gray-900'
+                }`}
+              >
+                <div className="px-2.5 pt-1 pb-1.5 flex items-center justify-between border-b border-current/10">
+                  <span className="text-[11px] font-bold uppercase tracking-wider opacity-60">
+                    Contas conectadas
+                  </span>
+                  <span className="text-[10px] opacity-60 tabular-nums">
+                    {accounts.filter((a) => a.status === 'connected').length} conectada(s)
+                  </span>
+                </div>
+
+                {/* Unified Inbox Option */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedAccountId('all');
+                    setShowAccountMenu(false);
+                  }}
+                  className={`w-full flex items-center justify-between px-2.5 py-2 rounded-xl text-xs transition-colors min-h-[36px] ${
+                    selectedAccountId === 'all'
+                      ? isDarkMode
+                        ? 'bg-blue-500/20 text-blue-200 font-semibold'
+                        : 'bg-blue-50 text-blue-700 font-semibold'
+                      : isDarkMode
+                      ? 'hover:bg-white/5 text-white/85'
+                      : 'hover:bg-gray-100 text-gray-700'
+                  }`}
+                >
+                  <span className="flex items-center gap-2 min-w-0">
+                    <Users size={14} className="shrink-0 text-blue-500" />
+                    <span className="truncate">Todas as contas (Unificado)</span>
+                  </span>
+                  {selectedAccountId === 'all' && <Check size={14} className="text-blue-500 shrink-0" />}
+                </button>
+
+                {/* Individual Accounts List */}
+                {accounts.length > 0 ? (
+                  <div className="max-h-56 overflow-y-auto custom-scrollbar space-y-1">
+                    {accounts.map((acc) => {
+                      const isSel = selectedAccountId === acc.id;
+                      const isConn = acc.status === 'connected';
+                      const statusLabel =
+                        acc.status === 'connected'
+                          ? 'Conectada'
+                          : acc.status === 'paused'
+                          ? 'Pausada'
+                          : 'Desconectada';
+                      return (
+                        <div
+                          key={acc.id}
+                          className={`rounded-xl border px-2.5 py-2 transition-colors ${
+                            isSel
+                              ? isDarkMode
+                                ? 'bg-blue-500/15 border-blue-500/35'
+                                : 'bg-blue-50/80 border-blue-200'
+                              : isDarkMode
+                              ? 'bg-white/[0.03] border-white/5 hover:bg-white/[0.06]'
+                              : 'bg-gray-50/70 border-gray-100 hover:bg-gray-100/80'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedAccountId(acc.id);
+                                setShowAccountMenu(false);
+                              }}
+                              className="flex items-center gap-2 min-w-0 flex-1 text-left"
+                            >
+                              <span
+                                className="w-7 h-7 rounded-full flex items-center justify-center text-[11px] font-bold text-white shrink-0 shadow-xs"
+                                style={{ backgroundColor: acc.color }}
+                              >
+                                {(acc.name || acc.email || 'C')[0].toUpperCase()}
+                              </span>
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="text-xs font-semibold truncate">{acc.name || acc.email}</span>
+                                  {isSel && <Check size={12} className="text-blue-500 shrink-0" />}
+                                </div>
+                                <div className="text-[11px] opacity-65 truncate">{acc.email}</div>
+                              </div>
+                            </button>
+                            <div className="flex items-center gap-1 shrink-0">
+                              {!isConn && (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleAddOrReconnectAccount(acc.email, acc.provider)}
+                                  className="px-2 py-1 rounded-lg bg-blue-600 text-white text-[10px] font-semibold hover:bg-blue-500 min-h-[24px]"
+                                >
+                                  Reconectar
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                aria-label={`Remover conta ${acc.email}`}
+                                title={`Remover conta ${acc.email}`}
+                                onClick={() => void handleRemoveAccount(acc)}
+                                className="p-1.5 rounded-lg opacity-60 hover:opacity-100 hover:text-rose-500 min-w-[26px] min-h-[26px] flex items-center justify-center"
+                              >
+                                <Trash2 size={13} />
+                              </button>
+                            </div>
+                          </div>
+                          <div className="mt-1.5 pl-9 flex items-center gap-1.5 text-[10px]">
+                            <span
+                              className={`w-1.5 h-1.5 rounded-full ${
+                                isConn ? 'bg-emerald-500' : acc.status === 'paused' ? 'bg-amber-400' : 'bg-gray-400'
+                              }`}
+                            />
+                            <span className="opacity-70">{statusLabel}</span>
+                            <span className="opacity-45">· {getProviderLabel(acc.provider)}</span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <p className="px-2.5 py-2 text-[11px] opacity-65 leading-relaxed">
+                    Nenhuma conta conectada. Você pode ler, buscar, escrever e importar arquivos .eml offline, ou adicionar contas para sincronizar ao vivo.
+                  </p>
+                )}
+
+                <div className="pt-1 border-t border-current/10">
+                  <button
+                    type="button"
+                    disabled={isAddingAccount}
+                    onClick={() => void handleAddOrReconnectAccount(undefined, 'google')}
+                    className="w-full py-2 px-3 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors disabled:opacity-60 min-h-[34px]"
+                  >
+                    {isAddingAccount ? <Loader2 size={14} className="animate-spin" /> : <UserPlus size={14} />}
+                    <span>{isAddingAccount ? 'Conectando...' : 'Adicionar conta'}</span>
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => void runGmailSync({ forceFull: true, silent: false, manualRetry: true })}
+            disabled={isSyncing}
+            title={
+              syncPauseLabel
+                ? `${syncPauseLabel} (clique para tentar agora)`
+                : syncMeta.lastSyncAt
+                ? `Atualizar agora (última sincronização: ${new Date(syncMeta.lastSyncAt).toLocaleTimeString('pt-BR')})`
+                : 'Atualizar e sincronizar com o Gmail'
+            }
+            aria-label="Atualizar Gmail"
+            className={`px-2.5 sm:px-3 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors min-h-[34px] disabled:opacity-60 ${
+              isDarkMode
+                ? 'bg-white/5 hover:bg-white/10 text-white/85'
+                : 'bg-gray-100 hover:bg-gray-200 text-gray-700'
+            }`}
+          >
+            <RefreshCw size={14} className={isSyncing ? 'animate-spin text-blue-500' : ''} />
+            <span className="hidden sm:inline">{isSyncing ? 'Atualizando' : 'Atualizar'}</span>
+          </button>
           <button
             type="button"
             onClick={openNewComposer}
@@ -1510,7 +2687,7 @@ export default function MailApp({
                 <Search size={15} className={isDarkMode ? 'text-white/40' : 'text-gray-400'} />
                 <input
                   type="text"
-                  placeholder="Pesquisar no e-mail (ex: from:gabriel, has:attachment, is:unread)"
+                  placeholder="Pesquisar no e-mail (ex: has:attachment, is:unread, is:starred)"
                   className={`bg-transparent border-none outline-none flex-1 ml-2 text-xs ${
                     isDarkMode ? 'text-white placeholder:text-white/35' : 'text-gray-800 placeholder:text-gray-400'
                   }`}
@@ -1553,9 +2730,9 @@ export default function MailApp({
               >
                 <div className="flex items-center justify-between">
                   <span className="text-[11px] font-bold uppercase tracking-wider opacity-60">
-                    Filtros Avançados do Gmail
+                    Filtros Avançados e Regras
                   </span>
-                  <button type="button" onClick={() => setShowFilterPanel(false)}>
+                  <button type="button" onClick={() => setShowFilterPanel(false)} aria-label="Fechar filtros">
                     <X size={14} />
                   </button>
                 </div>
@@ -1571,6 +2748,15 @@ export default function MailApp({
                   />
                   <input
                     type="text"
+                    placeholder="Para (Destinatário)"
+                    value={filterCriteria.to || ''}
+                    onChange={(e) => setFilterCriteria({ ...filterCriteria, to: e.target.value })}
+                    className={`border rounded-lg px-2.5 py-1.5 text-xs outline-none ${
+                      isDarkMode ? 'bg-black/30 border-white/10 text-white' : 'bg-white border-gray-200 text-gray-800'
+                    }`}
+                  />
+                  <input
+                    type="text"
                     placeholder="Assunto contém"
                     value={filterCriteria.subject || ''}
                     onChange={(e) => setFilterCriteria({ ...filterCriteria, subject: e.target.value })}
@@ -1578,57 +2764,165 @@ export default function MailApp({
                       isDarkMode ? 'bg-black/30 border-white/10 text-white' : 'bg-white border-gray-200 text-gray-800'
                     }`}
                   />
+                  <input
+                    type="text"
+                    placeholder="Nome do anexo (ex: pdf)"
+                    value={filterCriteria.filename || ''}
+                    onChange={(e) => setFilterCriteria({ ...filterCriteria, filename: e.target.value })}
+                    className={`border rounded-lg px-2.5 py-1.5 text-xs outline-none ${
+                      isDarkMode ? 'bg-black/30 border-white/10 text-white' : 'bg-white border-gray-200 text-gray-800'
+                    }`}
+                  />
+                  <input
+                    type="text"
+                    placeholder="Contém as palavras"
+                    value={filterCriteria.hasWords || ''}
+                    onChange={(e) => setFilterCriteria({ ...filterCriteria, hasWords: e.target.value })}
+                    className={`border rounded-lg px-2.5 py-1.5 text-xs outline-none ${
+                      isDarkMode ? 'bg-black/30 border-white/10 text-white' : 'bg-white border-gray-200 text-gray-800'
+                    }`}
+                  />
+                  <input
+                    type="text"
+                    placeholder="Não contém (excluir)"
+                    value={filterCriteria.excludeWords || ''}
+                    onChange={(e) => setFilterCriteria({ ...filterCriteria, excludeWords: e.target.value })}
+                    className={`border rounded-lg px-2.5 py-1.5 text-xs outline-none ${
+                      isDarkMode ? 'bg-black/30 border-white/10 text-white' : 'bg-white border-gray-200 text-gray-800'
+                    }`}
+                  />
+                  <label className="flex flex-col gap-0.5 text-[10px] opacity-75">
+                    <span>Após data</span>
+                    <input
+                      type="date"
+                      value={filterCriteria.after || ''}
+                      onChange={(e) => setFilterCriteria({ ...filterCriteria, after: e.target.value })}
+                      className={`border rounded-lg px-2 py-1 text-xs outline-none ${
+                        isDarkMode ? 'bg-black/30 border-white/10 text-white' : 'bg-white border-gray-200 text-gray-800'
+                      }`}
+                    />
+                  </label>
+                  <label className="flex flex-col gap-0.5 text-[10px] opacity-75">
+                    <span>Antes da data</span>
+                    <input
+                      type="date"
+                      value={filterCriteria.before || ''}
+                      onChange={(e) => setFilterCriteria({ ...filterCriteria, before: e.target.value })}
+                      className={`border rounded-lg px-2 py-1 text-xs outline-none ${
+                        isDarkMode ? 'bg-black/30 border-white/10 text-white' : 'bg-white border-gray-200 text-gray-800'
+                      }`}
+                    />
+                  </label>
                 </div>
-                <div className="flex items-center justify-between pt-1">
-                  <div className="flex items-center gap-4">
-                    <label className="flex items-center gap-1.5 text-xs cursor-pointer">
+
+                <div className="flex items-center gap-4 flex-wrap">
+                  <label className="flex items-center gap-1.5 text-xs cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(filterCriteria.hasAttachment)}
+                      onChange={(e) => setFilterCriteria({ ...filterCriteria, hasAttachment: e.target.checked })}
+                    />
+                    <span>Contém anexo</span>
+                  </label>
+                  <label className="flex items-center gap-1.5 text-xs cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(filterCriteria.unreadOnly)}
+                      onChange={(e) => setFilterCriteria({ ...filterCriteria, unreadOnly: e.target.checked })}
+                    />
+                    <span>Apenas não lidos</span>
+                  </label>
+                </div>
+
+                {/* Configurable actions when saving as an automatic filter rule */}
+                <div className={`pt-2 border-t space-y-1.5 ${isDarkMode ? 'border-white/10' : 'border-gray-200'}`}>
+                  <span className="text-[10px] font-bold uppercase tracking-wider opacity-55 block">
+                    Ações ao criar regra automática
+                  </span>
+                  <div className="flex items-center gap-2 flex-wrap text-xs">
+                    <select
+                      aria-label="Marcador da regra"
+                      value={ruleActionDraft.applyLabelId}
+                      onChange={(e) => setRuleActionDraft((r) => ({ ...r, applyLabelId: e.target.value }))}
+                      className={`border rounded-lg px-2 py-1 text-xs outline-none ${
+                        isDarkMode ? 'bg-black/30 border-white/10 text-white' : 'bg-white border-gray-200 text-gray-800'
+                      }`}
+                    >
+                      <option value="">Sem marcador</option>
+                      {customLabels.map((lbl) => (
+                        <option key={`rule_lbl_${lbl.id}`} value={lbl.id}>
+                          Aplicar: {lbl.name}
+                        </option>
+                      ))}
+                    </select>
+                    <label className="flex items-center gap-1 cursor-pointer">
                       <input
                         type="checkbox"
-                        checked={Boolean(filterCriteria.hasAttachment)}
-                        onChange={(e) => setFilterCriteria({ ...filterCriteria, hasAttachment: e.target.checked })}
+                        checked={ruleActionDraft.markImportant}
+                        onChange={(e) => setRuleActionDraft((r) => ({ ...r, markImportant: e.target.checked }))}
                       />
-                      <span>Contém anexo</span>
+                      <span>Importante</span>
                     </label>
-                    <label className="flex items-center gap-1.5 text-xs cursor-pointer">
+                    <label className="flex items-center gap-1 cursor-pointer">
                       <input
                         type="checkbox"
-                        checked={Boolean(filterCriteria.unreadOnly)}
-                        onChange={(e) => setFilterCriteria({ ...filterCriteria, unreadOnly: e.target.checked })}
+                        checked={ruleActionDraft.markStarred}
+                        onChange={(e) => setRuleActionDraft((r) => ({ ...r, markStarred: e.target.checked }))}
                       />
-                      <span>Apenas não lidos</span>
+                      <span>Estrela</span>
+                    </label>
+                    <label className="flex items-center gap-1 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={ruleActionDraft.archiveImmediately}
+                        onChange={(e) => setRuleActionDraft((r) => ({ ...r, archiveImmediately: e.target.checked }))}
+                      />
+                      <span>Arquivar</span>
                     </label>
                   </div>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setFilterCriteria({ from: '', to: '', subject: '', hasAttachment: false, unreadOnly: false })
-                      }
-                      className="text-xs opacity-60 hover:opacity-100 px-2 py-1"
-                    >
-                      Limpar
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleCreateAutoRuleFromFilter}
-                      className="text-xs px-2.5 py-1 rounded-lg border border-blue-500/40 text-blue-400 hover:bg-blue-500/10 font-medium"
-                    >
-                      Criar filtro automático
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setShowFilterPanel(false)}
-                      className="bg-blue-600 text-white text-xs px-3 py-1 rounded-lg font-medium"
-                    >
-                      Aplicar
-                    </button>
-                  </div>
+                </div>
+
+                <div className="flex items-center justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setFilterCriteria({
+                        from: '',
+                        to: '',
+                        subject: '',
+                        hasWords: '',
+                        excludeWords: '',
+                        filename: '',
+                        after: '',
+                        before: '',
+                        hasAttachment: false,
+                        unreadOnly: false,
+                      })
+                    }
+                    className="text-xs opacity-60 hover:opacity-100 px-2 py-1"
+                  >
+                    Limpar
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleCreateAutoRuleFromFilter}
+                    className="text-xs px-2.5 py-1 rounded-lg border border-blue-500/40 text-blue-400 hover:bg-blue-500/10 font-medium"
+                  >
+                    Criar filtro automático
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowFilterPanel(false)}
+                    className="bg-blue-600 text-white text-xs px-3 py-1 rounded-lg font-medium"
+                  >
+                    Aplicar
+                  </button>
                 </div>
               </div>
             )}
 
             {/* Folders & Labels Strip */}
-            <div className="flex items-center gap-1.5 overflow-x-auto custom-scrollbar px-4 py-2">
+            <div className="flex items-center gap-1 overflow-x-auto no-scrollbar mask-fade-right px-4 pr-8 py-2">
               {primaryFolders.map((folder) => {
                 const Icon = folder.icon;
                 const active = mailFolder === folder.id;
@@ -1640,14 +2934,14 @@ export default function MailApp({
                       setMailFolder(folder.id);
                       setSelectedEmailIds(new Set());
                     }}
-                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium transition-all whitespace-nowrap border ${
+                    className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-xs font-medium transition-all whitespace-nowrap shrink-0 ${
                       active
                         ? isDarkMode
-                          ? 'bg-blue-500/20 text-blue-300 border-blue-500/40'
-                          : 'bg-blue-50 text-blue-700 border-blue-200'
+                          ? 'bg-[#0A84FF]/20 text-[#64B5FF]'
+                          : 'bg-[#0071E3]/10 text-[#0071E3]'
                         : isDarkMode
-                        ? 'text-white/60 border-transparent hover:bg-white/5'
-                        : 'text-gray-600 border-transparent hover:bg-gray-100'
+                        ? 'text-white/60 hover:bg-white/[0.06] hover:text-white'
+                        : 'text-[#515154] hover:bg-black/[0.045] hover:text-[#1D1D1F]'
                     }`}
                   >
                     <Icon size={13} />
@@ -1703,17 +2997,39 @@ export default function MailApp({
                 <div className="flex items-center gap-1 shrink-0">
                   <input
                     type="text"
-                    placeholder="Novo marcador..."
+                    placeholder="Nome ou Pai/Filho..."
                     value={newLabelName}
                     onChange={(e) => setNewLabelName(e.target.value)}
                     onKeyDown={(e) => e.key === 'Enter' && handleCreateLabel()}
-                    className={`w-28 px-2 py-1 rounded-lg text-xs border outline-none ${
+                    className={`w-36 px-2 py-1 rounded-lg text-xs border outline-none ${
                       isDarkMode ? 'bg-black/30 border-white/15 text-white' : 'bg-white border-gray-300 text-gray-800'
                     }`}
                     autoFocus
                   />
+                  <div className="flex items-center gap-0.5 px-1" role="radiogroup" aria-label="Cor do marcador">
+                    {[
+                      { cls: 'text-blue-400', dot: 'bg-blue-400', label: 'Azul' },
+                      { cls: 'text-emerald-400', dot: 'bg-emerald-400', label: 'Verde' },
+                      { cls: 'text-amber-400', dot: 'bg-amber-400', label: 'Âmbar' },
+                      { cls: 'text-purple-400', dot: 'bg-purple-400', label: 'Roxo' },
+                      { cls: 'text-rose-400', dot: 'bg-rose-400', label: 'Vermelho' },
+                      { cls: 'text-cyan-400', dot: 'bg-cyan-400', label: 'Ciano' },
+                    ].map((c) => (
+                      <button
+                        key={c.cls}
+                        type="button"
+                        aria-label={`Cor ${c.label}`}
+                        title={c.label}
+                        onClick={() => setNewLabelColor(c.cls)}
+                        className={`w-3.5 h-3.5 rounded-full ${c.dot} transition-transform ${
+                          newLabelColor === c.cls ? 'ring-2 ring-offset-1 ring-blue-500 scale-110' : 'opacity-65 hover:opacity-100'
+                        }`}
+                      />
+                    ))}
+                  </div>
                   <button
                     type="button"
+                    aria-label="Confirmar novo marcador"
                     onClick={handleCreateLabel}
                     className="p-1 bg-blue-600 text-white rounded-md text-xs"
                   >
@@ -1721,6 +3037,7 @@ export default function MailApp({
                   </button>
                   <button
                     type="button"
+                    aria-label="Cancelar novo marcador"
                     onClick={() => setIsCreatingLabel(false)}
                     className="p-1 opacity-60 hover:opacity-100"
                   >
@@ -1880,14 +3197,30 @@ export default function MailApp({
                     </div>
                   </div>
                 ) : (
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-1.5 flex-wrap">
                     <button
                       type="button"
                       onClick={handleMarkAllAsRead}
-                      className="opacity-70 hover:opacity-100 flex items-center gap-1 px-2 py-0.5 rounded hover:bg-white/5"
+                      className="opacity-75 hover:opacity-100 flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-black/5 dark:hover:bg-white/5 min-h-[26px]"
                       title="Marcar todas como lidas"
                     >
                       <MailOpen size={13} /> Marcar lidas
+                    </button>
+                    <input
+                      ref={emlInputRef}
+                      type="file"
+                      accept=".eml,message/rfc822"
+                      multiple
+                      className="hidden"
+                      onChange={(e) => void handleImportEmlFiles(e.target.files)}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => emlInputRef.current?.click()}
+                      className="opacity-75 hover:opacity-100 flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-black/5 dark:hover:bg-white/5 min-h-[26px]"
+                      title="Importar arquivo .eml do computador (funciona offline)"
+                    >
+                      <Upload size={12} /> <span className="hidden sm:inline">Importar .eml</span><span className="sm:hidden">.eml</span>
                     </button>
                     {(mailFolder === 'trash' || mailFolder === 'spam') && displayedEmails.length > 0 && (
                       <button
@@ -1904,7 +3237,10 @@ export default function MailApp({
               </div>
 
               <div className="flex items-center gap-1.5">
-                <span className="opacity-50 text-[11px]">{displayedEmails.length} conversa(s)</span>
+                {isSearchingRemote && (
+                  <Loader2 size={12} className="animate-spin text-blue-500" />
+                )}
+                <span className="opacity-50 text-[11px] tabular-nums">{displayedEmails.length} conversa(s)</span>
                 <select
                   aria-label="Densidade da lista"
                   value={mailSettings.density}
@@ -1930,11 +3266,16 @@ export default function MailApp({
           <div className={`flex-1 overflow-y-auto custom-scrollbar p-3 ${isDarkMode ? 'bg-[#191919]' : 'bg-gray-50/60'}`}>
             <div className="flex flex-col gap-1.5">
               {displayedEmails.map((email) => {
+                const rowKey = `${email.accountId || 'loc'}_${email.threadId ? `th_${email.threadId}` : `em_${email.id}`}`;
                 const isSelected = selectedEmailIds.has(String(email.id));
-                const isActive = String(activeEmailId) === String(email.id);
+                const isActive =
+                  String(activeEmailId) === String(email.id) ||
+                  (Boolean(email.threadId) && String(activeEmailId) === String(email.threadId));
+                const visibleBadges = filterVisibleEmailLabels(email.labels, customLabels);
+                const accountBadge = resolveAccountBadge(email);
                 return (
                   <div
-                    key={email.id}
+                    key={rowKey}
                     onClick={() => handleEmailClick(email)}
                     className={`group relative rounded-2xl transition-all duration-150 ${densityPadding} flex items-start gap-3 cursor-pointer border ${
                       isActive
@@ -2040,6 +3381,35 @@ export default function MailApp({
                           {email.messages && email.messages.length > 1 && (
                             <span className="text-[10px] opacity-50 font-semibold">({email.messages.length})</span>
                           )}
+                          {accountBadge && (selectedAccountId === 'all' || accounts.length > 1) && (
+                            <span
+                              title={`Conta: ${accountBadge.fullEmail}`}
+                              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[9px] font-semibold shrink-0 max-w-[110px] truncate ${
+                                isDarkMode ? 'bg-white/10 text-white/80' : 'bg-gray-100 text-gray-700'
+                              }`}
+                            >
+                              <span
+                                className="w-1.5 h-1.5 rounded-full shrink-0"
+                                style={{ backgroundColor: accountBadge.color }}
+                              />
+                              <span className="truncate">{accountBadge.shortTag}</span>
+                            </span>
+                          )}
+                          {email.queuedForSend && (
+                            <span className="text-[9px] px-1.5 py-0.5 rounded-md bg-amber-500/20 text-amber-500 font-semibold shrink-0">
+                              Na fila
+                            </span>
+                          )}
+                          {email.localPendingSync && !email.queuedForSend && (
+                            <span className="text-[9px] px-1.5 py-0.5 rounded-md bg-blue-500/15 text-blue-500 font-semibold shrink-0">
+                              Local
+                            </span>
+                          )}
+                          {email.isDemo && (
+                            <span className={`text-[9px] px-1.5 py-0.5 rounded-md font-medium shrink-0 ${isDarkMode ? 'bg-white/10 text-white/55' : 'bg-gray-100 text-gray-500'}`}>
+                              Exemplo
+                            </span>
+                          )}
                           {email.isMuted && (
                             <span className="text-[9px] px-1.5 py-0.2 rounded bg-gray-500/20 text-gray-400">
                               Silenciado
@@ -2097,35 +3467,40 @@ export default function MailApp({
                           </div>
 
                           {email.snoozedUntil ? (
-                            <span className="text-[10px] text-amber-400 font-semibold flex items-center gap-1">
+                            <span className="text-[10px] text-amber-400 font-semibold flex items-center gap-1 whitespace-nowrap">
                               <Clock size={10} /> {email.snoozedUntil}
                             </span>
                           ) : email.scheduledFor ? (
-                            <span className="text-[10px] text-blue-400 font-semibold flex items-center gap-1">
+                            <span className="text-[10px] text-blue-400 font-semibold flex items-center gap-1 whitespace-nowrap">
                               <CalendarClock size={10} /> {email.scheduledFor}
                             </span>
-                          ) : (
-                            <span className={`text-[10px] group-hover:hidden ${isDarkMode ? 'text-white/45' : 'text-gray-400'}`}>
-                              {email.time}
-                            </span>
-                          )}
+                          ) : (() => {
+                            const rowTs = resolveEmailTimestampMs(email);
+                            const displayDateTime = rowTs > 0 ? formatEmailDateTime(rowTs) : email.time;
+                            const fullDateTime = rowTs > 0 ? formatEmailFullDateTime(rowTs, email.time) : email.time;
+                            return (
+                              <span
+                                title={fullDateTime}
+                                className={`text-[10px] tabular-nums whitespace-nowrap group-hover:hidden ${isDarkMode ? 'text-white/50' : 'text-gray-500'}`}
+                              >
+                                {displayDateTime}
+                              </span>
+                            );
+                          })()}
                         </div>
                       </div>
 
                       <div className="flex items-center gap-1.5 mb-0.5">
-                        {email.labels?.map((l) => {
-                          const found = customLabels.find((c) => c.id === l);
-                          return (
-                            <span
-                              key={l}
-                              className={`text-[9px] px-1.5 py-0.2 rounded font-medium ${
-                                isDarkMode ? 'bg-white/10 text-white/75' : 'bg-blue-50 text-blue-700'
-                              }`}
-                            >
-                              {found ? found.name : l}
-                            </span>
-                          );
-                        })}
+                        {visibleBadges.map((lbl) => (
+                          <span
+                            key={`${rowKey}_lbl_${lbl.id}`}
+                            className={`text-[9px] px-1.5 py-0.2 rounded font-medium shrink-0 ${
+                              isDarkMode ? 'bg-white/10 text-white/75' : 'bg-blue-50 text-blue-700'
+                            }`}
+                          >
+                            {lbl.name}
+                          </span>
+                        ))}
                         <h4
                           className={`text-xs truncate flex-1 ${
                             !email.read
@@ -2152,11 +3527,16 @@ export default function MailApp({
                         <div className="flex flex-wrap gap-1.5 mt-1.5">
                           {email.attachments.map((att, idx) => (
                             <span
-                              key={idx}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                handleDownloadAttachment(String(email.id), att.id || idx, att.name);
-                              }}
+                              key={`${rowKey}_att_${att.id || idx}`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleDownloadAttachment(
+                                    att.messageId || String(email.id),
+                                    att.id || idx,
+                                    att.name,
+                                    email.accountId || email.accountEmail,
+                                  );
+                                }}
                               className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] border transition-colors ${
                                 isDarkMode
                                   ? 'bg-white/5 border-white/10 text-white/70 hover:bg-white/15'
@@ -2276,30 +3656,47 @@ export default function MailApp({
                         <h2 className={`text-sm sm:text-base font-bold truncate ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>
                           {activeEmail.subject}
                         </h2>
-                        {activeEmail.labels?.map((l) => {
-                          const found = customLabels.find((c) => c.id === l);
+                        {(() => {
+                          const activeAccBadge = resolveAccountBadge(activeEmail);
+                          if (!activeAccBadge) return null;
                           return (
                             <span
-                              key={l}
+                              title={`Ações nesta conversa serão aplicadas na conta ${activeAccBadge.fullEmail}`}
+                              className={`inline-flex items-center gap-1.5 text-[10px] px-2 py-0.5 rounded-full border font-semibold shrink-0 ${
+                                isDarkMode
+                                  ? 'bg-white/5 border-white/15 text-white/85'
+                                  : 'bg-gray-100 border-gray-200 text-gray-700'
+                              }`}
+                            >
+                              <span
+                                className="w-2 h-2 rounded-full shrink-0"
+                                style={{ backgroundColor: activeAccBadge.color }}
+                              />
+                              <span className="truncate max-w-[180px]">{activeAccBadge.fullEmail}</span>
+                            </span>
+                          );
+                        })()}
+                        {filterVisibleEmailLabels(activeEmail.labels, customLabels).map((lbl) => (
+                            <span
+                              key={`hdr_lbl_${lbl.id}`}
                               className={`text-[10px] px-2 py-0.5 rounded-full border flex items-center gap-1 ${
                                 isDarkMode
                                   ? 'bg-white/10 text-white/80 border-white/10'
                                   : 'bg-blue-50 text-blue-700 border-blue-200'
                               }`}
                             >
-                              {found ? found.name : l}
+                              {lbl.name}
                               <button
                                 type="button"
                                 onClick={() =>
-                                  handleSingleEmailAction(String(activeEmail.id), 'remove_label', { labelId: l })
+                                  handleSingleEmailAction(String(activeEmail.id), 'remove_label', { labelId: lbl.id })
                                 }
                                 className="hover:text-rose-400"
                               >
                                 <X size={10} />
                               </button>
                             </span>
-                          );
-                        })}
+                        ))}
                       </div>
 
                       {/* Right side of Subject Header: Prev/Next Thread Navigation + Star */}
@@ -2429,7 +3826,7 @@ export default function MailApp({
                           </button>
                           {showSnoozeMenu && (
                             <div
-                              className={`absolute top-full left-0 mt-1 w-52 border rounded-xl shadow-2xl z-50 py-1.5 ${
+                              className={`absolute top-full left-0 mt-1 w-60 border rounded-xl shadow-2xl z-50 py-1.5 ${
                                 isDarkMode ? 'bg-[#2d2e30] border-white/10 text-white' : 'bg-white border-gray-200 text-gray-800'
                               }`}
                             >
@@ -2458,6 +3855,26 @@ export default function MailApp({
                                 <span>Próxima semana</span>
                                 <span className="opacity-50">Seg 08:00</span>
                               </button>
+                              <div className={`mt-1 pt-1.5 px-2.5 border-t space-y-1.5 ${isDarkMode ? 'border-white/10' : 'border-gray-200'}`}>
+                                <span className="text-[10px] font-semibold opacity-60 block">Escolher data e hora</span>
+                                <input
+                                  type="datetime-local"
+                                  aria-label="Data e hora para adiar"
+                                  value={customSnoozeAt}
+                                  onChange={(e) => setCustomSnoozeAt(e.target.value)}
+                                  className={`w-full rounded-lg px-2 py-1 text-[11px] border outline-none ${
+                                    isDarkMode ? 'bg-black/30 border-white/15 text-white' : 'bg-gray-50 border-gray-300 text-gray-800'
+                                  }`}
+                                />
+                                <button
+                                  type="button"
+                                  disabled={!customSnoozeAt}
+                                  onClick={() => customSnoozeAt && handleSnooze(customSnoozeAt)}
+                                  className="w-full py-1 rounded-lg bg-blue-600 text-white text-[11px] font-semibold disabled:opacity-40"
+                                >
+                                  Adiar nesta data
+                                </button>
+                              </div>
                             </div>
                           )}
                         </div>
@@ -2529,7 +3946,7 @@ export default function MailApp({
                           <VolumeX size={14} />
                         </button>
 
-                        {/* Add to Tasks */}
+                        {/* Add to Tasks & Calendar */}
                         <button
                           type="button"
                           onClick={() => handleCreateTaskFromEmail(activeEmail)}
@@ -2541,6 +3958,18 @@ export default function MailApp({
                           title="Adicionar às Tarefas"
                         >
                           <CheckSquare size={13} /> + Tarefa
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleCreateEventFromEmail(activeEmail)}
+                          className={`px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1 whitespace-nowrap min-h-[28px] ${
+                            isDarkMode
+                              ? 'bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
+                              : 'bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100'
+                          }`}
+                          title="Criar evento na Agenda a partir deste e-mail"
+                        >
+                          <CalendarIcon size={13} /> + Agenda
                         </button>
                       </div>
 
@@ -2612,6 +4041,31 @@ export default function MailApp({
                     </div>
                   </div>
 
+                  {/* Snoozed Email Banner */}
+                  {(activeEmail.folder === 'snoozed' || activeEmail.snoozedUntil) && (
+                    <div
+                      className={`mx-6 mt-3 p-3 rounded-xl border flex items-center justify-between text-xs ${
+                        isDarkMode
+                          ? 'bg-amber-500/15 border-amber-500/30 text-amber-200'
+                          : 'bg-amber-50 border-amber-200 text-amber-900'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2">
+                        <Clock size={15} />
+                        <span>
+                          Adiado até <strong>{activeEmail.snoozedUntil || 'Amanhã, 08:00'}</strong>
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleUnsnooze(activeEmail)}
+                        className="px-3 py-1 rounded-lg bg-amber-600 text-white font-semibold hover:bg-amber-500"
+                      >
+                        Voltar para Entrada
+                      </button>
+                    </div>
+                  )}
+
                   {/* Scheduled Email Banner */}
                   {activeEmail.folder === 'scheduled' && (
                     <div
@@ -2662,19 +4116,41 @@ export default function MailApp({
                     </div>
                   )}
 
+                  {/* Offline Queue Banner */}
+                  {activeEmail.queuedForSend && (
+                    <div
+                      className={`mx-6 mt-3 p-3 rounded-xl border flex items-center justify-between text-xs ${
+                        isDarkMode
+                          ? 'bg-amber-500/15 border-amber-500/30 text-amber-200'
+                          : 'bg-amber-50 border-amber-200 text-amber-900'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2">
+                        <Clock size={14} />
+                        <span>Na fila de envio offline — será enviado automaticamente assim que a conta conectar.</span>
+                      </div>
+                    </div>
+                  )}
+
                   {/* Thread Messages Scroll Area */}
                   <div className="flex-1 overflow-y-auto custom-scrollbar p-4 sm:p-6 space-y-4">
-                    {loadingThread ? (
+                    {loadingThread && activeThreadMessages.length === 0 ? (
                       <div className="flex items-center justify-center h-40">
                         <Loader2 size={28} className="text-blue-500 animate-spin" />
                       </div>
                     ) : (
                       <>
+                        {loadingThread && (
+                          <div className="flex items-center gap-2 text-[11px] text-blue-500 font-medium px-1">
+                            <Loader2 size={13} className="animate-spin" />
+                            <span>Carregando conteúdo completo...</span>
+                          </div>
+                        )}
                         {activeThreadMessages.map((msg, i) => {
                           const isCollapsed = collapsedMsgIds.has(msg.id) && i < activeThreadMessages.length - 1;
                           return (
                             <div
-                              key={msg.id || i}
+                              key={`${msg.id}_${i}`}
                               className={`rounded-2xl border transition-all ${
                                 isDarkMode ? 'border-white/10 bg-white/[0.03]' : 'border-gray-200 bg-gray-50/60'
                               }`}
@@ -2710,39 +4186,55 @@ export default function MailApp({
                                   </div>
                                 </div>
                                 <div className="flex items-center gap-2 shrink-0">
-                                  <span className="text-[11px] opacity-50">{msg.date}</span>
+                                  <span className="text-[11px] opacity-60 tabular-nums whitespace-nowrap">{msg.date}</span>
                                   {i < activeThreadMessages.length - 1 &&
                                     (isCollapsed ? <ChevronDown size={14} /> : <ChevronUp size={14} />)}
                                 </div>
                               </div>
 
                               {!isCollapsed && (
-                                <div className="px-4 pb-4 pt-1 border-t border-white/5">
-                                  <div
-                                    className={`text-xs leading-relaxed whitespace-pre-wrap ${
-                                      isDarkMode ? 'text-white/90' : 'text-gray-800'
-                                    }`}
-                                    dangerouslySetInnerHTML={{
-                                      __html: sanitizeHtml(translatedBodyMap[msg.id] || msg.body || msg.plainBody || ''),
-                                    }}
+                                <div className="px-3 sm:px-4 pb-4 pt-2 border-t border-white/5">
+                                  <EmailHtmlFrame
+                                    html={translatedBodyMap[msg.id] || msg.body || msg.plainBody || ''}
+                                    isDarkMode={isDarkMode}
                                   />
                                   {msg.attachments && msg.attachments.length > 0 && (
                                     <div className="flex flex-wrap gap-2 mt-4 pt-3 border-t border-white/5">
                                       {msg.attachments.map((att, idx) => (
-                                        <button
-                                          type="button"
-                                          key={idx}
-                                          onClick={() => handleDownloadAttachment(msg.id, att.id || idx, att.name)}
-                                          className={`rounded-xl px-3 py-1.5 flex items-center gap-2 text-xs border transition-colors ${
+                                        <div
+                                          key={`${msg.id}_att_${att.id || idx}`}
+                                          className={`rounded-xl flex items-center border overflow-hidden ${
                                             isDarkMode
-                                              ? 'bg-white/10 hover:bg-white/15 text-white border-white/10'
-                                              : 'bg-white hover:bg-gray-100 text-gray-700 border-gray-200'
+                                              ? 'bg-white/10 text-white border-white/10'
+                                              : 'bg-white text-gray-700 border-gray-200'
                                           }`}
                                         >
-                                          <Download size={12} className="text-blue-400" />
-                                          <span>{att.name}</span>
-                                          <span className="opacity-50">({att.size})</span>
-                                        </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => handleDownloadAttachment(att.messageId || msg.id, att.id || idx, att.name)}
+                                            className={`px-3 py-1.5 flex items-center gap-2 text-xs transition-colors ${
+                                              isDarkMode ? 'hover:bg-white/10' : 'hover:bg-gray-100'
+                                            }`}
+                                          >
+                                            <Download size={12} className="text-blue-400" />
+                                            <span>{att.name}</span>
+                                            <span className="opacity-50">({att.size})</span>
+                                          </button>
+                                          <button
+                                            type="button"
+                                            title={`Salvar ${att.name} no Drive`}
+                                            aria-label={`Salvar ${att.name} no Drive`}
+                                            onClick={() => handleSaveAttachmentToDrive(att, msg.id, idx)}
+                                            className={`px-2 py-1.5 border-l text-[11px] font-medium flex items-center gap-1 transition-colors ${
+                                              isDarkMode
+                                                ? 'border-white/10 hover:bg-white/10 text-emerald-300'
+                                                : 'border-gray-200 hover:bg-gray-100 text-emerald-700'
+                                            }`}
+                                          >
+                                            <HardDrive size={12} />
+                                            <span>Drive</span>
+                                          </button>
+                                        </div>
                                       ))}
                                     </div>
                                   )}
@@ -2818,15 +4310,19 @@ export default function MailApp({
                             value={quickReplyText}
                             onChange={(e) => setQuickReplyText(e.target.value)}
                           />
-                          <div className="flex justify-between items-center pt-2 border-t border-white/5">
-                            <span className="text-[10px] opacity-45">
-                              Dica: clique em uma sugestão acima ou digite sua resposta
+                          <div className="flex justify-between items-center gap-2 pt-2 border-t border-white/5">
+                            <span className="text-[10px] opacity-65 truncate">
+                              {(() => {
+                                const b = resolveAccountBadge(activeEmail);
+                                if (b) return `Respondendo por ${b.fullEmail}`;
+                                return 'Dica: clique em uma sugestão acima ou digite sua resposta';
+                              })()}
                             </span>
                             <button
                               type="button"
                               onClick={() => handleQuickReply()}
                               disabled={!quickReplyText.trim() || isQuickReplying}
-                              className="bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white px-4 py-1.5 rounded-full text-xs font-semibold flex items-center gap-1.5 transition-all"
+                              className="bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white px-4 py-1.5 rounded-full text-xs font-semibold flex items-center gap-1.5 transition-all shrink-0"
                             >
                               <Send size={12} /> Enviar Resposta
                             </button>
@@ -2885,7 +4381,12 @@ export default function MailApp({
               )}
 
               <div className="flex items-center justify-between mb-3">
-                <h2 className="text-sm font-bold">Nova Mensagem</h2>
+                <div className="flex items-center gap-2">
+                  <h2 className="text-sm font-bold">Nova Mensagem</h2>
+                  {draftAutoSavedLabel && (
+                    <span className="text-[10px] opacity-55 font-medium">{draftAutoSavedLabel}</span>
+                  )}
+                </div>
                 <div className="flex items-center gap-1">
                   <button
                     type="button"
@@ -2939,6 +4440,66 @@ export default function MailApp({
               )}
 
               <div className="space-y-1.5 mb-3">
+                {/* Sender Account Selector (strict action isolation) */}
+                {(() => {
+                  const activeComposeId = composeAccountId || resolveDefaultComposeAccountId();
+                  const composeAcc = activeComposeId ? accountById.get(normalizeAccountId(activeComposeId)) : undefined;
+                  const composeIsConnected = composeAcc ? composeAcc.status === 'connected' : isGmailConnected;
+                  return (
+                    <div className="space-y-1.5">
+                      <div className={`flex items-center border-b py-1.5 gap-2 ${isDarkMode ? 'border-white/10' : 'border-gray-200'}`}>
+                        <span className="text-xs opacity-50 w-12 shrink-0">De</span>
+                        <span
+                          className="w-2.5 h-2.5 rounded-full shrink-0"
+                          style={{ backgroundColor: composeAcc?.color || '#4285F4' }}
+                        />
+                        {composeAccountLocked && composeAcc ? (
+                          <div className="flex-1 flex items-center gap-2 min-w-0 text-xs">
+                            <span className="font-semibold truncate">{composeAcc.email}</span>
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-blue-500/15 text-blue-500 font-medium shrink-0">
+                              Conta da conversa
+                            </span>
+                          </div>
+                        ) : accounts.length > 0 ? (
+                          <select
+                            aria-label="Conta remetente"
+                            value={activeComposeId}
+                            onChange={(e) => setComposeAccountId(e.target.value)}
+                            className={`flex-1 bg-transparent text-xs font-medium outline-none cursor-pointer ${
+                              isDarkMode ? 'text-white' : 'text-gray-900'
+                            }`}
+                          >
+                            {accounts.map((acc) => (
+                              <option
+                                key={`from_${acc.id}`}
+                                value={acc.id}
+                                className={isDarkMode ? 'bg-[#252629] text-white' : 'bg-white text-gray-900'}
+                              >
+                                {acc.email} ({acc.status === 'connected' ? 'conectada' : 'offline — fila'})
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <span className="flex-1 text-xs opacity-70">
+                            {connectedAccountEmail || 'Modo local (salva rascunho e envia ao conectar)'}
+                          </span>
+                        )}
+                      </div>
+                      {!composeIsConnected && (
+                        <div
+                          className={`px-2.5 py-1.5 rounded-xl text-[11px] flex items-center justify-between gap-2 ${
+                            isDarkMode
+                              ? 'bg-amber-500/10 text-amber-200 border border-amber-500/20'
+                              : 'bg-amber-50 text-amber-800 border border-amber-200'
+                          }`}
+                        >
+                          <span>Modo offline: enviar colocará o e-mail na fila para envio automático ao reconectar.</span>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+
                 <div className={`flex items-center border-b pr-2 ${isDarkMode ? 'border-white/10' : 'border-gray-200'}`}>
                   <span className="text-xs opacity-50 w-12 shrink-0">Para</span>
                   <ContactInput
@@ -3228,6 +4789,7 @@ export default function MailApp({
               <div
                 ref={editorRef}
                 contentEditable
+                onInput={() => setComposeBodyTick((t) => t + 1)}
                 className={`flex-1 min-h-[160px] w-full outline-none text-xs leading-relaxed p-3 rounded-xl border ${
                   isDarkMode ? 'bg-black/20 border-white/10 text-white/90' : 'bg-gray-50 border-gray-200 text-gray-800'
                 }`}
@@ -3274,7 +4836,7 @@ export default function MailApp({
 
                     {showScheduleSendMenu && (
                       <div
-                        className={`absolute bottom-full left-0 mb-2 w-60 border rounded-xl shadow-2xl z-50 py-1.5 ${
+                        className={`absolute bottom-full left-0 mb-2 w-64 border rounded-xl shadow-2xl z-50 py-1.5 ${
                           isDarkMode ? 'bg-[#2d2e30] border-white/10 text-white' : 'bg-white border-gray-200 text-gray-800'
                         }`}
                       >
@@ -3303,6 +4865,26 @@ export default function MailApp({
                           <span>Segunda-feira</span>
                           <span className="opacity-50">08:00</span>
                         </button>
+                        <div className={`mt-1 pt-1.5 px-2.5 border-t space-y-1.5 ${isDarkMode ? 'border-white/10' : 'border-gray-200'}`}>
+                          <span className="text-[10px] font-semibold opacity-60 block">Escolher data e hora</span>
+                          <input
+                            type="datetime-local"
+                            aria-label="Data e hora para envio agendado"
+                            value={customScheduleAt}
+                            onChange={(e) => setCustomScheduleAt(e.target.value)}
+                            className={`w-full rounded-lg px-2 py-1 text-[11px] border outline-none ${
+                              isDarkMode ? 'bg-black/30 border-white/15 text-white' : 'bg-gray-50 border-gray-300 text-gray-800'
+                            }`}
+                          />
+                          <button
+                            type="button"
+                            disabled={!customScheduleAt}
+                            onClick={() => customScheduleAt && handleScheduleSend(customScheduleAt)}
+                            className="w-full py-1 rounded-lg bg-blue-600 text-white text-[11px] font-semibold disabled:opacity-40"
+                          >
+                            Agendar nesta data
+                          </button>
+                        </div>
                       </div>
                     )}
                   </div>
@@ -3312,8 +4894,20 @@ export default function MailApp({
                     onClick={() => fileInputRef.current?.click()}
                     className="p-2 rounded-lg hover:bg-white/10"
                     title="Anexar arquivo"
+                    aria-label="Anexar arquivo"
                   >
                     <PaperclipIcon size={15} />
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="compose-google-picker-btn"
+                    disabled={openingDrivePicker}
+                    onClick={handleInsertViaGooglePicker}
+                    className="p-2 rounded-lg hover:bg-white/10 disabled:opacity-50"
+                    title="Inserir do Google Drive (Google Picker)"
+                    aria-label="Inserir do Google Drive com Google Picker"
+                  >
+                    <HardDrive size={15} />
                   </button>
                   <input
                     type="file"
@@ -3376,7 +4970,7 @@ export default function MailApp({
                 </div>
                 <input
                   type="text"
-                  placeholder="Título da reunião (ex: Revisão de Arquitetura com Gabriel)"
+                  placeholder="Título da reunião (ex: Revisão de Arquitetura)"
                   value={activeEvent.title}
                   onChange={(e) => setActiveEvent({ ...activeEvent, title: e.target.value })}
                   className={`w-full rounded-xl px-3 py-2 text-xs border outline-none ${
@@ -3413,7 +5007,7 @@ export default function MailApp({
                 <h4 className="text-xs font-bold uppercase tracking-wider opacity-50">Próximos Eventos</h4>
                 {calendarEvents.map((ev, idx) => (
                   <div
-                    key={ev.id || idx}
+                    key={`${getCalendarEventKey(ev)}_${idx}`}
                     className={`p-3 rounded-xl border flex items-center justify-between ${
                       isDarkMode ? 'bg-white/[0.03] border-white/10' : 'bg-white border-gray-200'
                     }`}
@@ -3425,10 +5019,15 @@ export default function MailApp({
                         {ev.location || 'Google Meet'}
                       </p>
                     </div>
-                    {ev.meetLink && (
-                      <span className="px-2.5 py-1 rounded-lg bg-blue-500/15 text-blue-400 text-[11px] font-semibold flex items-center gap-1">
-                        <Video size={12} /> Meet
-                      </span>
+                    {ev.meetLink && buildOfficialMeetUrl(ev.meetLink) && (
+                      <a
+                        href={buildOfficialMeetUrl(ev.meetLink) || '#'}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="px-2.5 py-1 rounded-lg bg-blue-500/15 hover:bg-blue-500/25 text-blue-500 dark:text-blue-400 text-[11px] font-semibold flex items-center gap-1 transition-colors"
+                      >
+                        <Video size={12} /> Meet <ExternalLink size={10} />
+                      </a>
                     )}
                   </div>
                 ))}
@@ -3551,35 +5150,66 @@ export default function MailApp({
                     </div>
                   </div>
                   <div className="space-y-1.5">
-                    {autoRules.map((rule) => (
-                      <div
-                        key={rule.id}
-                        className={`px-3 py-2 rounded-xl border text-xs flex items-center justify-between ${
-                          isDarkMode ? 'bg-black/25 border-white/10' : 'bg-white border-gray-200'
-                        }`}
-                      >
-                        <span>
-                          Se {rule.from ? `De contém "${rule.from}" ` : ''}
-                          {rule.subject ? `Assunto contém "${rule.subject}"` : ''} →{' '}
-                          <strong>Importante + Marcador</strong>
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => setAutoRules((prev) => prev.filter((r) => r.id !== rule.id))}
-                          className="text-rose-400 hover:underline text-[11px]"
+                    {autoRules.map((rule) => {
+                      const lblName = rule.applyLabelId
+                        ? customLabels.find((l) => l.id === rule.applyLabelId)?.name || rule.applyLabelId
+                        : '';
+                      const actionsList = [
+                        rule.markImportant ? 'Importante' : '',
+                        rule.markStarred ? 'Estrela' : '',
+                        lblName ? `Marcador "${lblName}"` : '',
+                        rule.archiveImmediately ? 'Arquivar' : '',
+                      ].filter(Boolean);
+                      const criteriaList = [
+                        rule.from ? `De: "${rule.from}"` : '',
+                        rule.to ? `Para: "${rule.to}"` : '',
+                        rule.subject ? `Assunto: "${rule.subject}"` : '',
+                        rule.hasWords ? `Palavras: "${rule.hasWords}"` : '',
+                        rule.hasAttachment ? 'Com anexo' : '',
+                      ].filter(Boolean);
+                      return (
+                        <div
+                          key={rule.id}
+                          className={`px-3 py-2 rounded-xl border text-xs flex items-center justify-between gap-2 ${
+                            isDarkMode ? 'bg-black/25 border-white/10' : 'bg-white border-gray-200'
+                          }`}
                         >
-                          Remover
-                        </button>
-                      </div>
-                    ))}
+                          <span className="min-w-0">
+                            Se {criteriaList.join(' · ') || 'qualquer mensagem'} →{' '}
+                            <strong>{actionsList.join(' + ') || 'Classificar'}</strong>
+                          </span>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const ok = await bridge.deleteMailAutoFilter(rule.id);
+                              if (ok) {
+                                setAutoRules((prev) => prev.filter((r) => r.id !== rule.id));
+                                toast('Filtro removido do Gmail.');
+                              }
+                            }}
+                            className="text-rose-400 hover:underline text-[11px] shrink-0"
+                          >
+                            Remover
+                          </button>
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
 
                 <button
                   type="button"
-                  onClick={() => {
-                    toast('Configurações do Gmail salvas com sucesso!');
-                    setActivePane('email');
+                  onClick={async () => {
+                    const ok = await bridge.saveMailVacationSettings({
+                      enableAutoReply: mailSettings.vacationResponder,
+                      responseSubject: mailSettings.vacationSubject,
+                      responseBodyPlainText: mailSettings.vacationMessage,
+                    });
+                    if (ok) {
+                      bridge.persistCloudPreference('workspace_mail_settings_v1', mailSettings);
+                      toast('Configurações do Gmail salvas e sincronizadas!');
+                      setActivePane('email');
+                    }
                   }}
                   className="bg-blue-600 hover:bg-blue-500 text-white px-5 py-2 rounded-xl text-xs font-bold"
                 >
@@ -3654,7 +5284,7 @@ export default function MailApp({
               <pre className="bg-black/50 border border-white/10 rounded-xl p-3.5 text-xs font-mono text-white/85 max-h-72 overflow-y-auto whitespace-pre-wrap">
                 {`ASSUNTO: ${activeEmail.subject}\nDE: ${activeEmail.sender}\nDATA: ${activeEmail.time}\n----------------------------------------\n` +
                   activeThreadMessages
-                    .map((m) => `[${m.date}] ${m.from}:\n${(m.body || '').replace(/<[^>]+>/g, '')}`)
+                    .map((m) => `[${m.date}] ${m.from}:\n${extractReadableEmailText(m.plainBody || m.body || '')}`)
                     .join('\n\n')}
               </pre>
               <div className="flex items-center justify-end gap-2">
@@ -3704,7 +5334,7 @@ export default function MailApp({
                   type="button"
                   onClick={() => {
                     const txt = activeThreadMessages
-                      .map((m) => `[${m.date}] ${m.from}: ${(m.body || '').replace(/<[^>]+>/g, '')}`)
+                      .map((m) => `[${m.date}] ${m.from}: ${extractReadableEmailText(m.plainBody || m.body || '')}`)
                       .join('\n\n');
                     const blob = new Blob([txt], { type: 'text/plain;charset=utf-8' });
                     const url = URL.createObjectURL(blob);

@@ -20,6 +20,10 @@ import {
   KeepNoteAction,
 } from '../../utils/keepLogic';
 import { GoogleIcons } from '../GoogleIcons';
+import { isSafeImageUrl } from '../../utils/sanitize';
+import { generateMeetingCode } from '../../utils/meetLogic';
+import { getCalendarEventKey } from '../../utils/calendarLogic';
+import { makeInitialsAvatar, resolvePreferredAvatar } from '../../utils/avatars';
 
 interface KeepAppProps {
   onClose: () => void;
@@ -125,7 +129,9 @@ export default function KeepApp({
   const cardRefs = useRef<Record<number, HTMLDivElement | null>>({});
   const [connectors, setConnectors] = useState<ConnectorLine[]>([]);
 
-  const toast = (msg: string) => (showToast ? showToast(msg) : console.log(msg));
+  const toast = (msg: string) => {
+    if (showToast) showToast(msg);
+  };
 
   useEffect(() => {
     let mounted = true;
@@ -489,12 +495,29 @@ export default function KeepApp({
   };
 
   // --- IMAGE UPLOAD ---
+  const MAX_KEEP_IMAGE_BYTES = 5 * 1024 * 1024;
+  const ALLOWED_KEEP_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+
   const handleImageFileSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file || imageUploadTargetId === null) return;
+    if (!ALLOWED_KEEP_IMAGE_TYPES.has(file.type)) {
+      toast('Formato não suportado. Envie apenas imagens PNG, JPEG, GIF ou WebP.');
+      e.target.value = '';
+      return;
+    }
+    if (file.size > MAX_KEEP_IMAGE_BYTES) {
+      toast('Imagem excede o limite de 5 MB.');
+      e.target.value = '';
+      return;
+    }
     const reader = new FileReader();
     reader.onload = async () => {
-      const dataUrl = reader.result as string;
+      const dataUrl = typeof reader.result === 'string' ? reader.result : '';
+      if (!isSafeImageUrl(dataUrl)) {
+        toast('Não foi possível validar a imagem selecionada.');
+        return;
+      }
       if (imageUploadTargetId === 'quick') {
         setQuickImages((prev) => [...prev, dataUrl]);
         setIsQuickCaptureExpanded(true);
@@ -575,6 +598,15 @@ export default function KeepApp({
     const end = new Date(start.getTime() + 45 * 60000);
     const newEventId = `ev_keep_${Date.now()}`;
 
+    const validGuests = (note.participants || [])
+      .filter((p) => typeof p.email === 'string' && p.email.includes('@'))
+      .map((p) => ({
+        name: p.name,
+        email: p.email as string,
+        avatar: p.avatar,
+        responseStatus: 'accepted' as const,
+      }));
+
     const newEvent: CalendarEvent = {
       id: newEventId,
       title: note.title || 'Bloco de Foco · Keep',
@@ -583,24 +615,22 @@ export default function KeepApp({
       calendarId: 'primary',
       color: '#4285F4',
       description: note.content,
-      location: 'Google Meet · Keep Sync',
-      meetLink: 'https://meet.google.com/keep-sync-room',
-      guests: note.participants?.map((p) => ({
-        name: p.name,
-        email: p.email || `${p.name.toLowerCase().replace(/\s+/g, '.')}@workspace.os`,
-        avatar: p.avatar,
-        responseStatus: 'accepted',
-      })),
+      location: 'Google Meet',
+      meetLink: `https://meet.google.com/${generateMeetingCode()}`,
+      guests: validGuests,
     };
 
-    if (onUpdateEvents) {
-      onUpdateEvents([...(data?.events || []), newEvent]);
-    }
-    await bridge.createCalendarEvent(newEvent);
+    const created = await bridge.createCalendarEvent(newEvent);
+    if (!created.success) return;
 
-    const updatedNotes = notes.map((n) => (n.id === note.id ? { ...n, linkedEventId: newEventId } : n));
+    const persistedEvent = created.event ? { ...newEvent, ...created.event } : newEvent;
+    if (onUpdateEvents) {
+      onUpdateEvents([...(data?.events || []), persistedEvent]);
+    }
+
+    const updatedNotes = notes.map((n) => (n.id === note.id ? { ...n, linkedEventId: persistedEvent.id } : n));
     await syncNotes(updatedNotes);
-    toast(`Evento "${newEvent.title}" agendado e sincronizado com a Agenda!`);
+    toast(`Evento "${persistedEvent.title}" agendado e sincronizado com a Agenda!`);
   };
 
   const handleNodeConnectionClick = async (targetNoteId: number, e: React.MouseEvent) => {
@@ -820,18 +850,13 @@ export default function KeepApp({
               <Menu size={16} className="md:hidden" />
               <GoogleIcons.Keep className="w-5 h-5 hidden md:block" />
             </button>
-            <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <h1 className="text-base sm:text-lg font-extrabold tracking-tight leading-none truncate">
-                  Google Keep
-                </h1>
-                <span className="hidden sm:inline-flex text-[11px] px-2 py-0.5 rounded-full font-semibold bg-amber-500/15 text-amber-700 dark:text-amber-300 shrink-0">
-                  {folderCounts.notes} ativas
-                </span>
-              </div>
-              <p className={`hidden lg:block text-[11px] mt-0.5 truncate ${isDarkMode ? 'text-white/50' : 'text-zinc-500'}`}>
-                Notas rápidas, listas interativas, desenho à mão livre, lembretes e Spatial Canvas
-              </p>
+            <div className="min-w-0 flex items-center gap-2">
+              <h1 className="text-[17px] sm:text-lg font-semibold tracking-tight leading-snug truncate">
+                Google Keep
+              </h1>
+              <span className={`hidden sm:inline text-xs font-normal shrink-0 ${isDarkMode ? 'text-white/45' : 'text-black/45'}`}>
+                · {folderCounts.notes} {folderCounts.notes === 1 ? 'ativa' : 'ativas'}
+              </span>
             </div>
           </div>
 
@@ -1259,9 +1284,9 @@ export default function KeepApp({
                   <div className="p-4 space-y-3">
                     {quickImages.length > 0 && (
                       <div className="grid grid-cols-2 gap-2">
-                        {quickImages.map((imgUrl, idx) => (
+                        {quickImages.filter(isSafeImageUrl).map((imgUrl, idx) => (
                           <div key={idx} className="relative rounded-xl overflow-hidden border border-black/10">
-                            <img src={imgUrl} alt="Anexo Keep" className="w-full h-32 object-cover" />
+                            <img src={imgUrl} alt="Anexo Keep" className="w-full h-32 object-cover" referrerPolicy="no-referrer" />
                             <button
                               type="button"
                               onClick={() => setQuickImages((prev) => prev.filter((_, i) => i !== idx))}
@@ -1280,6 +1305,16 @@ export default function KeepApp({
                         placeholder="Título"
                         value={quickTitle}
                         onChange={(e) => setQuickTitle(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Escape') {
+                            e.preventDefault();
+                            setIsQuickCaptureExpanded(false);
+                            setShowQuickLabelPicker(false);
+                          } else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                            e.preventDefault();
+                            handleSaveQuickCapture();
+                          }
+                        }}
                         className="flex-1 bg-transparent text-sm font-extrabold outline-none"
                         autoFocus
                       />
@@ -1340,6 +1375,10 @@ export default function KeepApp({
                                   },
                                 ]);
                                 setQuickChecklistDraft('');
+                              } else if (e.key === 'Escape') {
+                                e.preventDefault();
+                                setIsQuickCaptureExpanded(false);
+                                setShowQuickLabelPicker(false);
                               }
                             }}
                             className="flex-1 bg-transparent text-xs outline-none"
@@ -1352,6 +1391,16 @@ export default function KeepApp({
                         placeholder="Criar uma nota..."
                         value={quickContent}
                         onChange={(e) => setQuickContent(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Escape') {
+                            e.preventDefault();
+                            setIsQuickCaptureExpanded(false);
+                            setShowQuickLabelPicker(false);
+                          } else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                            e.preventDefault();
+                            handleSaveQuickCapture();
+                          }
+                        }}
                         className="w-full bg-transparent text-xs outline-none resize-none leading-relaxed"
                       />
                     )}
@@ -1685,7 +1734,7 @@ export default function KeepApp({
 
               return (
                 <div
-                  key={ev.id}
+                  key={getCalendarEventKey(ev)}
                   onClick={() => {
                     if (linkedNote) {
                       setHighlightedNoteId(linkedNote.id);
@@ -1862,7 +1911,7 @@ export default function KeepApp({
                 </div>
                 <div className="min-w-0">
                   <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-500 block">
-                    Google Chat Thread · Sincronizada
+                    Comentários da nota · Sincronizados
                   </span>
                   <h3 className="font-bold text-sm truncate">{activeChatNote.title}</h3>
                 </div>
@@ -1886,8 +1935,13 @@ export default function KeepApp({
                 (activeChatNote.chatMessages || []).map((msg) => (
                   <div key={msg.id} className="flex items-start gap-2.5">
                     <img
-                      src={msg.avatar}
+                      src={resolvePreferredAvatar([msg.avatar], msg.sender || 'Participante')}
                       alt={msg.sender}
+                      referrerPolicy="no-referrer"
+                      onError={(e) => {
+                        e.currentTarget.onerror = null;
+                        e.currentTarget.src = makeInitialsAvatar(msg.sender || 'P');
+                      }}
                       className="w-7 h-7 rounded-full object-cover shrink-0 mt-0.5"
                     />
                     <div
@@ -1913,7 +1967,7 @@ export default function KeepApp({
                 value={chatInput}
                 onChange={(e) => setChatInput(e.target.value)}
                 onKeyDown={(e) => e.key === 'Enter' && handleSendChatMessage()}
-                placeholder="Enviar mensagem na thread do Google Chat..."
+                placeholder="Adicionar comentário nesta nota..."
                 className={`flex-1 min-w-0 px-3.5 py-2.5 rounded-full text-xs outline-none border ${
                   isDarkMode ? 'bg-white/[0.06] border-white/15 text-white' : 'bg-zinc-100 border-zinc-200 text-zinc-900'
                 }`}
@@ -2052,15 +2106,20 @@ export default function KeepApp({
         }`}
       >
         {/* Attached Images / Freehand Drawings */}
-        {note.images && note.images.length > 0 && (
-          <div className="mb-3 -mx-2 -mt-2 rounded-2xl overflow-hidden border border-black/10 dark:border-white/10">
-            <img
-              src={note.images[note.images.length - 1]}
-              alt={note.title}
-              className="w-full max-h-44 object-cover bg-white"
-            />
-          </div>
-        )}
+        {(() => {
+          const safeImages = (note.images || []).filter(isSafeImageUrl);
+          if (safeImages.length === 0) return null;
+          return (
+            <div className="mb-3 -mx-2 -mt-2 rounded-2xl overflow-hidden border border-black/10 dark:border-white/10">
+              <img
+                src={safeImages[safeImages.length - 1]}
+                alt={note.title}
+                referrerPolicy="no-referrer"
+                className="w-full max-h-44 object-cover bg-white"
+              />
+            </div>
+          );
+        })()}
 
         {/* Top Row: Title + Pin Button */}
         <div className="flex items-start justify-between gap-2">
@@ -2237,10 +2296,15 @@ export default function KeepApp({
             <div className="flex items-center -space-x-1.5 ml-auto">
               {note.participants.map((p, idx) => (
                 <img
-                  key={idx}
-                  src={p.avatar}
+                  key={p.name || idx}
+                  src={resolvePreferredAvatar([p.avatar], p.name || 'Colaborador')}
                   alt={p.name}
                   title={`Colaborador: ${p.name}`}
+                  referrerPolicy="no-referrer"
+                  onError={(e) => {
+                    e.currentTarget.onerror = null;
+                    e.currentTarget.src = makeInitialsAvatar(p.name || 'C');
+                  }}
                   className="w-6 h-6 rounded-full object-cover ring-2 ring-white dark:ring-zinc-900"
                 />
               ))}

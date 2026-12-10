@@ -4,6 +4,7 @@ import {
   DEFAULT_ACTIVE_SESSIONS,
   DEFAULT_OAUTH_APPS,
   auditLogsToCsv,
+  buildOtpAuthUri,
   calculateSecurityScore,
   derivePreviewTotpCode,
   evaluateSecurityChecklist,
@@ -12,6 +13,8 @@ import {
   filterDrivePermissionRows,
   filterWorkspacePermissions,
   generateBackupCodes,
+  generateTotpCode,
+  getTotpRemainingSeconds,
   isExternalCollaborator,
   isValidSixDigitCode,
   permissionsToCsv,
@@ -23,23 +26,35 @@ import {
 } from './securityPermissionsLogic';
 import type { AuditLog, DriveItem, SharedPermission } from './GASBridge';
 
-test('MFA code validation, TOTP verification, backup code rotation, and security score work properly', () => {
+test('MFA code validation, RFC 6238 TOTP verification, CSPRNG backup codes, and security score work properly', () => {
   assert.equal(isValidSixDigitCode('123456'), true);
   assert.equal(isValidSixDigitCode('12ab56'), false);
   assert.equal(isValidSixDigitCode('12345'), false);
 
-  const codeA = derivePreviewTotpCode('JBSWY3DPEHPK3PXP');
-  const codeB = derivePreviewTotpCode('JBSWY3DPEHPK3PXP');
-  assert.equal(codeA.length, 6);
-  assert.equal(codeA, codeB);
-  assert.equal(verifyTotpCode('JBSWY3DPEHPK3PXP', codeA), true);
-  assert.equal(verifyTotpCode('JBSWY3DPEHPK3PXP', '000000'), false);
+  // Official RFC 6238 SHA-1 test vector: ASCII "12345678901234567890" -> Base32 "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+  const rfcSecret = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ';
+  assert.equal(generateTotpCode(rfcSecret, 59_000), '287082');
+  assert.equal(generateTotpCode(rfcSecret, 1_111_111_109_000), '081804');
 
-  const backup = generateBackupCodes('JBSWY3DPEHPK3PXP', 6, 0);
-  const rotated = generateBackupCodes('JBSWY3DPEHPK3PXP', 6, 1);
-  assert.equal(backup.length, 6);
-  assert.match(backup[0], /^\d{4}-\d{4}$/);
-  assert.notEqual(backup[0], rotated[0]);
+  const fixedNow = 1_760_000_000_000;
+  const codeA = derivePreviewTotpCode('JBSWY3DPEHPK3PXP', fixedNow);
+  const codeLater = derivePreviewTotpCode('JBSWY3DPEHPK3PXP', fixedNow + 90_000);
+  assert.equal(codeA.length, 6);
+  assert.notEqual(codeA, codeLater);
+  assert.equal(verifyTotpCode('JBSWY3DPEHPK3PXP', codeA, fixedNow), true);
+  assert.equal(verifyTotpCode('JBSWY3DPEHPK3PXP', codeA, fixedNow + 30_000), true); // ±1 window skew
+  assert.equal(verifyTotpCode('JBSWY3DPEHPK3PXP', codeA, fixedNow + 90_000), false); // expired
+  assert.equal(verifyTotpCode('JBSWY3DPEHPK3PXP', '000000', fixedNow), false);
+
+  assert.equal(getTotpRemainingSeconds(59_000), 1);
+  assert.match(buildOtpAuthUri('JBSWY3DPEHPK3PXP', 'ana@workspace.os'), /^otpauth:\/\/totp\/Google%20OS:ana%40workspace\.os\?secret=JBSWY3DPEHPK3PXP/);
+
+  const backupA = generateBackupCodes('', 6);
+  const backupB = generateBackupCodes('', 6);
+  assert.equal(backupA.length, 6);
+  assert.equal(new Set(backupA).size, 6);
+  assert.match(backupA[0], /^\d{4}-\d{4}$/);
+  assert.notDeepEqual(backupA, backupB);
 
   const partialChecklist = evaluateSecurityChecklist({
     mfaEnabled: false,
@@ -54,7 +69,7 @@ test('MFA code validation, TOTP verification, backup code rotation, and security
   assert.equal(partialChecklist.find((c) => c.id === 'chk_sessions')?.actionLabel, 'Encerrar antigas');
 });
 
-test('filterAuditLogs filters by status and search query and exports valid CSV', () => {
+test('filterAuditLogs filters by status and search query and exports formula-safe CSV', () => {
   const logs: AuditLog[] = [
     {
       id: '1',
@@ -68,7 +83,7 @@ test('filterAuditLogs filters by status and search query and exports valid CSV',
     {
       id: '2',
       action: 'SQL_INJECTION',
-      details: 'Payload bloqueado no Keep',
+      details: '=CMD|\' /C calc\'!A0',
       status: 'BLOCKED',
       timestamp: '2026-11-18T10:05:00.000Z',
       ipAddress: '45.22.10.9',
@@ -81,7 +96,7 @@ test('filterAuditLogs filters by status and search query and exports valid CSV',
   assert.equal(filterAuditLogs(logs, '45.22', 'ALL')[0].id, '2');
 
   const csv = auditLogsToCsv(logs);
-  assert.match(csv, /"SQL_INJECTION","BLOCKED","45\.22\.10\.9"/);
+  assert.match(csv, /"SQL_INJECTION","BLOCKED","45\.22\.10\.9","'=CMD/);
 });
 
 test('session and OAuth app revocation keep current session intact', () => {

@@ -22,6 +22,7 @@ import {
   AccessLevel,
   DriveItem,
 } from '../../utils/GASBridge';
+import { mapWithConcurrency } from '../../utils/perfUtils';
 import { GoogleIcons } from '../GoogleIcons';
 import {
   DrivePermissionEntry,
@@ -89,6 +90,43 @@ export default function PermissionsApp({
     setSharedByMe(wsRes.sharedByMe);
     setSharedWithMe(wsRes.sharedWithMe);
     setDriveFiles(files);
+
+    // Fetch live Google Drive permissions for remote non-trashed files
+    const remoteCandidates = files
+      .filter(
+        (f) =>
+          !f.trashed &&
+          f.id &&
+          !f.id.startsWith('file_') &&
+          !f.id.startsWith('folder_') &&
+          !f.id.startsWith('local_')
+      )
+      .slice(0, 12);
+
+    if (remoteCandidates.length > 0) {
+      const refreshedPerms = await mapWithConcurrency(remoteCandidates, 4, async (file) => {
+        try {
+          const perms = await bridge.getFilePermissions(file.id);
+          return { id: file.id, perms };
+        } catch {
+          return { id: file.id, perms: null };
+        }
+      });
+      const permMap = new Map(
+        refreshedPerms
+          .filter((entry) => Array.isArray(entry.perms))
+          .map((entry) => [entry.id, entry.perms!])
+      );
+      if (permMap.size > 0) {
+        setDriveFiles((prev) =>
+          prev.map((item) =>
+            permMap.has(item.id)
+              ? { ...item, sharedWith: permMap.get(item.id)! }
+              : item
+          )
+        );
+      }
+    }
   };
 
   useEffect(() => {
