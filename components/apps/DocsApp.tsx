@@ -63,6 +63,7 @@ import {
   ArrowUpDown,
 } from 'lucide-react';
 import { formatShortAccountTag, pickAccountColor } from '../../utils/accountsStore';
+import WorkspaceFileGallery, { type WorkspaceTemplateOption } from './WorkspaceFileGallery';
 import { GoogleIcons } from '../GoogleIcons';
 import { AppOpenPayload, bridge, DashboardData, Permission, TaskItem } from '../../utils/GASBridge';
 import type { EnrichedDriveItem } from '../../utils/driveLogic';
@@ -190,6 +191,10 @@ export default function DocsApp({
   const selfName = data?.user?.name || 'Você';
   const selfEmail = data?.user?.email || '';
   const [driveDocs, setDriveDocs] = useState<EnrichedDriveItem[]>([]);
+  const hasInitialFileTarget = Boolean(data?.id || (data?.activeFile as { id?: string } | undefined)?.id);
+  const [galleryMode, setGalleryMode] = useState<'gallery' | 'editor'>(
+    hasInitialFileTarget ? 'editor' : 'gallery'
+  );
   const [activeDocId, setActiveDocId] = useState<string>(() => data?.id || 'doc_local_new');
   const [title, setTitle] = useState<string>(() => data?.name || 'Documento sem título');
   const [isStarred, setIsStarred] = useState<boolean>(() => Boolean(data?.isStarred ?? false));
@@ -212,9 +217,7 @@ export default function DocsApp({
   const [showLeftOutline, setShowLeftOutline] = useState<boolean>(
     () => (typeof window !== 'undefined' ? window.innerWidth >= 1024 : true)
   );
-  const [showRightComments, setShowRightComments] = useState<boolean>(
-    () => (typeof window !== 'undefined' ? window.innerWidth >= 1280 : false)
-  );
+  const [showRightComments, setShowRightComments] = useState<boolean>(false);
   const [commentFilter, setCommentFilter] = useState<CommentFilterMode>('open');
   const [openMenu, setOpenMenu] = useState<string | null>(null);
 
@@ -465,6 +468,12 @@ export default function DocsApp({
     loadDocumentById(data?.id || 'doc_local_new', data?.name || 'Documento sem título');
   }, [data?.id, data?.name, loadDocumentById]);
 
+  useEffect(() => {
+    if (data?.id || (data?.activeFile as { id?: string } | undefined)?.id) {
+      setGalleryMode('editor');
+    }
+  }, [data?.id, data?.activeFile]);
+
   const pendingPersistRef = useRef<{ docId: string; bundle: PersistedDocBundle } | null>(null);
 
   useEffect(() => {
@@ -486,15 +495,15 @@ export default function DocsApp({
     };
   }, []);
 
-  // Sync editor DOM when switching tabs
+  // Sync editor DOM when switching tabs or returning from gallery
   useEffect(() => {
-    if (editorRef.current && activeTab) {
+    if (galleryMode === 'editor' && editorRef.current && activeTab) {
       const safeHtml = sanitizeHtml(activeTab.html);
       if (editorRef.current.innerHTML !== safeHtml) {
         editorRef.current.innerHTML = safeHtml;
       }
     }
-  }, [activeTabId]);
+  }, [activeTabId, galleryMode]);
 
   // Persist bundle to localStorage + GASBridge (debounced to avoid blocking every keystroke)
   const persistBundle = useCallback(
@@ -824,7 +833,37 @@ export default function DocsApp({
     setShowTemplateModal(false);
     setOpenMenu(null);
     await loadDocumentById(created.id, created.name);
+    setGalleryMode('editor');
     toast(`Novo documento "${docName}" criado no Drive`);
+  };
+
+  const handleCreateDocFromTemplate = async (tpl: WorkspaceTemplateOption) => {
+    const templateHtml =
+      tpl.id === 'meeting-notes'
+        ? `<h1>Ata de Reunião</h1><p><strong>Data:</strong> ${new Date().toLocaleDateString('pt-BR')}</p><p><strong>Participantes:</strong> </p><h2>Pauta</h2><ul><li>Tópico 1</li><li>Tópico 2</li></ul><h2>Próximos passos</h2><ul><li>Ação / Responsável / Prazo</li></ul>`
+        : tpl.id === 'proposal'
+        ? `<h1>Proposta Comercial</h1><p><strong>Cliente:</strong> </p><h2>Escopo</h2><p>Descrição dos entregáveis e objetivos.</p><h2>Cronograma e Investimento</h2><p>Prazo estimado e condições.</p>`
+        : `<h1>Relatório de Projeto</h1><p><strong>Resumo executivo:</strong> </p><h2>Métricas e Progresso</h2><ul><li>Marco 1 — Concluído</li><li>Marco 2 — Em andamento</li></ul><h2>Riscos e bloqueios</h2><p>Sem impeditivos críticos.</p>`;
+    const created = await bridge.createDriveDocument('doc', tpl.title);
+    const newBundle: PersistedDocBundle = {
+      tabs: [{ id: 'tab-main', title: 'Documento', icon: '📄', html: templateHtml }],
+      comments: [],
+      versions: [
+        {
+          id: `v_${Date.now()}`,
+          name: `Modelo — ${tpl.title}`,
+          createdAt: 'Agora mesmo',
+          author: selfName,
+          html: templateHtml,
+        },
+      ],
+      pageSetup: { ...DEFAULT_PAGE_SETUP },
+      showLiveWordCount: true,
+    };
+    localStorage.setItem(`workspace_docs_bundle_v2_${created.id}`, JSON.stringify(newBundle));
+    await loadDocumentById(created.id, created.name);
+    setGalleryMode('editor');
+    toast(`Documento "${tpl.title}" criado`);
   };
 
   // Duplicate Current Document
@@ -1395,6 +1434,34 @@ export default function DocsApp({
     { label: 'Fazer download como Markdown (.md)', run: () => handleDownloadDocument('md') },
   ];
 
+  if (galleryMode === 'gallery') {
+    return (
+      <WorkspaceFileGallery
+        appType="doc"
+        items={driveDocs}
+        onOpenItem={(item) => {
+          void loadDocumentById(item.id, item.name);
+          setGalleryMode('editor');
+        }}
+        onCreateBlank={handleCreateNewDocument}
+        onCreateFromTemplate={handleCreateDocFromTemplate}
+        onDeleteItem={async (item) => {
+          const ok = await bridge.trashDriveItem(item.id);
+          if (ok) {
+            setDriveDocs((prev) => prev.filter((d) => d.id !== item.id));
+            toast(`"${item.name}" movido para a lixeira`);
+          }
+        }}
+        onRefreshItems={async () => {
+          const items = await bridge.getAllDriveItems();
+          setDriveDocs(items.filter((i: EnrichedDriveItem) => i.type === 'doc' && !i.trashed));
+        }}
+        onClose={onClose}
+        isDarkMode={isDarkMode}
+      />
+    );
+  }
+
   return (
     <div
       data-testid="docs-app"
@@ -1424,13 +1491,13 @@ export default function DocsApp({
             <button
               type="button"
               data-testid="docs-gallery-btn"
-              aria-label="Documentos do Google Drive"
+              aria-label="Voltar para a galeria do Google Docs"
               onClick={(e) => {
                 e.stopPropagation();
-                setShowTemplateModal(true);
+                setGalleryMode('gallery');
               }}
               className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-blue-500/10 border border-blue-500/25 flex items-center justify-center shrink-0 hover:scale-105 transition-transform"
-              title="Documentos do Google Drive"
+              title="Voltar para a galeria"
             >
               <GoogleIcons.Docs className="w-5 h-5" />
             </button>
@@ -1481,24 +1548,6 @@ export default function DocsApp({
                   </span>
                 );
               })()}
-
-              {/* Document Switcher Dropdown for Drive Docs (desktop/tablet) */}
-              <select
-                data-testid="docs-switcher-select"
-                aria-label="Alternar documento do Google Drive"
-                value={activeDocId}
-                onChange={(e) => loadDocumentById(e.target.value)}
-                className={`hidden md:block text-[11px] px-2 py-0.5 rounded-lg border max-w-[180px] truncate ${
-                  isDarkMode ? 'bg-[#252934] border-white/10 text-white/80' : 'bg-white border-black/10 text-gray-700'
-                } outline-none cursor-pointer`}
-                title="Alternar documento do Google Drive"
-              >
-                {driveDocs.map((d) => (
-                  <option key={d.id} value={d.id}>
-                    📄 {d.name}
-                  </option>
-                ))}
-              </select>
 
               <span className={`hidden lg:inline-flex text-[11px] ${textMuted} items-center gap-1 ml-1 shrink-0`}>
                 {saveState === 'saving' ? (

@@ -12,6 +12,7 @@ import { GoogleIcons } from '../GoogleIcons';
 import { bridge, Permission } from '../../utils/GASBridge';
 import type { EnrichedDriveItem } from '../../utils/driveLogic';
 import { formatShortAccountTag, pickAccountColor } from '../../utils/accountsStore';
+import WorkspaceFileGallery, { type WorkspaceTemplateOption } from './WorkspaceFileGallery';
 import { encodeBase64Utf8, escapeHtml, sanitizeSafeUrl } from '../../utils/sanitize';
 import { fastClone } from '../../utils/perfUtils';
 import {
@@ -244,6 +245,10 @@ export default function SheetsApp({
   const selfEmail = data?.user?.email || '';
   const initialFileId = data?.id || 'sheet_local_new';
   const initialFileName = data?.name || 'Planilha sem título';
+  const hasInitialFileTarget = Boolean(data?.id || (data?.activeFile as { id?: string } | undefined)?.id);
+  const [galleryMode, setGalleryMode] = useState<'gallery' | 'editor'>(
+    hasInitialFileTarget ? 'editor' : 'gallery'
+  );
 
   const [doc, setDoc] = useState<SpreadsheetDocument>(() => {
     try {
@@ -380,7 +385,9 @@ export default function SheetsApp({
   }, [loadDriveSheets]);
 
   useEffect(() => {
-    if (!data?.id || data.id === doc.id) return;
+    if (!data?.id) return;
+    setGalleryMode('editor');
+    if (data.id === doc.id) return;
     let cancelled = false;
     if (saveTimerRef.current) {
       clearTimeout(saveTimerRef.current);
@@ -1288,7 +1295,57 @@ export default function SheetsApp({
     await loadDriveSheets();
     setShowTemplatesModal(false);
     setOpenMenu(null);
+    setGalleryMode('editor');
     notify(`Planilha "${createdDriveItem.name}" criada e salva no Google Drive.`);
+  };
+
+  const handleCreateSheetFromTemplate = async (tpl: WorkspaceTemplateOption) => {
+    const createdDriveItem = await bridge.createDriveDocument('sheet', tpl.title);
+    const newSpreadsheet = createBlankSpreadsheet(createdDriveItem.id, createdDriveItem.name);
+    const starterCells: Record<string, SheetCell> =
+      tpl.id === 'monthly-budget'
+        ? {
+            A1: { raw: 'Categoria', style: { bold: true } },
+            B1: { raw: 'Previsto', style: { bold: true } },
+            C1: { raw: 'Realizado', style: { bold: true } },
+            A2: { raw: 'Receita' },
+            B2: { raw: '15000' },
+            C2: { raw: '15200' },
+            A3: { raw: 'Operacional' },
+            B3: { raw: '4200' },
+            C3: { raw: '3980' },
+          }
+        : tpl.id === 'kpi-tracker'
+        ? {
+            A1: { raw: 'Indicador', style: { bold: true } },
+            B1: { raw: 'Meta', style: { bold: true } },
+            C1: { raw: 'Atual', style: { bold: true } },
+            A2: { raw: 'Conversão' },
+            B2: { raw: '12%' },
+            C2: { raw: '13.4%' },
+          }
+        : {
+            A1: { raw: 'Etapa', style: { bold: true } },
+            B1: { raw: 'Responsável', style: { bold: true } },
+            C1: { raw: 'Status', style: { bold: true } },
+            A2: { raw: 'Planejamento' },
+            B2: { raw: selfName },
+            C2: { raw: 'Em andamento' },
+          };
+    newSpreadsheet.sheets[0].cells = starterCells;
+    localStorage.setItem(`workspace_sheet_doc_v2_${createdDriveItem.id}`, JSON.stringify(newSpreadsheet));
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    setUndoStack([]);
+    setRedoStack([]);
+    setEditingCellId(null);
+    setDoc(newSpreadsheet);
+    setActiveSheetId(newSpreadsheet.sheets[0].id);
+    await loadDriveSheets();
+    setGalleryMode('editor');
+    notify(`Planilha "${tpl.title}" criada`);
   };
 
   const handleAddSheetTab = () => {
@@ -1615,6 +1672,31 @@ export default function SheetsApp({
 
   const activeCellStyle = activeSheet.cells[activeCellId]?.style || {};
 
+  if (galleryMode === 'gallery') {
+    return (
+      <WorkspaceFileGallery
+        appType="sheet"
+        items={driveSheets}
+        onOpenItem={(item) => {
+          void handleSwitchSpreadsheet(item);
+          setGalleryMode('editor');
+        }}
+        onCreateBlank={handleCreateNewSpreadsheet}
+        onCreateFromTemplate={handleCreateSheetFromTemplate}
+        onDeleteItem={async (item) => {
+          const ok = await bridge.trashDriveItem(item.id);
+          if (ok) {
+            setDriveSheets((prev) => prev.filter((s) => s.id !== item.id));
+            notify(`"${item.name}" movido para a lixeira`);
+          }
+        }}
+        onRefreshItems={loadDriveSheets}
+        onClose={onClose}
+        isDarkMode={isDarkMode}
+      />
+    );
+  }
+
   return (
     <div
       className={`relative flex flex-col h-full w-full select-none overflow-hidden ${
@@ -1639,9 +1721,16 @@ export default function SheetsApp({
         {/* ROW 1: Icon + Title + Star + Drive Switcher + Right Actions */}
         <div className="flex items-center justify-between gap-2 min-w-0">
           <div className="flex items-center gap-2 min-w-0 flex-1">
-            <div className="w-8 h-8 rounded-lg flex items-center justify-center shrink-0">
+            <button
+              type="button"
+              data-testid="sheets-gallery-btn"
+              onClick={() => setGalleryMode('gallery')}
+              title="Voltar para a galeria"
+              aria-label="Voltar para a galeria do Google Planilhas"
+              className="w-8 h-8 rounded-lg flex items-center justify-center shrink-0 hover:scale-105 transition-transform"
+            >
               <GoogleIcons.Sheets className="w-7 h-7" />
-            </div>
+            </button>
 
             <div className="flex items-center gap-1 min-w-0 flex-1">
               <input
@@ -1692,27 +1781,6 @@ export default function SheetsApp({
                   </span>
                 );
               })()}
-
-              <select
-                value={doc.id}
-                onChange={(e) => {
-                  const target = driveSheets.find((d) => d.id === e.target.value);
-                  if (target) handleSwitchSpreadsheet(target);
-                }}
-                className={`hidden md:block text-xs rounded-md px-2 py-1 border outline-none cursor-pointer max-w-[170px] truncate shrink-0 ${
-                  isDarkMode
-                    ? 'bg-[#28292E] border-white/10 text-white/80'
-                    : 'bg-white border-gray-200 text-gray-700'
-                }`}
-                title="Alternar planilha do Google Drive"
-                aria-label="Alternar planilha do Google Drive"
-              >
-                {driveSheets.map((item) => (
-                  <option key={item.id} value={item.id}>
-                    {item.name}
-                  </option>
-                ))}
-              </select>
 
               <span
                 className={`hidden xl:inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full whitespace-nowrap shrink-0 ${

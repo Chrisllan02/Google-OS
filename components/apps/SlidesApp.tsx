@@ -56,6 +56,7 @@ import { GoogleIcons } from '../GoogleIcons';
 import { decodeBase64Utf8, encodeBase64Utf8 } from '../../utils/sanitize';
 import { bridge, Permission } from '../../utils/GASBridge';
 import { formatShortAccountTag, pickAccountColor } from '../../utils/accountsStore';
+import WorkspaceFileGallery, { type WorkspaceTemplateOption } from './WorkspaceFileGallery';
 import {
   SlideDeckBundle,
   SlidePage,
@@ -213,6 +214,10 @@ export default function SlidesApp({
 }: SlidesAppProps) {
   const initialId = data?.id || 'slide_local_new';
   const initialTitle = data?.name || 'Apresentação sem título';
+  const hasInitialFileTarget = Boolean(data?.id || (data?.activeFile as { id?: string } | undefined)?.id);
+  const [galleryMode, setGalleryMode] = useState<'gallery' | 'editor'>(
+    hasInitialFileTarget ? 'editor' : 'gallery'
+  );
 
   const [driveDecks, setDriveDecks] = useState<EnrichedDriveItem[]>([]);
   const [activeDeckId, setActiveDeckId] = useState<string>(initialId);
@@ -337,6 +342,9 @@ export default function SlidesApp({
 
   // Sync incoming Drive payload if another deck is opened while Slides is mounted
   useEffect(() => {
+    if (data?.id) {
+      setGalleryMode('editor');
+    }
     if (data?.id && data.id !== activeDeckId) {
       if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
       setActiveDeckId(data.id);
@@ -599,7 +607,41 @@ export default function SlidesApp({
   // Keyboard shortcuts (Editor & Presentation mode)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (isPresenting) {
+      if (galleryMode === 'gallery') {
+    return (
+      <WorkspaceFileGallery
+        appType="slide"
+        items={driveDecks}
+        onOpenItem={(item) => {
+          setActiveDeckId(item.id);
+          setTitle(item.name);
+          setActiveSlideIdx(0);
+          setUndoStack([]);
+          setRedoStack([]);
+          setSelectedElementId(null);
+          setEditingElementId(null);
+          setGalleryMode('editor');
+        }}
+        onCreateBlank={handleCreateBlankDeck}
+        onCreateFromTemplate={handleCreateDeckFromTemplate}
+        onDeleteItem={async (item) => {
+          const ok = await bridge.trashDriveItem(item.id);
+          if (ok) {
+            setDriveDecks((prev) => prev.filter((d) => d.id !== item.id));
+            toast(`"${item.name}" movido para a lixeira`);
+          }
+        }}
+        onRefreshItems={async () => {
+          const items = await bridge.getAllDriveItems();
+          setDriveDecks(items.filter((i) => i.type === 'slide' && !i.trashed));
+        }}
+        onClose={onClose}
+        isDarkMode={isDarkMode}
+      />
+    );
+  }
+
+  if (isPresenting) {
         if (e.key === 'Escape') {
           setIsPresenting(false);
           setLaserActive(false);
@@ -1005,7 +1047,30 @@ export default function SlidesApp({
     setActiveSlideIdx(0);
     setUndoStack([]);
     setRedoStack([]);
+    setGalleryMode('editor');
     toast(`Apresentação "${newItem.name}" criada`);
+  };
+
+  const handleCreateDeckFromTemplate = async (tpl: WorkspaceTemplateOption) => {
+    const newItem = await bridge.createDriveDocument('slide', tpl.title);
+    const createdBundle = createBlankDeck(tpl.title);
+    if (createdBundle.slides[0]?.elements?.[0]) {
+      createdBundle.slides[0].elements[0].content = tpl.title;
+    }
+    if (createdBundle.slides[0]?.elements?.[1]) {
+      createdBundle.slides[0].elements[1].content = tpl.subtitle;
+    }
+    const encoded = encodeBase64Utf8(JSON.stringify(createdBundle));
+    await bridge.saveFileContent(newItem.id, encoded);
+    setDriveDecks((prev) => [newItem, ...prev]);
+    setActiveDeckId(newItem.id);
+    setTitle(newItem.name);
+    setBundle(createdBundle);
+    setActiveSlideIdx(0);
+    setUndoStack([]);
+    setRedoStack([]);
+    setGalleryMode('editor');
+    toast(`Apresentação "${tpl.title}" criada`);
   };
 
   const handleOpenShareModal = async () => {
@@ -1200,6 +1265,40 @@ export default function SlidesApp({
   };
 
   // FULL-SCREEN PRESENTATION MODE
+  if (galleryMode === 'gallery') {
+    return (
+      <WorkspaceFileGallery
+        appType="slide"
+        items={driveDecks}
+        onOpenItem={(item) => {
+          setActiveDeckId(item.id);
+          setTitle(item.name);
+          setActiveSlideIdx(0);
+          setUndoStack([]);
+          setRedoStack([]);
+          setSelectedElementId(null);
+          setEditingElementId(null);
+          setGalleryMode('editor');
+        }}
+        onCreateBlank={handleCreateBlankDeck}
+        onCreateFromTemplate={handleCreateDeckFromTemplate}
+        onDeleteItem={async (item) => {
+          const ok = await bridge.trashDriveItem(item.id);
+          if (ok) {
+            setDriveDecks((prev) => prev.filter((d) => d.id !== item.id));
+            toast(`"${item.name}" movido para a lixeira`);
+          }
+        }}
+        onRefreshItems={async () => {
+          const items = await bridge.getAllDriveItems();
+          setDriveDecks(items.filter((i) => i.type === 'slide' && !i.trashed));
+        }}
+        onClose={onClose}
+        isDarkMode={isDarkMode}
+      />
+    );
+  }
+
   if (isPresenting) {
     const safeStep = Math.min(presentStepIdx, Math.max(0, presentableIndices.length - 1));
     const currentSlideNumber = presentableIndices[safeStep] ?? 0;
@@ -1352,7 +1451,16 @@ export default function SlidesApp({
         {/* Row 1: Brand + Title + Actions */}
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 sm:gap-2.5 min-w-0 flex-1">
-            <GoogleIcons.Slides className="w-7 h-7 sm:w-8 sm:h-8 shrink-0" />
+            <button
+              type="button"
+              data-testid="slides-gallery-btn"
+              onClick={() => setGalleryMode('gallery')}
+              title="Voltar para a galeria"
+              aria-label="Voltar para a galeria do Google Apresentações"
+              className="w-8 h-8 rounded-lg flex items-center justify-center shrink-0 hover:scale-105 transition-transform"
+            >
+              <GoogleIcons.Slides className="w-7 h-7 sm:w-8 sm:h-8 shrink-0" />
+            </button>
             <input
               type="text"
               aria-label="Título da apresentação"
