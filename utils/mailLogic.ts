@@ -1,4 +1,5 @@
 import type { AccountProviderId } from './accountsStore';
+import { escapeHtml, sanitizeHtml } from './sanitize';
 
 export type MailFolderId =
   | 'inbox'
@@ -90,6 +91,8 @@ export interface EmailItem {
   queuedForSend?: boolean;
   localPendingSync?: boolean;
   clientQueueId?: string;
+  listUnsubscribeUrl?: string;
+  listUnsubscribeMailto?: string;
 }
 
 export interface MailFilterCriteria {
@@ -2424,6 +2427,151 @@ export function createDemoMailBundle(nowMs = Date.now()): { emails: EmailItem[];
   ];
 
   return { emails: deduplicateAndGroupEmailsByThread(emails, nowMs), labels };
+}
+
+export function extractPlainTextFromHtml(html: string): string {
+  if (!html) return '';
+  let text = String(html)
+    .replace(/<(style|script)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|li|tr|h[1-6]|blockquote)>/gi, '\n')
+    .replace(/<li\b[^>]*>/gi, '- ')
+    .replace(/<[^>]+>/g, '');
+
+  text = text
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&#(\d+);/g, (_m, dec) => {
+      const code = Number(dec);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
+    });
+
+  return text
+    .replace(/\r\n?/g, '\n')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+export interface ParsedListUnsubscribe {
+  url?: string;
+  mailto?: string;
+}
+
+export function parseListUnsubscribeHeader(headerValue?: string | null): ParsedListUnsubscribe | null {
+  const raw = (headerValue || '').trim();
+  if (!raw) return null;
+
+  const bracketMatches = Array.from(raw.matchAll(/<([^>]+)>/g)).map((m) => m[1].trim());
+  const candidates =
+    bracketMatches.length > 0
+      ? bracketMatches
+      : raw
+          .split(',')
+          .map((part) => part.trim())
+          .filter(Boolean);
+
+  let url: string | undefined;
+  let mailto: string | undefined;
+
+  for (const candidate of candidates) {
+    if (!candidate || /[\r\n]/.test(candidate)) continue;
+    if (!url && /^https:\/\//i.test(candidate)) {
+      try {
+        const parsed = new URL(candidate);
+        if (parsed.protocol === 'https:' && parsed.hostname) {
+          url = parsed.toString();
+        }
+      } catch {
+        // Ignore malformed URL
+      }
+      continue;
+    }
+    if (!mailto && /^mailto:/i.test(candidate)) {
+      const withoutScheme = candidate.slice(7);
+      const qIdx = withoutScheme.indexOf('?');
+      const addr = (qIdx >= 0 ? withoutScheme.slice(0, qIdx) : withoutScheme).trim();
+      const queryPart = qIdx >= 0 ? withoutScheme.slice(qIdx + 1).trim() : '';
+      if (/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(addr)) {
+        let safeQuery = '';
+        if (queryPart) {
+          const params = new URLSearchParams(queryPart);
+          const subj = params.get('subject');
+          if (subj) {
+            safeQuery = `?subject=${encodeURIComponent(subj.replace(/[\r\n]/g, ' ').slice(0, 140))}`;
+          }
+        }
+        mailto = `mailto:${addr}${safeQuery}`;
+      }
+    }
+  }
+
+  if (!url && !mailto) return null;
+  return { ...(url ? { url } : {}), ...(mailto ? { mailto } : {}) };
+}
+
+export function formatSignatureBlockHtml(rawSignature?: string | null): string {
+  const trimmed = (rawSignature || '').trim();
+  if (!trimmed) return '';
+  const innerHtml = /<[a-z][\s\S]*>/i.test(trimmed)
+    ? sanitizeHtml(trimmed).trim()
+    : escapeHtml(trimmed).replace(/\r\n?/g, '\n').replace(/\n/g, '<br/>');
+  if (!innerHtml) return '';
+  return `<div data-gmail-signature="true" class="text-xs opacity-70 border-t border-gray-300/20 pt-2 mt-4">${innerHtml}</div>`;
+}
+
+function stripTrailingBreaksAndWhitespace(html: string): string {
+  return html.replace(/(?:<br\s*\/?>|\s|<div>\s*<br\s*\/?>\s*<\/div>)+$/gi, '').trimEnd();
+}
+
+export function swapComposerSignatureHtml(currentHtml: string, nextRawSignature?: string | null): string {
+  let body = String(currentHtml || '');
+  const openRe = /<div\b[^>]*\bdata-gmail-signature=["']true["'][^>]*>/i;
+
+  let safety = 0;
+  while (safety < 10) {
+    safety += 1;
+    const openMatch = openRe.exec(body);
+    if (!openMatch || openMatch.index === undefined) break;
+
+    const startIdx = openMatch.index;
+    let cursor = startIdx + openMatch[0].length;
+    let depth = 1;
+    const tagRe = /<\/?div\b[^>]*>/gi;
+    tagRe.lastIndex = cursor;
+
+    let endIdx = body.length;
+    let tagMatch: RegExpExecArray | null;
+    while ((tagMatch = tagRe.exec(body)) !== null) {
+      if (tagMatch[0].startsWith('</')) {
+        depth -= 1;
+        if (depth === 0) {
+          endIdx = tagMatch.index + tagMatch[0].length;
+          break;
+        }
+      } else {
+        depth += 1;
+      }
+    }
+
+    const before = body.slice(0, startIdx);
+    const after = body.slice(endIdx);
+    body = `${stripTrailingBreaksAndWhitespace(before)}${after ? after : ''}`;
+  }
+
+  const nextBlock = formatSignatureBlockHtml(nextRawSignature);
+  if (!nextBlock) {
+    return stripTrailingBreaksAndWhitespace(body);
+  }
+  const cleanBody = stripTrailingBreaksAndWhitespace(body);
+  if (!cleanBody) {
+    return `<br/><br/>${nextBlock}`;
+  }
+  return `${cleanBody}<br/><br/>${nextBlock}`;
 }
 
 

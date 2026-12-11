@@ -1499,6 +1499,37 @@ test('fetchChatSpacesRemote passes failing token on 401 and distinguishes corpor
   }
 });
 
+test('buildRfc2822Base64UrlEmail includes From alias, multipart/alternative plain+HTML, and parses List-Unsubscribe safely', () => {
+  const encoded = buildRfc2822Base64UrlEmail({
+    from: 'alias@empresa.com',
+    to: 'destino@cliente.com',
+    subject: 'Boletim Mensal',
+    body: '<p>Resumo <strong>importante</strong><br/>Linha 2</p>',
+  });
+  const decoded = decodeBase64UrlUtf8(encoded);
+  assert.ok(decoded.includes('From: alias@empresa.com'));
+  assert.ok(decoded.includes('Content-Type: multipart/alternative;'));
+  assert.ok(decoded.includes('Content-Type: text/plain; charset=UTF-8'));
+  assert.ok(decoded.includes('Resumo importante\r\nLinha 2') || decoded.includes('Resumo importante\nLinha 2'));
+  assert.ok(decoded.includes('Content-Type: text/html; charset=UTF-8'));
+  assert.ok(decoded.includes('<p>Resumo <strong>importante</strong><br/>Linha 2</p>'));
+
+  const parsed = parseGmailMessageToEmailItem({
+    id: 'msg-unsub',
+    threadId: 'thr-unsub',
+    labelIds: ['INBOX'],
+    payload: {
+      headers: [
+        { name: 'From', value: '"Newsletter" <news@portal.com>' },
+        { name: 'Subject', value: 'Novidades' },
+        { name: 'List-Unsubscribe', value: '<mailto:sair@portal.com?subject=Sair>, <https://portal.com/unsub?u=1>' },
+      ],
+    },
+  });
+  assert.equal(parsed.listUnsubscribeUrl, 'https://portal.com/unsub?u=1');
+  assert.equal(parsed.listUnsubscribeMailto, 'mailto:sair@portal.com?subject=Sair');
+});
+
 
 
 

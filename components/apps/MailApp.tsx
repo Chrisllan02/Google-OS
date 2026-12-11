@@ -11,7 +11,7 @@ import {
   Download, Sparkles, Archive, Reply, Forward,
   LayoutTemplate, Video,
   Bookmark, RotateCcw,
-  Minimize2, Maximize2, Printer,
+  Minimize2, Maximize2, Printer, Pencil,
   Smile, RemoveFormatting, RefreshCw,
   Loader2, MailOpen, Wand2, Globe, Lock, ShieldAlert, ReplyAll,
   Pin, VolumeX, Keyboard, Link as LinkIcon, ExternalLink,
@@ -38,6 +38,7 @@ import {
   pickAccountColor,
 } from '../../utils/accountsStore';
 import { askGemini } from '../../utils/gemini';
+import type { GmailSendAsAlias } from '../../utils/googleWorkspaceApi';
 import { sanitizeHtml, escapeHtml } from '../../utils/sanitize';
 import { buildOfficialMeetUrl, formatLocalDateInput, generateMeetingCode } from '../../utils/meetLogic';
 import { getCalendarEventKey } from '../../utils/calendarLogic';
@@ -68,6 +69,7 @@ import {
   formatGmailSyncPauseLabel,
   resolveEmailTimestampMs,
   sanitizeSidebarLabels,
+  swapComposerSignatureHtml,
 } from '../../utils/mailLogic';
 const TasksApp = lazy(() => import('./TasksApp'));
 const KeepApp = lazy(() => import('./KeepApp'));
@@ -258,7 +260,7 @@ export default function MailApp({
     const defaults = {
       signature: data?.user?.name ? `Atenciosamente,\n${data.user.name}` : '',
       vacationResponder: false,
-      vacationSubject: 'Ausência Temporária — Retorno em breve',
+      vacationSubject: 'Ausência Temporária: retorno em breve',
       vacationMessage: 'Olá! Estou em foco executivo no momento e responderei sua mensagem assim que possível.',
       density: 'default' as 'default' | 'comfortable' | 'compact',
       undoSendSeconds: 8,
@@ -318,7 +320,16 @@ export default function MailApp({
   const [showAccountMenu, setShowAccountMenu] = useState(false);
   const [isAddingAccount, setIsAddingAccount] = useState(false);
   const [composeAccountId, setComposeAccountId] = useState<string>('');
+  const [composeFromAlias, setComposeFromAlias] = useState<string>('');
   const [composeAccountLocked, setComposeAccountLocked] = useState<boolean>(false);
+  const [sendAsByAccount, setSendAsByAccount] = useState<Record<string, GmailSendAsAlias[]>>({});
+  const [settingsAccountId, setSettingsAccountId] = useState<string>('');
+  const [settingsAliasEmail, setSettingsAliasEmail] = useState<string>('');
+  const [settingsSignatureDraft, setSettingsSignatureDraft] = useState<string>('');
+  const [loadingMoreEmails, setLoadingMoreEmails] = useState<boolean>(false);
+  const [editingLabelId, setEditingLabelId] = useState<string | null>(null);
+  const [editingLabelName, setEditingLabelName] = useState<string>('');
+  const [editingLabelColor, setEditingLabelColor] = useState<string>('text-blue-400');
   const accountMenuRef = useRef<HTMLDivElement>(null);
   const emlInputRef = useRef<HTMLInputElement>(null);
   const [syncMeta, setSyncMeta] = useState<GmailSyncMeta>(() => bridge.getGmailSyncMeta('all'));
@@ -426,6 +437,7 @@ export default function MailApp({
     inReplyTo?: string;
     references?: string;
     accountId?: string;
+    fromAlias?: string;
     accountLocked: boolean;
     actingEmailLabel: string;
   };
@@ -604,6 +616,32 @@ export default function MailApp({
     if (accounts[0]) return accounts[0].id;
     return connectedAccountEmail ? normalizeAccountId(connectedAccountEmail) : '';
   };
+
+  const getSendAsAliasesForAccount = (accountId?: string): GmailSendAsAlias[] => {
+    const norm = normalizeAccountId(accountId || '');
+    if (!norm) return [];
+    return sendAsByAccount[norm] || [];
+  };
+
+  const resolveDefaultAliasForAccount = (accountId?: string): string => {
+    const aliases = getSendAsAliasesForAccount(accountId);
+    const chosen = aliases.find((a) => a.isDefault) || aliases.find((a) => a.isPrimary) || aliases[0];
+    return chosen?.sendAsEmail || '';
+  };
+
+  const resolveAccountSignature = (accountId?: string, aliasEmail?: string): string => {
+    const aliases = getSendAsAliasesForAccount(accountId);
+    const cleanAlias = (aliasEmail || '').trim().toLowerCase();
+    const matched =
+      (cleanAlias && aliases.find((a) => a.sendAsEmail.toLowerCase() === cleanAlias)) ||
+      aliases.find((a) => a.isDefault) ||
+      aliases.find((a) => a.isPrimary) ||
+      aliases[0];
+    if (matched && matched.signature.trim()) {
+      return matched.signature;
+    }
+    return mailSettings.signature || '';
+  };
   const syncPauseLabel = useMemo(
     () => formatGmailSyncPauseLabel(syncMeta.backoffUntilMs, backoffNowMs),
     [syncMeta.backoffUntilMs, backoffNowMs],
@@ -629,6 +667,7 @@ export default function MailApp({
       }
       setAccounts(bridge.getConnectedAccounts({ capability: 'mail' }));
       setSyncMeta(bridge.getGmailSyncMeta(selectedAccountRef.current));
+      bridge.getMailSendAsAccounts().then(setSendAsByAccount).catch(() => undefined);
       toast(
         loginHint
           ? `Conta ${account.email} reconectada e sincronizada!`
@@ -755,12 +794,17 @@ export default function MailApp({
   useEffect(() => {
     let mounted = true;
     const init = async () => {
-      const [loadedEmails, loadedLabels] = await Promise.all([bridge.getEmails(), bridge.getLabels()]);
+      const [loadedEmails, loadedLabels, loadedSendAs] = await Promise.all([
+        bridge.getEmails(),
+        bridge.getLabels(),
+        bridge.getMailSendAsAccounts().catch(() => ({} as Record<string, GmailSendAsAlias[]>)),
+      ]);
       if (!mounted) return;
       const deduped = deduplicateAndGroupEmailsByThread(loadedEmails);
       const cleanLabels = sanitizeSidebarLabels(loadedLabels);
       setEmails(deduped);
       setCustomLabels(cleanLabels);
+      setSendAsByAccount(loadedSendAs);
       setSyncMeta(bridge.getGmailSyncMeta());
       if (onUpdateEmails) onUpdateEmails(deduped);
 
@@ -1235,6 +1279,17 @@ export default function MailApp({
     toast('Marcador removido');
   };
 
+  const handleUpdateLabel = async () => {
+    if (!editingLabelId || !editingLabelName.trim()) return;
+    const updated = await bridge.updateLabel(editingLabelId, editingLabelName.trim(), editingLabelColor);
+    if (updated) {
+      setCustomLabels((prev) => sanitizeSidebarLabels(prev.map((l) => (l.id === updated.id ? updated : l))));
+      toast(`Marcador "${updated.name}" atualizado.`);
+    }
+    setEditingLabelId(null);
+    setEditingLabelName('');
+  };
+
   // --- EMAIL CLICK & THREAD LOADING ---
   const handleEmailClick = async (email: EmailItem) => {
     if (email.folder === 'drafts') {
@@ -1385,17 +1440,49 @@ export default function MailApp({
     toast('Regra de filtro automático criada e aplicada!');
   };
 
-  // Load remote Gmail filters when opening settings pane
+  // Load remote Gmail settings (Send-As signatures, vacation & filters) per account in Settings pane
   useEffect(() => {
     if (activePane !== 'settings') return;
+    const effectiveSettingsAcc =
+      settingsAccountId && (accountById.has(normalizeAccountId(settingsAccountId)) || settingsAccountId === 'all')
+        ? settingsAccountId
+        : selectedAccountId !== 'all'
+        ? selectedAccountId
+        : accounts[0]?.id || '';
+    if (effectiveSettingsAcc && effectiveSettingsAcc !== settingsAccountId) {
+      setSettingsAccountId(effectiveSettingsAcc);
+    }
+
     let cancelled = false;
-    bridge.getMailAutoFilters(selectedAccountId).then((loaded) => {
-      if (!cancelled && loaded.length > 0) setAutoRules(loaded);
-    }).catch(() => undefined);
+    const targetId = effectiveSettingsAcc || undefined;
+    Promise.all([
+      bridge.getMailAutoFilters(targetId).catch(() => []),
+      bridge.getMailSendAsAccounts(targetId).catch(() => ({} as Record<string, GmailSendAsAlias[]>)),
+      bridge.getMailVacationSettings(targetId).catch(() => null),
+    ]).then(([loadedFilters, loadedSendAs, loadedVacation]) => {
+      if (cancelled) return;
+      if (loadedFilters.length > 0) setAutoRules(loadedFilters);
+      if (Object.keys(loadedSendAs).length > 0) {
+        setSendAsByAccount((prev) => ({ ...prev, ...loadedSendAs }));
+      }
+      const normAcc = normalizeAccountId(targetId || '');
+      const aliases = (normAcc ? loadedSendAs[normAcc] : undefined) || getSendAsAliasesForAccount(normAcc);
+      const defaultAlias = aliases.find((a) => a.isDefault) || aliases.find((a) => a.isPrimary) || aliases[0];
+      setSettingsAliasEmail(defaultAlias?.sendAsEmail || accountById.get(normAcc)?.email || '');
+      setSettingsSignatureDraft(defaultAlias?.signature || mailSettings.signature || '');
+      if (loadedVacation) {
+        setMailSettings((prev) => ({
+          ...prev,
+          vacationResponder: Boolean(loadedVacation.enableAutoReply),
+          vacationSubject: loadedVacation.responseSubject || prev.vacationSubject,
+          vacationMessage: loadedVacation.responseBodyPlainText || prev.vacationMessage,
+        }));
+      }
+    });
     return () => {
       cancelled = true;
     };
-  }, [activePane, selectedAccountId]);
+  }, [activePane, settingsAccountId, selectedAccountId]);
 
   // --- THREAD AI SUMMARY & TRANSLATION ---
   const handleSummarizeThread = async () => {
@@ -1635,6 +1722,7 @@ export default function MailApp({
     setComposeAttachments([]);
     setEditingDraftId(null);
     setReplyThreadMeta(null);
+    setComposeFromAlias('');
     setComposeAccountLocked(false);
     setShowLinkPopover(false);
     setConfidentialMode({ enabled: false, expires: '1 semana', smsPasscode: false });
@@ -1642,20 +1730,18 @@ export default function MailApp({
 
   const openNewComposer = () => {
     resetComposerFields();
-    setComposeAccountId(resolveDefaultComposeAccountId());
+    const defaultAccId = resolveDefaultComposeAccountId();
+    const defaultAlias = resolveDefaultAliasForAccount(defaultAccId);
+    setComposeAccountId(defaultAccId);
+    setComposeFromAlias(defaultAlias);
     setComposeAccountLocked(false);
     setActivePane('compose');
     setMobileView('detail');
     setIsComposerMinimized(false);
     setTimeout(() => {
       if (editorRef.current) {
-        const sig = mailSettings.signature
-          ? `<br/><br/><div class="text-xs opacity-70 border-t border-gray-300/20 pt-2">${escapeHtml(mailSettings.signature).replace(
-              /\n/g,
-              '<br/>'
-            )}</div>`
-          : '';
-        editorRef.current.innerHTML = sanitizeHtml(sig);
+        const sigRaw = resolveAccountSignature(defaultAccId, defaultAlias);
+        editorRef.current.innerHTML = sanitizeHtml(swapComposerSignatureHtml('', sigRaw));
       }
     }, 50);
   };
@@ -1766,6 +1852,7 @@ export default function MailApp({
         inReplyTo: payload.inReplyTo,
         references: payload.references,
         accountId: payload.accountId,
+        fromAlias: payload.fromAlias,
       }
     );
     if (!res.success || isUnmount) return;
@@ -1859,6 +1946,7 @@ export default function MailApp({
       inReplyTo: replyThreadMeta?.inReplyTo,
       references: replyThreadMeta?.references,
       accountId: targetAccId,
+      fromAlias: composeFromAlias || undefined,
       accountLocked: composeAccountLocked,
       actingEmailLabel,
     };
@@ -1902,6 +1990,7 @@ export default function MailApp({
         : null,
     );
     setComposeAccountId(pending.accountId || resolveDefaultComposeAccountId());
+    setComposeFromAlias(pending.fromAlias || '');
     setComposeAccountLocked(pending.accountLocked);
     setActivePane('compose');
     setMobileView('detail');
@@ -1957,6 +2046,7 @@ export default function MailApp({
       const saved = await bridge.saveDraft(composeTo, composeSubject, html, [], {
         cc: composeCc,
         bcc: composeBcc,
+        fromAlias: composeFromAlias || undefined,
         draftId: editingDraftId || undefined,
         threadId: replyThreadMeta?.threadId,
         accountId: targetAccId,
@@ -1980,6 +2070,7 @@ export default function MailApp({
       const saved = await bridge.saveDraft(composeTo, composeSubject, sanitizeHtml(editorRef.current?.innerHTML || ''), [], {
         cc: composeCc,
         bcc: composeBcc,
+        fromAlias: composeFromAlias || undefined,
         draftId: editingDraftId || undefined,
         threadId: replyThreadMeta?.threadId,
         accountId: targetAccId,
@@ -2025,7 +2116,9 @@ export default function MailApp({
     if (!activeEmail) return;
     setEditingDraftId(null);
     const ownerAccId = normalizeAccountId(activeEmail.accountId || activeEmail.accountEmail || '') || resolveDefaultComposeAccountId();
+    const defaultAlias = resolveDefaultAliasForAccount(ownerAccId);
     setComposeAccountId(ownerAccId);
+    setComposeFromAlias(defaultAlias);
     setComposeAccountLocked(Boolean(activeEmail.accountId || activeEmail.accountEmail));
     const ownerEmail =
       accountById.get(ownerAccId)?.email || activeEmail.accountEmail || connectedAccountEmail;
@@ -2081,7 +2174,9 @@ export default function MailApp({
     setIsComposerMinimized(false);
     setTimeout(() => {
       if (editorRef.current) {
-        editorRef.current.innerHTML = sanitizeHtml(quote);
+        const sigRaw = resolveAccountSignature(ownerAccId, defaultAlias);
+        const sigPrefix = sigRaw ? swapComposerSignatureHtml('', sigRaw) : '';
+        editorRef.current.innerHTML = sanitizeHtml(`${sigPrefix}${quote}`);
         editorRef.current.focus();
       }
     }, 60);
@@ -2092,7 +2187,9 @@ export default function MailApp({
     setEditingDraftId(null);
     setReplyThreadMeta(null);
     const ownerAccId = normalizeAccountId(activeEmail.accountId || activeEmail.accountEmail || '') || resolveDefaultComposeAccountId();
+    const defaultAlias = resolveDefaultAliasForAccount(ownerAccId);
     setComposeAccountId(ownerAccId);
+    setComposeFromAlias(defaultAlias);
     setComposeAccountLocked(false);
     setComposeTo('');
     setComposeCc('');
@@ -2141,7 +2238,9 @@ export default function MailApp({
     setIsComposerMinimized(false);
     setTimeout(() => {
       if (editorRef.current) {
-        editorRef.current.innerHTML = sanitizeHtml(quote);
+        const sigRaw = resolveAccountSignature(ownerAccId, defaultAlias);
+        const sigPrefix = sigRaw ? swapComposerSignatureHtml('', sigRaw) : '';
+        editorRef.current.innerHTML = sanitizeHtml(`${sigPrefix}${quote}`);
         editorRef.current.focus();
       }
     }, 60);
@@ -3185,36 +3284,108 @@ export default function MailApp({
               <div className={`w-[1px] h-5 mx-1 shrink-0 ${isDarkMode ? 'bg-white/10' : 'bg-gray-200'}`} />
 
               {/* Custom Labels */}
-              {customLabels.map((lbl) => (
-                <div
-                  key={lbl.id}
-                  className={`flex items-center rounded-full border transition-all whitespace-nowrap ${
-                    mailFolder === lbl.id
-                      ? 'bg-blue-500/20 text-blue-300 border-blue-500/40'
-                      : isDarkMode
-                      ? 'text-white/65 border-white/10 hover:bg-white/5'
-                      : 'text-gray-600 border-gray-200 hover:bg-gray-100'
-                  }`}
-                >
-                  <button
-                    type="button"
-                    onClick={() => setMailFolder(lbl.id)}
-                    className="flex items-center gap-1.5 pl-3 pr-1.5 py-1.5 text-xs font-medium min-h-[28px]"
+              {customLabels.map((lbl) =>
+                editingLabelId === lbl.id ? (
+                  <div
+                    key={lbl.id}
+                    className={`flex items-center gap-1 px-2 py-1 rounded-full border shrink-0 ${
+                      isDarkMode ? 'bg-black/30 border-blue-500/40' : 'bg-white border-blue-400'
+                    }`}
                   >
-                    <Tag size={12} className={lbl.colorClass} />
-                    <span>{lbl.name}</span>
-                  </button>
-                  <button
-                    type="button"
-                    aria-label={`Excluir marcador ${lbl.name}`}
-                    title={`Excluir marcador ${lbl.name}`}
-                    onClick={(e) => handleDeleteLabel(lbl.id, e)}
-                    className="pr-2 pl-0.5 py-1 opacity-50 hover:opacity-100 hover:text-rose-400 transition-opacity"
+                    <input
+                      type="text"
+                      value={editingLabelName}
+                      onChange={(e) => setEditingLabelName(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') void handleUpdateLabel();
+                        if (e.key === 'Escape') setEditingLabelId(null);
+                      }}
+                      aria-label={`Novo nome para ${lbl.name}`}
+                      className={`w-28 bg-transparent text-xs outline-none ${
+                        isDarkMode ? 'text-white' : 'text-gray-800'
+                      }`}
+                      autoFocus
+                    />
+                    {[
+                      { cls: 'text-blue-400', dot: 'bg-blue-400', label: 'Azul' },
+                      { cls: 'text-emerald-400', dot: 'bg-emerald-400', label: 'Verde' },
+                      { cls: 'text-amber-400', dot: 'bg-amber-400', label: 'Âmbar' },
+                      { cls: 'text-purple-400', dot: 'bg-purple-400', label: 'Roxo' },
+                      { cls: 'text-rose-400', dot: 'bg-rose-400', label: 'Vermelho' },
+                      { cls: 'text-cyan-400', dot: 'bg-cyan-400', label: 'Ciano' },
+                    ].map((c) => (
+                      <button
+                        key={c.cls}
+                        type="button"
+                        aria-label={`Cor ${c.label}`}
+                        onClick={() => setEditingLabelColor(c.cls)}
+                        className={`w-3 h-3 rounded-full ${c.dot} ${
+                          editingLabelColor === c.cls ? 'ring-2 ring-blue-500 scale-110' : 'opacity-60 hover:opacity-100'
+                        }`}
+                      />
+                    ))}
+                    <button
+                      type="button"
+                      aria-label="Salvar marcador"
+                      onClick={() => void handleUpdateLabel()}
+                      className="p-0.5 text-blue-500 hover:opacity-80"
+                    >
+                      <Check size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="Cancelar edição de marcador"
+                      onClick={() => setEditingLabelId(null)}
+                      className="p-0.5 opacity-55 hover:opacity-100"
+                    >
+                      <X size={12} />
+                    </button>
+                  </div>
+                ) : (
+                  <div
+                    key={lbl.id}
+                    className={`flex items-center rounded-full border transition-all whitespace-nowrap ${
+                      mailFolder === lbl.id
+                        ? 'bg-blue-500/20 text-blue-300 border-blue-500/40'
+                        : isDarkMode
+                        ? 'text-white/65 border-white/10 hover:bg-white/5'
+                        : 'text-gray-600 border-gray-200 hover:bg-gray-100'
+                    }`}
                   >
-                    <X size={11} />
-                  </button>
-                </div>
-              ))}
+                    <button
+                      type="button"
+                      onClick={() => setMailFolder(lbl.id)}
+                      className="flex items-center gap-1.5 pl-3 pr-1.5 py-1.5 text-xs font-medium min-h-[28px]"
+                    >
+                      <Tag size={12} className={lbl.colorClass} />
+                      <span>{lbl.name}</span>
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Editar marcador ${lbl.name}`}
+                      title={`Editar marcador ${lbl.name}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setEditingLabelId(lbl.id);
+                        setEditingLabelName(lbl.name);
+                        setEditingLabelColor(lbl.colorClass || 'text-blue-400');
+                      }}
+                      className="px-1 py-1 opacity-50 hover:opacity-100 hover:text-blue-400 transition-opacity"
+                    >
+                      <Pencil size={10} />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Excluir marcador ${lbl.name}`}
+                      title={`Excluir marcador ${lbl.name}`}
+                      onClick={(e) => handleDeleteLabel(lbl.id, e)}
+                      className="pr-2 pl-0.5 py-1 opacity-50 hover:opacity-100 hover:text-rose-400 transition-opacity"
+                    >
+                      <X size={11} />
+                    </button>
+                  </div>
+                ),
+              )}
 
               {isCreatingLabel ? (
                 <div className="flex items-center gap-1 shrink-0">
@@ -3777,6 +3948,42 @@ export default function MailApp({
                 );
               })}
 
+              {!isSearchingRemote &&
+                !remoteSearchResults &&
+                bridge.hasMoreGmailFolder(mailFolder, selectedAccountId) && (
+                  <div className="p-3 flex justify-center">
+                    <button
+                      type="button"
+                      data-testid="mail-load-more-btn"
+                      disabled={loadingMoreEmails}
+                      onClick={async () => {
+                        setLoadingMoreEmails(true);
+                        try {
+                          const res = await bridge.loadMoreGmailFolder(mailFolder, selectedAccountId);
+                          const deduped = deduplicateAndGroupEmailsByThread(res.emails);
+                          setEmails(deduped);
+                          if (onUpdateEmails) onUpdateEmails(deduped);
+                          toast(
+                            res.loadedCount > 0
+                              ? `${res.loadedCount} conversas antigas carregadas do Gmail.`
+                              : 'Todas as conversas desta pasta já foram carregadas.',
+                          );
+                        } finally {
+                          setLoadingMoreEmails(false);
+                        }
+                      }}
+                      className={`px-4 py-2 rounded-xl text-xs font-semibold flex items-center gap-2 border transition-colors ${
+                        isDarkMode
+                          ? 'bg-white/5 border-white/10 text-white/85 hover:bg-white/10'
+                          : 'bg-gray-50 border-gray-200 text-gray-700 hover:bg-gray-100'
+                      } disabled:opacity-50`}
+                    >
+                      {loadingMoreEmails ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
+                      <span>{loadingMoreEmails ? 'Carregando...' : 'Carregar mais do Gmail'}</span>
+                    </button>
+                  </div>
+                )}
+
               {displayedEmails.length === 0 && (
                 <div className={`flex flex-col items-center justify-center h-64 ${isDarkMode ? 'text-white/35' : 'text-gray-400'}`}>
                   <Mail size={34} className="mb-2 opacity-40" />
@@ -4196,8 +4403,52 @@ export default function MailApp({
                         </button>
                       </div>
 
-                      {/* Right Tools: Expand/Collapse, AI Summary, Translate, Print */}
+                      {/* Right Tools: Expand/Collapse, Unsubscribe, AI Summary, Translate, Print */}
                       <div className="flex items-center gap-1 flex-wrap">
+                        {(activeEmail.listUnsubscribeUrl || activeEmail.listUnsubscribeMailto) && (
+                          <button
+                            type="button"
+                            data-testid="mail-unsubscribe-btn"
+                            onClick={() => {
+                              if (activeEmail.listUnsubscribeUrl) {
+                                window.open(activeEmail.listUnsubscribeUrl, '_blank', 'noopener,noreferrer');
+                                toast('Página de cancelamento de inscrição aberta em nova aba.');
+                                return;
+                              }
+                              if (activeEmail.listUnsubscribeMailto) {
+                                const raw = activeEmail.listUnsubscribeMailto.replace(/^mailto:/i, '');
+                                const qIdx = raw.indexOf('?');
+                                const toAddr = qIdx >= 0 ? raw.slice(0, qIdx) : raw;
+                                const subjParam =
+                                  qIdx >= 0 ? new URLSearchParams(raw.slice(qIdx + 1)).get('subject') || 'Unsubscribe' : 'Unsubscribe';
+                                resetComposerFields();
+                                const ownerAccId =
+                                  normalizeAccountId(activeEmail.accountId || activeEmail.accountEmail || '') ||
+                                  resolveDefaultComposeAccountId();
+                                setComposeAccountId(ownerAccId);
+                                setComposeAccountLocked(Boolean(activeEmail.accountId || activeEmail.accountEmail));
+                                setComposeTo(toAddr);
+                                setComposeSubject(subjParam);
+                                setActivePane('compose');
+                                setMobileView('detail');
+                                setTimeout(() => {
+                                  if (editorRef.current) {
+                                    editorRef.current.innerHTML = sanitizeHtml('<p>Solicito o cancelamento da minha inscrição nesta lista.</p>');
+                                  }
+                                }, 50);
+                              }
+                            }}
+                            className={`px-2.5 py-1 rounded-lg text-xs font-medium flex items-center gap-1 min-h-[28px] border ${
+                              isDarkMode
+                                ? 'bg-amber-500/15 border-amber-500/30 text-amber-200 hover:bg-amber-500/25'
+                                : 'bg-amber-50 border-amber-200 text-amber-800 hover:bg-amber-100'
+                            }`}
+                            title="Cancelar inscrição nesta lista de e-mails"
+                          >
+                            <ExternalLink size={12} />
+                            <span>Cancelar inscrição</span>
+                          </button>
+                        )}
                         {activeThreadMessages.length > 1 && (
                           <button
                             type="button"
@@ -4350,7 +4601,7 @@ export default function MailApp({
                     >
                       <div className="flex items-center gap-2">
                         <Clock size={14} />
-                        <span>Na fila de envio offline — será enviado automaticamente assim que a conta conectar.</span>
+                        <span>Na fila de envio offline, será enviado automaticamente assim que a conta conectar.</span>
                       </div>
                     </div>
                   )}
@@ -4670,14 +4921,19 @@ export default function MailApp({
               )}
 
               <div className="space-y-1.5 mb-3">
-                {/* Sender Account Selector (strict action isolation) */}
+                {/* Sender Account & Send-As Alias Selector */}
                 {(() => {
                   const activeComposeId = composeAccountId || resolveDefaultComposeAccountId();
                   const composeAcc = activeComposeId ? accountById.get(normalizeAccountId(activeComposeId)) : undefined;
                   const composeIsConnected = composeAcc ? composeAcc.status === 'connected' : isGmailConnected;
+                  const availableAliases = getSendAsAliasesForAccount(activeComposeId);
+                  const activeAliasEmail =
+                    composeFromAlias && availableAliases.some((a) => a.sendAsEmail === composeFromAlias)
+                      ? composeFromAlias
+                      : availableAliases[0]?.sendAsEmail || '';
                   return (
                     <div className="space-y-1.5">
-                      <div className={`flex items-center border-b py-1.5 gap-2 ${isDarkMode ? 'border-white/10' : 'border-gray-200'}`}>
+                      <div className={`flex flex-wrap items-center border-b py-1.5 gap-2 ${isDarkMode ? 'border-white/10' : 'border-gray-200'}`}>
                         <span className="text-xs opacity-50 w-12 shrink-0">De</span>
                         <span
                           className="w-2.5 h-2.5 rounded-full shrink-0"
@@ -4694,7 +4950,18 @@ export default function MailApp({
                           <select
                             aria-label="Conta remetente"
                             value={activeComposeId}
-                            onChange={(e) => setComposeAccountId(e.target.value)}
+                            onChange={(e) => {
+                              const nextAccId = e.target.value;
+                              const nextAlias = resolveDefaultAliasForAccount(nextAccId);
+                              setComposeAccountId(nextAccId);
+                              setComposeFromAlias(nextAlias);
+                              if (editorRef.current) {
+                                const nextSig = resolveAccountSignature(nextAccId, nextAlias);
+                                editorRef.current.innerHTML = sanitizeHtml(
+                                  swapComposerSignatureHtml(editorRef.current.innerHTML, nextSig),
+                                );
+                              }
+                            }}
                             className={`flex-1 bg-transparent text-xs font-medium outline-none cursor-pointer ${
                               isDarkMode ? 'text-white' : 'text-gray-900'
                             }`}
@@ -4705,7 +4972,7 @@ export default function MailApp({
                                 value={acc.id}
                                 className={isDarkMode ? 'bg-[#252629] text-white' : 'bg-white text-gray-900'}
                               >
-                                {acc.email} ({acc.status === 'connected' ? 'conectada' : 'offline — fila'})
+                                {acc.email} ({acc.status === 'connected' ? 'conectada' : 'offline, fila'})
                               </option>
                             ))}
                           </select>
@@ -4713,6 +4980,37 @@ export default function MailApp({
                           <span className="flex-1 text-xs opacity-70">
                             {connectedAccountEmail || 'Modo local (salva rascunho e envia ao conectar)'}
                           </span>
+                        )}
+                        {availableAliases.length > 1 && (
+                          <select
+                            aria-label="Alias de envio"
+                            value={activeAliasEmail}
+                            onChange={(e) => {
+                              const nextAlias = e.target.value;
+                              setComposeFromAlias(nextAlias);
+                              if (editorRef.current) {
+                                const nextSig = resolveAccountSignature(activeComposeId, nextAlias);
+                                editorRef.current.innerHTML = sanitizeHtml(
+                                  swapComposerSignatureHtml(editorRef.current.innerHTML, nextSig),
+                                );
+                              }
+                            }}
+                            className={`text-[11px] px-2 py-0.5 rounded-lg border outline-none cursor-pointer ${
+                              isDarkMode
+                                ? 'bg-white/5 border-white/15 text-white/90'
+                                : 'bg-gray-50 border-gray-200 text-gray-800'
+                            }`}
+                          >
+                            {availableAliases.map((al) => (
+                              <option
+                                key={`alias_${al.sendAsEmail}`}
+                                value={al.sendAsEmail}
+                                className={isDarkMode ? 'bg-[#252629] text-white' : 'bg-white text-gray-900'}
+                              >
+                                {al.displayName ? `${al.displayName} (${al.sendAsEmail})` : al.sendAsEmail}
+                              </option>
+                            ))}
+                          </select>
                         )}
                       </div>
                       {!composeIsConnected && (
@@ -5296,11 +5594,36 @@ export default function MailApp({
           {/* 5. SETTINGS PANE */}
           {activePane === 'settings' && (
             <div className="flex-1 p-6 overflow-y-auto custom-scrollbar space-y-5">
-              <div>
-                <h3 className="text-base font-bold">Configurações Rápidas do Gmail</h3>
-                <p className="text-xs opacity-55">
-                  Personalize densidade, assinatura automática, tempo de desfazer envio e resposta de férias.
-                </p>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-base font-bold">Configurações Rápidas do Gmail</h3>
+                  <p className="text-xs opacity-55">
+                    Personalize assinatura oficial por conta/alias, desfazer envio, resposta de férias e filtros.
+                  </p>
+                </div>
+                {accounts.length > 0 && (
+                  <div className="flex items-center gap-2">
+                    <span className="text-[11px] opacity-65">Conta configurada:</span>
+                    <select
+                      aria-label="Conta configurada no Gmail"
+                      value={settingsAccountId || accounts[0]?.id || ''}
+                      onChange={(e) => setSettingsAccountId(e.target.value)}
+                      className={`rounded-xl px-3 py-1.5 text-xs font-medium border outline-none ${
+                        isDarkMode ? 'bg-black/30 border-white/15 text-white' : 'bg-white border-gray-300 text-gray-800'
+                      }`}
+                    >
+                      {accounts.map((acc) => (
+                        <option
+                          key={`set_${acc.id}`}
+                          value={acc.id}
+                          className={isDarkMode ? 'bg-[#252629] text-white' : 'bg-white text-gray-900'}
+                        >
+                          {acc.email}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
               </div>
 
               <div className="space-y-4">
@@ -5321,11 +5644,52 @@ export default function MailApp({
                 </div>
 
                 <div className={`p-4 rounded-2xl border space-y-2 ${isDarkMode ? 'border-white/10 bg-white/[0.02]' : 'border-gray-200 bg-gray-50'}`}>
-                  <label className="text-xs font-bold block">Assinatura Automática de E-mail</label>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="text-xs font-bold block">
+                      Assinatura Automática {settingsAliasEmail ? `(${settingsAliasEmail})` : ''}
+                    </label>
+                    {(() => {
+                      const aliases = getSendAsAliasesForAccount(settingsAccountId);
+                      if (aliases.length <= 1) return null;
+                      return (
+                        <select
+                          aria-label="Alias da assinatura"
+                          value={settingsAliasEmail}
+                          onChange={(e) => {
+                            const nextEmail = e.target.value;
+                            setSettingsAliasEmail(nextEmail);
+                            const matched = aliases.find((a) => a.sendAsEmail === nextEmail);
+                            setSettingsSignatureDraft(matched?.signature ?? mailSettings.signature ?? '');
+                          }}
+                          className={`rounded-xl px-2.5 py-1 text-[11px] border outline-none ${
+                            isDarkMode ? 'bg-black/30 border-white/15 text-white' : 'bg-white border-gray-300 text-gray-800'
+                          }`}
+                        >
+                          {aliases.map((al) => (
+                            <option
+                              key={`set_alias_${al.sendAsEmail}`}
+                              value={al.sendAsEmail}
+                              className={isDarkMode ? 'bg-[#252629] text-white' : 'bg-white text-gray-900'}
+                            >
+                              {al.displayName ? `${al.displayName} (${al.sendAsEmail})` : al.sendAsEmail}
+                            </option>
+                          ))}
+                        </select>
+                      );
+                    })()}
+                  </div>
                   <textarea
                     rows={3}
-                    value={mailSettings.signature}
-                    onChange={(e) => setMailSettings({ ...mailSettings, signature: e.target.value })}
+                    value={accounts.length > 0 ? settingsSignatureDraft : mailSettings.signature}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (accounts.length > 0) {
+                        setSettingsSignatureDraft(val);
+                      } else {
+                        setMailSettings({ ...mailSettings, signature: val });
+                      }
+                    }}
+                    placeholder="Assinatura em texto simples ou HTML básico..."
                     className={`w-full rounded-xl p-2.5 text-xs border outline-none ${
                       isDarkMode ? 'bg-black/30 border-white/15 text-white' : 'bg-white border-gray-300 text-gray-800'
                     }`}
@@ -5411,7 +5775,10 @@ export default function MailApp({
                           <button
                             type="button"
                             onClick={async () => {
-                              const ok = await bridge.deleteMailAutoFilter(rule.id);
+                              const ok = await bridge.deleteMailAutoFilter(
+                                rule.id,
+                                settingsAccountId || selectedAccountId,
+                              );
                               if (ok) {
                                 setAutoRules((prev) => prev.filter((r) => r.id !== rule.id));
                                 toast('Filtro removido do Gmail.');
@@ -5430,21 +5797,46 @@ export default function MailApp({
                 <button
                   type="button"
                   onClick={async () => {
+                    const targetAcc = settingsAccountId || selectedAccountId || accounts[0]?.id || '';
+                    const nextSettings =
+                      accounts.length > 0 && settingsSignatureDraft
+                        ? { ...mailSettings, signature: settingsSignatureDraft }
+                        : mailSettings;
+                    setMailSettings(nextSettings);
                     try {
-                      localStorage.setItem('workspace_mail_settings_v1', JSON.stringify(mailSettings));
+                      localStorage.setItem('workspace_mail_settings_v1', JSON.stringify(nextSettings));
                     } catch { /* storage unavailable */ }
-                    await bridge.persistCloudPreference('workspace_mail_settings_v1', mailSettings);
-                    const ok = await bridge.saveMailVacationSettings({
-                      enableAutoReply: mailSettings.vacationResponder,
-                      responseSubject: mailSettings.vacationSubject,
-                      responseBodyPlainText: mailSettings.vacationMessage,
-                    });
-                    if (ok) {
+                    await bridge.persistCloudPreference('workspace_mail_settings_v1', nextSettings);
+
+                    let sigOk = true;
+                    if (targetAcc && settingsAliasEmail) {
+                      sigOk = await bridge.saveMailSignature(
+                        targetAcc,
+                        settingsAliasEmail,
+                        settingsSignatureDraft,
+                      );
+                      if (sigOk) {
+                        const refreshedSendAs = await bridge.getMailSendAsAccounts(targetAcc).catch(() => null);
+                        if (refreshedSendAs) {
+                          setSendAsByAccount((prev) => ({ ...prev, ...refreshedSendAs }));
+                        }
+                      }
+                    }
+
+                    const vacOk = await bridge.saveMailVacationSettings(
+                      {
+                        enableAutoReply: nextSettings.vacationResponder,
+                        responseSubject: nextSettings.vacationSubject,
+                        responseBodyPlainText: nextSettings.vacationMessage,
+                      },
+                      targetAcc || undefined,
+                    );
+                    if (vacOk && sigOk) {
                       toast('Configurações do Gmail salvas e sincronizadas!');
-                    } else if (mailSettings.vacationResponder) {
-                      toast('Configurações salvas localmente. A resposta de férias não foi sincronizada online.');
+                    } else if (nextSettings.vacationResponder || !sigOk) {
+                      toast('Configurações salvas localmente.');
                     } else {
-                      toast('Configurações salvas localmente!');
+                      toast('Configurações salvas!');
                     }
                     setActivePane('email');
                   }}

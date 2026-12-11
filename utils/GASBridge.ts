@@ -39,6 +39,7 @@ import {
 } from './googlePicker';
 import {
   batchGetGmailThreadsRemote,
+  batchModifyGmailMessagesRemote,
   copyDriveFileRemote,
   createCalendarEventRemote,
   createDriveFileRemote,
@@ -69,12 +70,15 @@ import {
   fetchDriveStorageQuotaRemote,
   fetchGmailAttachmentRemote,
   fetchGmailFiltersRemote,
+  fetchGmailFolderMessagesPagedRemote,
   fetchGmailFolderMessagesRemote,
   fetchGmailHistoryRemote,
   fetchGmailLabelsRemote,
   fetchGmailMessagesRemote,
   fetchGmailProfileRemote,
+  fetchGmailSendAsRemote,
   fetchGmailSystemLabelCountsRemote,
+  type GmailSendAsAlias,
   fetchGmailThreadAsEmailItemRemote,
   fetchGmailThreadFullEmailItemRemote,
   fetchGmailThreadRemote,
@@ -113,6 +117,8 @@ import {
   untrashGmailThreadRemote,
   updateCalendarEventRemote,
   updateDriveFileMetadataRemote,
+  updateGmailLabelRemote,
+  updateGmailSendAsSignatureRemote,
   updateGmailVacationRemote,
   updateGoogleDocRichRemote,
   updateGoogleSheetValuesRemote,
@@ -253,6 +259,7 @@ interface AccountGmailSyncState {
   lastFullSyncAt: number;
   lastCountsSyncAt: number;
   lastFolderSyncAt: Map<string, number>;
+  folderPageTokens: Map<string, string | undefined>;
   backoffAttempt: number;
   backoffUntilMs: number;
   countsRefreshInFlight: Promise<void> | null;
@@ -262,6 +269,7 @@ interface PendingOutboxEntry {
   clientQueueId: string;
   accountId: string;
   accountEmail: string;
+  fromAlias?: string;
   to: string;
   subject: string;
   body: string;
@@ -970,6 +978,7 @@ class GASBridge {
       lastFullSyncAt: 0,
       lastCountsSyncAt: 0,
       lastFolderSyncAt: new Map<string, number>(),
+      folderPageTokens: new Map<string, string | undefined>(),
       backoffAttempt: 0,
       backoffUntilMs: 0,
       countsRefreshInFlight: null,
@@ -2665,6 +2674,7 @@ class GASBridge {
       for (const entry of matchingOutbox) {
         try {
           const remoteSent = await sendGmailMessageRemote(token, {
+            from: entry.fromAlias,
             to: entry.to,
             subject: entry.subject || '(Sem assunto)',
             body: entry.body,
@@ -3007,15 +3017,23 @@ class GASBridge {
         onDiagnostics: (diag) => {
           fetchDiag = diag;
         },
+        onNextPageToken: (tok) => {
+          st.folderPageTokens.set('inbox', tok);
+        },
       });
 
       const rawExtraEmails =
         options?.activeFolder &&
         !['inbox', 'all', 'snoozed', 'scheduled'].includes(options.activeFolder)
-          ? await fetchGmailFolderMessagesRemote(token, options.activeFolder, 25, { cachedByThreadId }).catch((err) => {
-              if (isGoogleApiQuotaError(err)) throw err;
-              return [] as EmailItem[];
-            })
+          ? await fetchGmailFolderMessagesPagedRemote(token, options.activeFolder, 25, { cachedByThreadId })
+              .then((res) => {
+                st.folderPageTokens.set(options.activeFolder!, res.nextPageToken);
+                return res.emails;
+              })
+              .catch((err) => {
+                if (isGoogleApiQuotaError(err)) throw err;
+                return [] as EmailItem[];
+              })
           : ([] as EmailItem[]);
 
       const baseEmails = rawBaseEmails.map((e) => this.tagEmailWithAccount(e, norm, resolvedEmail));
@@ -3258,9 +3276,10 @@ class GASBridge {
 
       try {
         const cachedByThreadId = this.buildCachedByThreadMap(realExisting, accId);
-        const fetched = await fetchGmailFolderMessagesRemote(token, folder, 25, { cachedByThreadId });
+        const pageRes = await fetchGmailFolderMessagesPagedRemote(token, folder, 25, { cachedByThreadId });
+        st.folderPageTokens.set(folder, pageRes.nextPageToken);
         const accEmail = st.accountEmail || this.resolveAccountEmail(accId);
-        for (const item of fetched) {
+        for (const item of pageRes.emails) {
           fetchedAll.push(this.tagEmailWithAccount(item, accId, accEmail));
         }
         const now = Date.now();
@@ -3282,6 +3301,77 @@ class GASBridge {
     }
 
     return { emails: existing, meta: this.getGmailSyncMeta(selectedAccountId) };
+  }
+
+  hasMoreGmailFolder(folder: string, selectedAccountId?: string): boolean {
+    if (!folder || folder === 'snoozed' || folder === 'scheduled') return false;
+    const accountIds =
+      selectedAccountId && selectedAccountId !== 'all'
+        ? [normalizeAccountId(selectedAccountId)].filter(Boolean)
+        : getConnectedAccountIds();
+    return accountIds.some((accId) => {
+      const st = this.gmailAccountStates.get(normalizeAccountId(accId));
+      return Boolean(st?.folderPageTokens.get(folder));
+    });
+  }
+
+  async loadMoreGmailFolder(
+    folder: string,
+    selectedAccountId?: string,
+  ): Promise<{ emails: EmailItem[]; loadedCount: number; hasMore: boolean }> {
+    const existing = await this.getEmails();
+    if (!folder || folder === 'snoozed' || folder === 'scheduled') {
+      return { emails: existing, loadedCount: 0, hasMore: false };
+    }
+    const accountIds =
+      selectedAccountId && selectedAccountId !== 'all'
+        ? [normalizeAccountId(selectedAccountId)].filter(Boolean)
+        : getConnectedAccountIds();
+    const realExisting = existing.filter((e) => !e.isDemo);
+    const fetchedAll: EmailItem[] = [];
+
+    for (const accId of accountIds) {
+      const normAcc = normalizeAccountId(accId);
+      const token = getWorkspaceAccessToken(normAcc);
+      if (!token || this.isGmailInBackoff(normAcc)) continue;
+      const st = this.getOrCreateAccountState(normAcc, this.resolveAccountEmail(normAcc));
+      const pageToken = st.folderPageTokens.get(folder);
+      if (!pageToken) continue;
+
+      try {
+        const cachedByThreadId = this.buildCachedByThreadMap(realExisting, normAcc);
+        const pageRes = await fetchGmailFolderMessagesPagedRemote(token, folder, 25, {
+          pageToken,
+          cachedByThreadId,
+        });
+        st.folderPageTokens.set(folder, pageRes.nextPageToken);
+        const accEmail = st.accountEmail || this.resolveAccountEmail(normAcc);
+        for (const item of pageRes.emails) {
+          fetchedAll.push(this.tagEmailWithAccount(item, normAcc, accEmail));
+        }
+        this.clearGmailQuotaBackoff(normAcc);
+      } catch (err) {
+        if (isGoogleApiQuotaError(err)) {
+          this.recordGmailQuotaBackoff(normAcc, err);
+        }
+      }
+    }
+
+    if (fetchedAll.length > 0) {
+      const merged = this.applySnoozeMetadata(deduplicateAndGroupEmailsByThread([...realExisting, ...fetchedAll]));
+      this.writeStoreLocalOnly('workspace_emails_v2', merged);
+      return {
+        emails: merged,
+        loadedCount: fetchedAll.length,
+        hasMore: this.hasMoreGmailFolder(folder, selectedAccountId),
+      };
+    }
+
+    return {
+      emails: existing,
+      loadedCount: 0,
+      hasMore: this.hasMoreGmailFolder(folder, selectedAccountId),
+    };
   }
 
   async searchGmailRemote(query: string, selectedAccountId?: string): Promise<EmailItem[]> {
@@ -3650,6 +3740,110 @@ class GASBridge {
     );
     return true;
   }
+  async updateLabel(labelId: string, name: string, colorClass = 'text-blue-400'): Promise<MailLabel | null> {
+    const cleanName = name.trim();
+    if (!cleanName) return null;
+    const labels = await this.getLabels();
+    const target = labels.find((l) => l.id === labelId);
+    if (!target) return null;
+    let nextLabel: MailLabel = { ...target, name: cleanName, colorClass };
+    const resolved = this.resolveAccountTokenStrict(target.accountId);
+    if (resolved.token && !labelId.startsWith('label_') && !labelId.startsWith('demo_')) {
+      const remote = await updateGmailLabelRemote(resolved.token, labelId, cleanName, colorClass);
+      nextLabel = { ...nextLabel, ...remote, colorClass };
+    }
+    this.writeStore(
+      'workspace_labels_v2',
+      labels.map((l) => (l.id === labelId ? nextLabel : l)),
+    );
+    return nextLabel;
+  }
+  async getMailSendAsAccounts(accountId?: string): Promise<Record<string, GmailSendAsAlias[]>> {
+    const cached = this.readStore<Record<string, GmailSendAsAlias[]>>('workspace_mail_sendas_v1', {});
+    const mailAccounts = loadStoredAccounts({ capability: 'mail' });
+    const targetAccounts =
+      accountId && accountId !== 'all'
+        ? mailAccounts.filter((a) => normalizeAccountId(a.id) === normalizeAccountId(accountId))
+        : mailAccounts;
+    const nextMap: Record<string, GmailSendAsAlias[]> = { ...cached };
+    let updated = false;
+
+    for (const acc of targetAccounts) {
+      const normAcc = normalizeAccountId(acc.id);
+      if (!normAcc) continue;
+      const token = getWorkspaceAccessToken(normAcc);
+      if (token && acc.provider !== 'local') {
+        try {
+          const remoteAliases = await fetchGmailSendAsRemote(token);
+          if (remoteAliases.length > 0) {
+            nextMap[normAcc] = remoteAliases;
+            updated = true;
+            continue;
+          }
+        } catch {
+          // Keep cached aliases when offline or restricted
+        }
+      }
+      if (!nextMap[normAcc] && acc.email) {
+        nextMap[normAcc] = [
+          {
+            sendAsEmail: acc.email,
+            displayName: acc.name || undefined,
+            signature: '',
+            isPrimary: true,
+            isDefault: true,
+          },
+        ];
+        updated = true;
+      }
+    }
+
+    if (updated) {
+      this.writeStoreLocalOnly('workspace_mail_sendas_v1', nextMap);
+    }
+    return nextMap;
+  }
+  async saveMailSignature(
+    accountId: string,
+    sendAsEmail: string,
+    signatureHtml: string,
+  ): Promise<boolean> {
+    const normAcc = normalizeAccountId(accountId || sendAsEmail);
+    const resolved = this.resolveAccountTokenStrict(normAcc || undefined);
+    const targetEmail = (sendAsEmail || resolved.accountEmail || accountId).trim();
+    if (!targetEmail) return false;
+
+    let savedAlias: GmailSendAsAlias = {
+      sendAsEmail: targetEmail,
+      signature: signatureHtml,
+      isPrimary: true,
+      isDefault: true,
+    };
+
+    if (resolved.token) {
+      const ok = await confirmWorkspaceAction({
+        title: 'Salvar assinatura oficial no Gmail?',
+        description: `A assinatura do remetente ${targetEmail} será atualizada diretamente no Gmail.`,
+        confirmLabel: 'Salvar assinatura',
+      });
+      if (!ok) return false;
+      savedAlias = await updateGmailSendAsSignatureRemote(resolved.token, targetEmail, signatureHtml);
+    }
+
+    const cached = this.readStore<Record<string, GmailSendAsAlias[]>>('workspace_mail_sendas_v1', {});
+    const storeKey = normAcc || normalizeAccountId(targetEmail);
+    const currentList = cached[storeKey] || [];
+    const exists = currentList.some((a) => a.sendAsEmail.toLowerCase() === targetEmail.toLowerCase());
+    const nextList = exists
+      ? currentList.map((a) =>
+          a.sendAsEmail.toLowerCase() === targetEmail.toLowerCase()
+            ? { ...a, ...savedAlias, signature: signatureHtml }
+            : a,
+        )
+      : [savedAlias, ...currentList];
+    this.writeStore('workspace_mail_sendas_v1', { ...cached, [storeKey]: nextList });
+    return true;
+  }
   async getMailVacationSettings(accountId?: string): Promise<GmailVacationSettings> {
     const resolved = this.resolveAccountTokenStrict(accountId && accountId !== 'all' ? accountId : undefined);
     if (resolved.token) {
@@ -3839,7 +4033,10 @@ class GASBridge {
 
     // Group remote mutations STRICTLY by owning account so actions NEVER cross accounts!
     if (mutation.kind !== 'noop') {
-      const remoteGroups = new Map<string, { accountId: string; accountEmail: string; token: string; threadIds: Set<string> }>();
+      const remoteGroups = new Map<
+        string,
+        { accountId: string; accountEmail: string; token: string; threadIds: Set<string>; messageIds: Set<string> }
+      >();
       for (const item of matchedItems) {
         if (item.isDemo) continue;
         const itemAcc = this.resolveEmailAccountId(item);
@@ -3848,15 +4045,20 @@ class GASBridge {
         const tids = (item.threadIds && item.threadIds.length > 0 ? item.threadIds : [item.threadId || item.id]).filter(
           (tid) => this.isRemoteGoogleId(tid),
         );
-        if (tids.length === 0) continue;
+        const mids = (item.messageIds && item.messageIds.length > 0 ? item.messageIds : [item.id]).filter((mid) =>
+          this.isRemoteGoogleId(mid),
+        );
+        if (tids.length === 0 && mids.length === 0) continue;
         const groupKey = resolved.accountId || 'primary';
         const existingGroup = remoteGroups.get(groupKey) || {
           accountId: resolved.accountId,
           accountEmail: resolved.accountEmail,
           token: resolved.token,
           threadIds: new Set<string>(),
+          messageIds: new Set<string>(),
         };
         for (const tid of tids) existingGroup.threadIds.add(tid);
+        for (const mid of mids) existingGroup.messageIds.add(mid);
         remoteGroups.set(groupKey, existingGroup);
       }
 
@@ -3939,6 +4141,18 @@ class GASBridge {
 
         for (const group of remoteGroups.values()) {
           const tids = Array.from(group.threadIds);
+          if (mutation.kind === 'modify' && group.messageIds.size >= 2) {
+            try {
+              await batchModifyGmailMessagesRemote(group.token, Array.from(group.messageIds), {
+                addLabelIds: mutation.addLabelIds,
+                removeLabelIds: mutation.removeLabelIds,
+              });
+              void this.refreshGmailCountsBackground(group.accountId, group.token);
+              continue;
+            } catch {
+              // Fall back to per-thread modify below on partial/batch failure
+            }
+          }
           await mapWithConcurrency(tids, 5, async (threadId) => {
             if (mutation.kind === 'trash') {
               await trashGmailThreadRemote(group.token, threadId).catch(() =>
@@ -4126,6 +4340,7 @@ class GASBridge {
     meta?: {
       cc?: string;
       bcc?: string;
+      fromAlias?: string;
       draftId?: string;
       threadId?: string;
       inReplyTo?: string;
@@ -4152,7 +4367,7 @@ class GASBridge {
 
     const accountRecord = loadStoredAccounts().find((a) => a.id === resolved.accountId);
     const senderName = accountRecord?.name || this.cloudUser?.name || 'Você';
-    const senderEmail = resolved.accountEmail || this.cloudUser?.email || '';
+    const senderEmail = meta?.fromAlias?.trim() || resolved.accountEmail || this.cloudUser?.email || '';
     const targetAccountId = resolved.accountId || 'local';
 
     let sentId = `em_${nowMs}`;
@@ -4188,6 +4403,7 @@ class GASBridge {
         };
       }
       const remoteSent = await sendGmailMessageRemote(resolved.token, {
+        from: meta?.fromAlias?.trim() || undefined,
         to,
         subject: subject || '(Sem assunto)',
         body,
@@ -4215,6 +4431,7 @@ class GASBridge {
           clientQueueId,
           accountId: targetAccountId,
           accountEmail: senderEmail,
+          fromAlias: meta?.fromAlias?.trim() || undefined,
           to,
           subject: subject || '(Sem assunto)',
           body,
@@ -4392,7 +4609,15 @@ class GASBridge {
     subject: string,
     body: string,
     attachments: EmailAttachment[] = [],
-    meta?: { cc?: string; bcc?: string; draftId?: string; threadId?: string; accountId?: string; silentLocal?: boolean },
+    meta?: {
+      cc?: string;
+      bcc?: string;
+      fromAlias?: string;
+      draftId?: string;
+      threadId?: string;
+      accountId?: string;
+      silentLocal?: boolean;
+    },
   ): Promise<{ success: boolean; email: EmailItem; syncedRemote?: boolean }> {
     const all = await this.getEmails();
     const cleaned = meta?.draftId
@@ -4439,6 +4664,7 @@ class GASBridge {
       }
       const remote = await saveGmailDraftRemote(resolved.token, {
         draftId: meta?.draftId && this.isRemoteGoogleId(meta.draftId) ? meta.draftId : undefined,
+        from: meta?.fromAlias?.trim() || undefined,
         to,
         subject: subject || '(Sem assunto)',
         body,

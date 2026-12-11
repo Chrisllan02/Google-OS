@@ -93,6 +93,7 @@ test('clearTransientWorkspaceCache removes transient workspace keys while preser
     ['workspace_byok_google_oauth_v1', '{"enabled":true,"clientId":"123-abc.apps.googleusercontent.com"}'],
     ['workspace_byok_gemini_key_v1', 'AIzaSyTestPreservedKey123456789012345'],
     ['workspace_dock_apps_v1', '["calendar","mail"]'],
+    ['workspace_mail_sendas_v1', '{}'],
     ['workspace_tasks_v2', '[]'],
     ['workspace_emails_v2', '[]'],
     ['workspace_search_history_v1', '[]'],

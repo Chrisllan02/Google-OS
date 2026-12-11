@@ -1,9 +1,11 @@
 import {
   cleanEmailSnippet,
   deduplicateAndGroupEmailsByThread,
+  extractPlainTextFromHtml,
   formatEmailDateTime,
   formatEmailFullDateTime,
   isQuotaOrRateLimitResponse,
+  parseListUnsubscribeHeader,
   sanitizeSidebarLabels,
   type EmailAttachmentItem,
   type EmailItem,
@@ -198,6 +200,7 @@ export interface EmailMimeAttachmentInput {
 }
 
 export function buildRfc2822Base64UrlEmail(params: {
+  from?: string;
   to: string;
   subject: string;
   body: string;
@@ -212,39 +215,51 @@ export function buildRfc2822Base64UrlEmail(params: {
   const b64SubjectPadded = b64SubjectRaw + '='.repeat((4 - (b64SubjectRaw.length % 4)) % 4);
   const encodedSubject = `=?UTF-8?B?${b64SubjectPadded}?=`;
   const attachments = (params.attachments || []).filter((a) => a && a.name && a.data);
+  const htmlBody = params.body || '';
+  const plainBody = extractPlainTextFromHtml(htmlBody);
+  const suffix = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  const altBoundary = `ws_os_alt_${suffix}`;
 
-  const pushThreadingHeaders = (headers: string[]) => {
+  const pushCommonHeaders = (headers: string[]) => {
+    if (params.from?.trim()) headers.push(`From: ${sanitizeHeaderValue(params.from)}`);
+    headers.push(`To: ${sanitizeHeaderValue(params.to)}`);
+    headers.push(`Subject: ${encodedSubject}`);
+    headers.push('MIME-Version: 1.0');
+    if (params.cc?.trim()) headers.push(`Cc: ${sanitizeHeaderValue(params.cc)}`);
+    if (params.bcc?.trim()) headers.push(`Bcc: ${sanitizeHeaderValue(params.bcc)}`);
     if (params.inReplyTo?.trim()) headers.push(`In-Reply-To: ${sanitizeHeaderValue(params.inReplyTo)}`);
     if (params.references?.trim()) headers.push(`References: ${sanitizeHeaderValue(params.references)}`);
   };
 
+  const alternativeBody = [
+    `--${altBoundary}`,
+    'Content-Type: text/plain; charset=UTF-8',
+    'Content-Transfer-Encoding: 8bit',
+    '',
+    plainBody,
+    `--${altBoundary}`,
+    'Content-Type: text/html; charset=UTF-8',
+    'Content-Transfer-Encoding: 8bit',
+    '',
+    htmlBody,
+    `--${altBoundary}--`,
+  ].join('\r\n');
+
   if (attachments.length === 0) {
-    const headers: string[] = [
-      `To: ${sanitizeHeaderValue(params.to)}`,
-      `Subject: ${encodedSubject}`,
-      'MIME-Version: 1.0',
-      'Content-Type: text/html; charset=UTF-8',
-    ];
-    if (params.cc?.trim()) headers.push(`Cc: ${sanitizeHeaderValue(params.cc)}`);
-    if (params.bcc?.trim()) headers.push(`Bcc: ${sanitizeHeaderValue(params.bcc)}`);
-    pushThreadingHeaders(headers);
-    const raw = `${headers.join('\r\n')}\r\n\r\n${params.body || ''}`;
+    const headers: string[] = [];
+    pushCommonHeaders(headers);
+    headers.push(`Content-Type: multipart/alternative; boundary="${altBoundary}"`);
+    const raw = `${headers.join('\r\n')}\r\n\r\n${alternativeBody}`;
     return encodeBase64UrlUtf8(raw);
   }
 
-  const boundary = `ws_os_boundary_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-  const headers: string[] = [
-    `To: ${sanitizeHeaderValue(params.to)}`,
-    `Subject: ${encodedSubject}`,
-    'MIME-Version: 1.0',
-    `Content-Type: multipart/mixed; boundary="${boundary}"`,
-  ];
-  if (params.cc?.trim()) headers.push(`Cc: ${sanitizeHeaderValue(params.cc)}`);
-  if (params.bcc?.trim()) headers.push(`Bcc: ${sanitizeHeaderValue(params.bcc)}`);
-  pushThreadingHeaders(headers);
+  const boundary = `ws_os_boundary_${suffix}`;
+  const headers: string[] = [];
+  pushCommonHeaders(headers);
+  headers.push(`Content-Type: multipart/mixed; boundary="${boundary}"`);
 
   const parts: string[] = [
-    `--${boundary}\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n${params.body || ''}`,
+    `--${boundary}\r\nContent-Type: multipart/alternative; boundary="${altBoundary}"\r\n\r\n${alternativeBody}`,
   ];
 
   for (const att of attachments) {
@@ -528,6 +543,7 @@ export function parseGmailMessageToEmailItem(raw: RawGmailMessage): EmailItem {
   const preview = cleanEmailSnippet(raw.snippet || '', threadMessage.body || '', threadMessage.plainBody || '');
   const body = threadMessage.body || `<p>${escapeHtml(preview)}</p>`;
   const attachments = threadMessage.attachments || [];
+  const unsubscribe = parseListUnsubscribeHeader(getHeader('List-Unsubscribe'));
 
   return {
     id: raw.id,
@@ -563,6 +579,8 @@ export function parseGmailMessageToEmailItem(raw: RawGmailMessage): EmailItem {
     labels: extractCustomLabelIds(labels),
     rawLabelIds: labels,
     messages: [threadMessage],
+    ...(unsubscribe?.url ? { listUnsubscribeUrl: unsubscribe.url } : {}),
+    ...(unsubscribe?.mailto ? { listUnsubscribeMailto: unsubscribe.mailto } : {}),
   };
 }
 
@@ -630,6 +648,17 @@ export function parseGmailThreadToEmailItem(
     ? 'drafts'
     : 'archive';
 
+  let listUnsubscribeUrl: string | undefined;
+  let listUnsubscribeMailto: string | undefined;
+  for (let i = parsedItems.length - 1; i >= 0; i -= 1) {
+    if (!listUnsubscribeUrl && parsedItems[i].listUnsubscribeUrl) {
+      listUnsubscribeUrl = parsedItems[i].listUnsubscribeUrl;
+    }
+    if (!listUnsubscribeMailto && parsedItems[i].listUnsubscribeMailto) {
+      listUnsubscribeMailto = parsedItems[i].listUnsubscribeMailto;
+    }
+  }
+
   return {
     ...latest,
     id: latest.id,
@@ -655,6 +684,8 @@ export function parseGmailThreadToEmailItem(
     labels: extractCustomLabelIds(mergedRawLabels),
     rawLabelIds: mergedRawLabels,
     messages: threadMessages,
+    ...(listUnsubscribeUrl ? { listUnsubscribeUrl } : {}),
+    ...(listUnsubscribeMailto ? { listUnsubscribeMailto } : {}),
   };
 }
 
@@ -1859,7 +1890,7 @@ export function parseGmailMultipartBatchResponse<T = unknown>(
 }
 
 const GMAIL_METADATA_QUERY =
-  'format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Subject&metadataHeaders=Date&metadataHeaders=Message-ID&metadataHeaders=References&fields=id,historyId,messages(id,threadId,labelIds,snippet,internalDate,payload/headers)';
+  'format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Subject&metadataHeaders=Date&metadataHeaders=Message-ID&metadataHeaders=References&metadataHeaders=List-Unsubscribe&fields=id,historyId,messages(id,threadId,labelIds,snippet,internalDate,payload/headers)';
 const GMAIL_FULL_QUERY =
   'format=full&fields=id,historyId,messages(id,threadId,labelIds,snippet,internalDate,payload)';
 
@@ -2370,15 +2401,15 @@ export async function fetchGmailThreadAsEmailItemRemote(
   }
 }
 
-export async function fetchGmailFolderMessagesRemote(
+export async function fetchGmailFolderMessagesPagedRemote(
   accessToken: string,
   folder: string,
   maxResults = 25,
-  options?: { cachedByThreadId?: Map<string, EmailItem> },
-): Promise<EmailItem[]> {
+  options?: { pageToken?: string; cachedByThreadId?: Map<string, EmailItem> },
+): Promise<{ emails: EmailItem[]; nextPageToken?: string }> {
   const params = new URLSearchParams({
     maxResults: String(maxResults),
-    fields: 'threads(id,historyId)',
+    fields: 'threads(id,historyId),nextPageToken',
   });
   let needsDraftMap = false;
 
@@ -2413,17 +2444,21 @@ export async function fetchGmailFolderMessagesRemote(
       if (folder && !['snoozed', 'scheduled'].includes(folder)) {
         params.set('labelIds', folder);
       } else {
-        return [];
+        return { emails: [] };
       }
       break;
   }
 
+  if (options?.pageToken) {
+    params.set('pageToken', options.pageToken);
+  }
+
   const [list, draftMap] = await Promise.all([
-    googleFetch<{ threads?: Array<{ id: string; historyId?: string }> }>(
+    googleFetch<{ threads?: Array<{ id: string; historyId?: string }>; nextPageToken?: string }>(
       accessToken,
       `https://gmail.googleapis.com/gmail/v1/users/me/threads?${params.toString()}`,
     ),
-    needsDraftMap ? fetchDraftIdMapRemote(accessToken) : Promise.resolve(undefined),
+    needsDraftMap && !options?.pageToken ? fetchDraftIdMapRemote(accessToken) : Promise.resolve(undefined),
   ]);
 
   const seen = new Set<string>();
@@ -2440,7 +2475,20 @@ export async function fetchGmailFolderMessagesRemote(
     draftIdMap: draftMap,
     cachedByThreadId: options?.cachedByThreadId,
   });
-  return deduplicateAndGroupEmailsByThread(items);
+  return {
+    emails: deduplicateAndGroupEmailsByThread(items),
+    nextPageToken: list.nextPageToken,
+  };
+}
+
+export async function fetchGmailFolderMessagesRemote(
+  accessToken: string,
+  folder: string,
+  maxResults = 25,
+  options?: { cachedByThreadId?: Map<string, EmailItem> },
+): Promise<EmailItem[]> {
+  const res = await fetchGmailFolderMessagesPagedRemote(accessToken, folder, maxResults, options);
+  return res.emails;
 }
 
 export interface GmailInboxFetchDiagnostics {
@@ -2462,6 +2510,7 @@ export async function fetchGmailMessagesRemote(
     forceRefresh?: boolean;
     expectedInboxTotal?: number;
     onDiagnostics?: (diag: GmailInboxFetchDiagnostics) => void;
+    onNextPageToken?: (nextPageToken?: string) => void;
   },
 ): Promise<EmailItem[]> {
   const limit = Math.min(maxResults, 25);
@@ -2574,6 +2623,7 @@ export async function fetchGmailMessagesRemote(
     resultSizeEstimate: inboxRes.resultSizeEstimate,
   });
 
+  options?.onNextPageToken?.(nextPageToken);
   return grouped;
 }
 
@@ -2660,6 +2710,7 @@ export async function fetchGmailAttachmentRemote(
 export async function sendGmailMessageRemote(
   accessToken: string,
   params: {
+    from?: string;
     to: string;
     subject: string;
     body: string;
@@ -2690,6 +2741,7 @@ export async function saveGmailDraftRemote(
   accessToken: string,
   params: {
     draftId?: string;
+    from?: string;
     to: string;
     subject: string;
     body: string;
@@ -2800,6 +2852,106 @@ export async function deleteGmailLabelRemote(accessToken: string, labelId: strin
     `https://gmail.googleapis.com/gmail/v1/users/me/labels/${encodeURIComponent(labelId)}`,
     { method: 'DELETE' },
   );
+}
+
+export async function updateGmailLabelRemote(
+  accessToken: string,
+  labelId: string,
+  name: string,
+  colorClass = 'text-blue-400',
+): Promise<MailLabel> {
+  const gmailColor = GMAIL_LABEL_COLOR_BY_CLASS[colorClass];
+  const updated = await googleFetch<{ id: string; name: string }>(
+    accessToken,
+    `https://gmail.googleapis.com/gmail/v1/users/me/labels/${encodeURIComponent(labelId)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify({
+        name: name.trim(),
+        ...(gmailColor ? { color: gmailColor } : {}),
+      }),
+    },
+  );
+  return {
+    id: updated.id || labelId,
+    name: updated.name || name.trim(),
+    colorClass,
+    type: 'user',
+    labelListVisibility: 'labelShow',
+  };
+}
+
+export interface GmailSendAsAlias {
+  sendAsEmail: string;
+  displayName?: string;
+  replyToAddress?: string;
+  signature: string;
+  isPrimary: boolean;
+  isDefault: boolean;
+  treatAsAlias?: boolean;
+  verificationStatus?: string;
+}
+
+export async function fetchGmailSendAsRemote(accessToken: string): Promise<GmailSendAsAlias[]> {
+  const res = await googleFetch<{
+    sendAs?: Array<{
+      sendAsEmail?: string;
+      displayName?: string;
+      replyToAddress?: string;
+      signature?: string;
+      isPrimary?: boolean;
+      isDefault?: boolean;
+      treatAsAlias?: boolean;
+      verificationStatus?: string;
+    }>;
+  }>(accessToken, 'https://gmail.googleapis.com/gmail/v1/users/me/settings/sendAs');
+
+  return (res.sendAs || [])
+    .filter((entry) => Boolean(entry?.sendAsEmail))
+    .map((entry) => ({
+      sendAsEmail: String(entry.sendAsEmail).trim(),
+      displayName: entry.displayName?.trim() || undefined,
+      replyToAddress: entry.replyToAddress?.trim() || undefined,
+      signature: entry.signature || '',
+      isPrimary: Boolean(entry.isPrimary),
+      isDefault: Boolean(entry.isDefault),
+      treatAsAlias: entry.treatAsAlias,
+      verificationStatus: entry.verificationStatus,
+    }));
+}
+
+export async function updateGmailSendAsSignatureRemote(
+  accessToken: string,
+  sendAsEmail: string,
+  signatureHtml: string,
+): Promise<GmailSendAsAlias> {
+  const updated = await googleFetch<{
+    sendAsEmail?: string;
+    displayName?: string;
+    replyToAddress?: string;
+    signature?: string;
+    isPrimary?: boolean;
+    isDefault?: boolean;
+    treatAsAlias?: boolean;
+    verificationStatus?: string;
+  }>(
+    accessToken,
+    `https://gmail.googleapis.com/gmail/v1/users/me/settings/sendAs/${encodeURIComponent(sendAsEmail.trim())}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify({ signature: signatureHtml }),
+    },
+  );
+  return {
+    sendAsEmail: updated.sendAsEmail || sendAsEmail.trim(),
+    displayName: updated.displayName?.trim() || undefined,
+    replyToAddress: updated.replyToAddress?.trim() || undefined,
+    signature: updated.signature ?? signatureHtml,
+    isPrimary: Boolean(updated.isPrimary),
+    isDefault: Boolean(updated.isDefault),
+    treatAsAlias: updated.treatAsAlias,
+    verificationStatus: updated.verificationStatus,
+  };
 }
 
 export interface GmailVacationSettings {
@@ -2985,6 +3137,33 @@ export async function modifyGmailMessageLabelsRemote(
       }),
     },
   );
+}
+
+export async function batchModifyGmailMessagesRemote(
+  accessToken: string,
+  messageIds: string[],
+  params: { addLabelIds?: string[]; removeLabelIds?: string[] },
+): Promise<void> {
+  const uniqueIds = Array.from(
+    new Set(messageIds.map((id) => id.trim()).filter((id) => Boolean(id) && !id.startsWith('local_') && !id.startsWith('draft_'))),
+  );
+  if (uniqueIds.length === 0) return;
+
+  for (let i = 0; i < uniqueIds.length; i += 500) {
+    const chunk = uniqueIds.slice(i, i + 500);
+    await googleFetch(
+      accessToken,
+      'https://gmail.googleapis.com/gmail/v1/users/me/messages/batchModify',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          ids: chunk,
+          addLabelIds: params.addLabelIds ?? [],
+          removeLabelIds: params.removeLabelIds ?? [],
+        }),
+      },
+    );
+  }
 }
 
 // --- GOOGLE DRIVE REST API ---

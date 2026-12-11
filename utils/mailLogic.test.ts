@@ -1113,4 +1113,46 @@ test('filterEmails and applyAutoFilterRules ignore HTML tags/attributes/styles d
   assert.equal(replies.some((r) => r.includes('Gabriel')), false);
 });
 
+test('extractPlainTextFromHtml, parseListUnsubscribeHeader, formatSignatureBlockHtml, and swapComposerSignatureHtml work cleanly', async () => {
+  const {
+    extractPlainTextFromHtml,
+    parseListUnsubscribeHeader,
+    formatSignatureBlockHtml,
+    swapComposerSignatureHtml,
+  } = await import('./mailLogic');
+
+  const plain = extractPlainTextFromHtml(
+    '<style>.x{color:red}</style><p>Olá &amp; bem-vindo,<br/>Linha 2</p><div><ul><li>Item A</li><li>Item B</li></ul></div>',
+  );
+  assert.equal(plain.includes('<'), false);
+  assert.match(plain, /Olá & bem-vindo,\nLinha 2/);
+  assert.match(plain, /- Item A/);
+
+  const parsedBoth = parseListUnsubscribeHeader(
+    '<javascript:alert(1)>, <http://insecure.example/unsub>, <mailto:unsub@news.example?subject=Cancelar&extra=ignored>, <https://news.example/unsub?token=abc>',
+  );
+  assert.deepEqual(parsedBoth, {
+    url: 'https://news.example/unsub?token=abc',
+    mailto: 'mailto:unsub@news.example?subject=Cancelar',
+  });
+  assert.equal(parseListUnsubscribeHeader('<javascript:alert(1)>, <http://only-http.example>'), null);
+
+  const sigHtml = formatSignatureBlockHtml('<div dir="ltr"><script>alert(1)</script><div>Chris</div></div>');
+  assert.match(sigHtml, /data-gmail-signature="true"/);
+  assert.match(sigHtml, /Chris/);
+  assert.equal(sigHtml.includes('<script>'), false);
+
+  const step1 = swapComposerSignatureHtml('<p>Corpo do e-mail</p>', 'Atenciosamente,\nConta 1');
+  assert.match(step1, /Corpo do e-mail/);
+  assert.match(step1, /Conta 1/);
+
+  const step2 = swapComposerSignatureHtml(step1, '<div><div>Abraços,</div><div>Conta 2</div></div>');
+  assert.equal(step2.includes('Conta 1'), false);
+  assert.match(step2, /Conta 2/);
+  assert.equal((step2.match(/data-gmail-signature="true"/g) || []).length, 1);
+
+  const step3 = swapComposerSignatureHtml(step2, '');
+  assert.equal(step3, '<p>Corpo do e-mail</p>');
+});
+
 
