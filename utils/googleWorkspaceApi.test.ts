@@ -1530,6 +1530,30 @@ test('buildRfc2822Base64UrlEmail includes From alias, multipart/alternative plai
   assert.equal(parsed.listUnsubscribeMailto, 'mailto:sair@portal.com?subject=Sair');
 });
 
+test('buildCalendarCreateRequest emits sendUpdates, focusTimeProperties, and extendedProperties mirror metadata', async () => {
+  const { buildCalendarCreateRequest } = await import('./googleWorkspaceApi');
+  const req = buildCalendarCreateRequest('primary', {
+    title: 'Bloco de Foco Arquitetura',
+    calendarId: 'primary',
+    color: '#2563EB',
+    start: '2026-12-11T14:00:00.000Z',
+    end: '2026-12-11T16:00:00.000Z',
+    entryType: 'focusTime',
+    autoDeclineMeetings: true,
+    sendUpdates: 'externalOnly',
+    mirroredFromEventId: 'ev_origin_42',
+  });
+
+  assert.ok(req.url.includes('sendUpdates=externalOnly'));
+  assert.equal(req.body.eventType, 'focusTime');
+  assert.deepEqual(req.body.focusTimeProperties, {
+    autoDeclineMode: 'declineAllConflictingInvitations',
+  });
+  assert.deepEqual(req.body.extendedProperties, {
+    private: { googleOsMirrorSourceId: 'ev_origin_42' },
+  });
+});
+
 
 
 

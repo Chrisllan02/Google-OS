@@ -833,6 +833,9 @@ export interface RawGoogleCalendarEvent {
   end?: { dateTime?: string; date?: string; timeZone?: string };
   attendees?: Array<{ email: string; displayName?: string; responseStatus?: string; organizer?: boolean }>;
   recurrence?: string[];
+  focusTimeProperties?: { autoDeclineMode?: string };
+  outOfOfficeProperties?: { autoDeclineMode?: string };
+  extendedProperties?: { private?: Record<string, string> };
 }
 
 export function parseCalendarEventFromGoogle(
@@ -916,6 +919,11 @@ export function parseCalendarEventFromGoogle(
     entryType,
     busyStatus,
     visibility,
+    autoDeclineMeetings:
+      raw.focusTimeProperties?.autoDeclineMode === 'declineAllConflictingInvitations' ||
+      raw.outOfOfficeProperties?.autoDeclineMode === 'declineAllConflictingInvitations' ||
+      undefined,
+    mirroredFromEventId: raw.extendedProperties?.private?.googleOsMirrorSourceId || undefined,
     notificationMinutes: firstReminderMinutes,
     attachments: attachments.length > 0 ? attachments : undefined,
     guestPermissions:
@@ -3851,22 +3859,32 @@ export async function searchCalendarEventsRemote(
   accessToken: string,
   query: string,
   maxResults = 15,
+  calendarIds?: string[],
 ): Promise<CalendarEvent[]> {
-  const params = new URLSearchParams({
-    q: query,
-    singleEvents: 'true',
-    orderBy: 'startTime',
-    maxResults: String(maxResults),
-  });
-  const data = await googleFetch<{ items?: RawGoogleCalendarEvent[] }>(
-    accessToken,
-    `https://www.googleapis.com/calendar/v3/calendars/primary/events?${params.toString()}`,
-  );
-  return deduplicateCalendarEvents(
-    (data.items || [])
+  const targetCalendars = Array.from(
+    new Set((calendarIds && calendarIds.length > 0 ? calendarIds : ['primary']).map((c) => c.trim()).filter(Boolean)),
+  ).slice(0, 8);
+
+  const groups = await mapWithConcurrency(targetCalendars, 4, async (calId) => {
+    const params = new URLSearchParams({
+      q: query,
+      singleEvents: 'true',
+      orderBy: 'startTime',
+      maxResults: String(maxResults),
+    });
+    const data = await googleFetch<{ items?: RawGoogleCalendarEvent[] }>(
+      accessToken,
+      `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calId)}/events?${params.toString()}`,
+    ).catch((err) => {
+      if (err instanceof GoogleApiAuthError || isGoogleApiQuotaError(err)) throw err;
+      return { items: [] as RawGoogleCalendarEvent[] };
+    });
+    return (data.items || [])
       .filter((ev) => ev.status !== 'cancelled')
-      .map((ev) => parseCalendarEventFromGoogle(ev, 'primary')),
-  );
+      .map((ev) => parseCalendarEventFromGoogle(ev, calId));
+  });
+
+  return deduplicateCalendarEvents(groups.flat());
 }
 
 function buildCalendarEventTimeRangePayload(
@@ -3949,6 +3967,26 @@ function buildCalendarMetadataFields(event: Partial<CalendarEvent>): Record<stri
     }
   }
 
+  if (event.entryType === 'focusTime') {
+    extra.eventType = 'focusTime';
+    extra.focusTimeProperties = {
+      autoDeclineMode: event.autoDeclineMeetings ? 'declineAllConflictingInvitations' : 'declineNone',
+    };
+  } else if (event.entryType === 'outOfOffice') {
+    extra.eventType = 'outOfOffice';
+    extra.outOfOfficeProperties = {
+      autoDeclineMode: event.autoDeclineMeetings ? 'declineAllConflictingInvitations' : 'declineNone',
+    };
+  }
+
+  if (event.mirroredFromEventId) {
+    extra.extendedProperties = {
+      private: {
+        googleOsMirrorSourceId: event.mirroredFromEventId,
+      },
+    };
+  }
+
   return extra;
 }
 
@@ -3968,6 +4006,7 @@ export function buildCalendarCreateRequest(
   const queryParams = new URLSearchParams();
   if (wantsMeet) queryParams.set('conferenceDataVersion', '1');
   if (hasAttachments) queryParams.set('supportsAttachments', 'true');
+  if (event.sendUpdates) queryParams.set('sendUpdates', event.sendUpdates);
   const query = queryParams.toString() ? `?${queryParams.toString()}` : '';
   const url = `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(safeCalId)}/events${query}`;
 
@@ -4011,6 +4050,7 @@ export function buildCalendarUpdateRequest(
   const queryParams = new URLSearchParams();
   if (wantsNewMeet) queryParams.set('conferenceDataVersion', '1');
   if (hasAttachments) queryParams.set('supportsAttachments', 'true');
+  if (event.sendUpdates) queryParams.set('sendUpdates', event.sendUpdates);
   const query = queryParams.toString() ? `?${queryParams.toString()}` : '';
 
   const url = `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(event.id)}${query}`;
@@ -4110,6 +4150,20 @@ export async function deleteCalendarEventRemote(
     `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(eventId)}`,
     { method: 'DELETE' },
   );
+}
+
+export async function quickAddCalendarEventRemote(
+  accessToken: string,
+  text: string,
+  calendarId = 'primary',
+): Promise<CalendarEvent> {
+  const targetCal = calendarId || 'primary';
+  const created = await googleFetch<RawGoogleCalendarEvent>(
+    accessToken,
+    `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(targetCal)}/events/quickAdd?text=${encodeURIComponent(text.trim())}`,
+    { method: 'POST' },
+  );
+  return parseCalendarEventFromGoogle(created, targetCal);
 }
 
 // --- GOOGLE TASKS REST API ---

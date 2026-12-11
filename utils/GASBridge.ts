@@ -176,6 +176,7 @@ import {
   type EnrichedDriveItem,
 } from './driveLogic';
 import {
+  buildCrossAccountHoldEvents,
   createDemoCalendarBundle,
   deduplicateCalendarEvents,
   getBaseCalendarEventId,
@@ -719,6 +720,8 @@ export interface CalendarEvent {
   accountEmail?: string;
   accountColor?: string;
   rawCalendarId?: string;
+  sendUpdates?: 'all' | 'externalOnly' | 'none';
+  mirroredFromEventId?: string;
 }
 
 export interface EventGuest {
@@ -739,6 +742,8 @@ export interface CalendarListEntry {
   accountEmail?: string;
   accountColor?: string;
   rawCalendarId?: string;
+  sendUpdates?: 'all' | 'externalOnly' | 'none';
+  mirroredFromEventId?: string;
 }
 
 interface GasScriptRunner {
@@ -1945,32 +1950,45 @@ class GASBridge {
     busyByEmail: Record<string, Array<{ start: string; end: string }>>;
     hasConflicts: boolean;
   }> {
-    const token = getWorkspaceAccessToken();
-    const cleanEmails = emails.map((e) => e.trim()).filter((e) => e.includes('@'));
-    if (token && cleanEmails.length > 0) {
-      try {
-        const res = await queryCalendarFreeBusyRemote(token, start, end, cleanEmails);
-        const busyByEmail: Record<string, Array<{ start: string; end: string }>> = {};
-        let hasConflicts = false;
+    const cleanEmails = Array.from(new Set(emails.map((e) => e.trim()).filter((e) => e.includes('@'))));
+    const connectedTokens = getAllConnectedGoogleTokens();
+    const busyByEmail: Record<string, Array<{ start: string; end: string }>> = {};
+    let hasConflicts = false;
+    let remoteQueried = false;
+
+    if (connectedTokens.length > 0 && cleanEmails.length > 0) {
+      const settled = await Promise.allSettled(
+        connectedTokens.map(async (entry) => {
+          const targets = Array.from(new Set([entry.email, ...cleanEmails].filter(Boolean)));
+          return queryCalendarFreeBusyRemote(entry.token, start, end, targets);
+        }),
+      );
+      for (const res of settled) {
+        if (res.status !== 'fulfilled') continue;
+        remoteQueried = true;
         for (const email of cleanEmails) {
-          const busy = res.calendars?.[email]?.busy || [];
-          busyByEmail[email] = busy;
-          if (busy.length > 0) hasConflicts = true;
+          const busy = res.value.calendars?.[email]?.busy || [];
+          if (busy.length > 0) {
+            busyByEmail[email] = [...(busyByEmail[email] || []), ...busy];
+            hasConflicts = true;
+          } else if (!busyByEmail[email]) {
+            busyByEmail[email] = [];
+          }
         }
+      }
+      if (remoteQueried) {
         return { success: true, busyByEmail, hasConflicts };
-      } catch {
-        // Fallback to local schedule overlap check if API fails
       }
     }
+
     const all = await this.getAllEvents();
     const sMs = new Date(start).getTime();
     const eMs = new Date(end).getTime();
-    const busyByEmail: Record<string, Array<{ start: string; end: string }>> = {};
-    let hasConflicts = false;
     for (const email of cleanEmails) {
       const lower = email.toLowerCase();
       const overlaps = all
         .filter((ev) => {
+          if (ev.busyStatus === 'free') return false;
           const evS = new Date(ev.start).getTime();
           const evE = new Date(ev.end).getTime();
           const overlapsTime = evS < eMs && evE > sMs;
@@ -2083,6 +2101,102 @@ class GASBridge {
     });
     this.writeStore('workspace_events_v2', next);
     return Promise.resolve(true);
+  }
+
+  async mirrorBusyHoldAcrossAccounts(
+    sourceEvent: CalendarEvent,
+    accountsOverride?: Array<{ id: string; email: string; color?: string }>,
+  ): Promise<{ created: CalendarEvent[]; skipped: number }> {
+    const storedAccounts = this.getConnectedAccounts({ capability: 'calendar' });
+    const accountPool =
+      accountsOverride && accountsOverride.length > 0
+        ? accountsOverride
+        : storedAccounts.map((a) => ({ id: a.id, email: a.email, color: a.color }));
+    const allEvents = await this.getAllEvents();
+    const holds = buildCrossAccountHoldEvents(sourceEvent, accountPool, allEvents);
+    const totalOtherAccounts = accountPool.filter(
+      (a) => normalizeAccountId(a.id || a.email) !== normalizeAccountId(sourceEvent.accountId || sourceEvent.accountEmail || ''),
+    ).length;
+
+    if (holds.length === 0) {
+      return { created: [], skipped: totalOtherAccounts };
+    }
+
+    const anyRemoteToken = holds.some((h) => Boolean(this.resolveAccountTokenStrict(h.accountId).token));
+    if (anyRemoteToken) {
+      const targetEmails = holds.map((h) => h.accountEmail || h.accountId).filter(Boolean).join(', ');
+      const ok = await confirmWorkspaceAction({
+        title: 'Bloquear horário nas outras contas?',
+        description: `Cria um bloco privado "Ocupado" em ${targetEmails} para evitar reuniões simultâneas, sem expor título ou participantes.`,
+        confirmLabel: 'Bloquear contas',
+      });
+      if (!ok) {
+        return { created: [], skipped: totalOtherAccounts };
+      }
+    }
+
+    const createdHolds: CalendarEvent[] = [];
+    for (let i = 0; i < holds.length; i += 1) {
+      const hold = holds[i];
+      const resolved = this.resolveAccountTokenStrict(hold.accountId);
+      let persistedHold: CalendarEvent = {
+        ...hold,
+        id: `ev_hold_${Date.now()}_${i}`,
+      };
+      if (resolved.token) {
+        try {
+          const remote = await createCalendarEventRemote(resolved.token, {
+            ...hold,
+            calendarId: 'primary',
+          });
+          persistedHold = tagEventWithAccount(
+            { ...persistedHold, ...remote },
+            {
+              accountId: resolved.accountId || hold.accountId,
+              accountEmail: resolved.accountEmail || hold.accountEmail,
+              accountColor: hold.accountColor,
+            },
+          );
+        } catch {
+          // Keep local hold if a single account fails
+        }
+      }
+      createdHolds.push(persistedHold);
+    }
+
+    if (createdHolds.length > 0) {
+      const merged = deduplicateCalendarEvents([...createdHolds, ...allEvents]);
+      this.writeStore('workspace_events_v2', merged);
+    }
+    return {
+      created: createdHolds,
+      skipped: Math.max(0, totalOtherAccounts - holds.length),
+    };
+  }
+
+  async copyEventToAccount(
+    sourceEvent: CalendarEvent,
+    targetAccountId: string,
+    targetCalendarId = 'primary',
+  ): Promise<{ success: boolean; event?: CalendarEvent }> {
+    const normTarget = normalizeAccountId(targetAccountId);
+    const targetAcc = this.getConnectedAccounts({ capability: 'calendar' }).find((a) => a.id === normTarget);
+    const resolved = this.resolveAccountTokenStrict(normTarget);
+    const email = resolved.accountEmail || targetAcc?.email || targetAccountId;
+    const rawCal = parseNamespacedCalendarId(targetCalendarId).rawCalendarId || 'primary';
+    const namespacedCal = `${normTarget || normalizeAccountId(email)}::${rawCal}`;
+
+    return this.createCalendarEvent({
+      ...sourceEvent,
+      id: undefined,
+      calendarId: namespacedCal,
+      rawCalendarId: rawCal,
+      accountId: normTarget || normalizeAccountId(email),
+      accountEmail: email,
+      accountColor: targetAcc?.color || sourceEvent.accountColor,
+      color: targetAcc?.color || sourceEvent.color,
+      sendUpdates: 'none',
+    });
   }
 
   // --- GOOGLE CHAT (MULTI-ACCOUNT UNIFIED) ---
@@ -3599,12 +3713,21 @@ class GASBridge {
 
     const perAccountResults = await Promise.allSettled(
       entriesToQuery.map(async (entry) => {
+        const calIdsForEntry = this.readStore<CalendarListEntry[]>('workspace_calendars_v2', [])
+          .filter((c) => normalizeAccountId(c.accountId || c.accountEmail || '') === entry.accountId)
+          .map((c) => c.rawCalendarId || parseNamespacedCalendarId(c.id).rawCalendarId)
+          .filter(Boolean);
         const [mailRes, driveRes, eventsRes] = await Promise.allSettled([
           searchGmailMessagesRemote(entry.token, trimmed, 15, options?.mailPageToken),
           searchDriveFilesRemote(entry.token, trimmed, 20, options?.drivePageToken),
           isPagination
             ? Promise.resolve([] as CalendarEvent[])
-            : searchCalendarEventsRemote(entry.token, trimmed, 15),
+            : searchCalendarEventsRemote(
+                entry.token,
+                trimmed,
+                15,
+                calIdsForEntry.length > 0 ? calIdsForEntry : ['primary'],
+              ),
         ]);
         return {
           accountId: entry.accountId,

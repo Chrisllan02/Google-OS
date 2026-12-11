@@ -37,6 +37,7 @@ import {
   RefreshCw,
   Paperclip,
   HardDrive,
+  Lock,
 } from 'lucide-react';
 import {
   AppOpenPayload,
@@ -72,6 +73,7 @@ import {
   arrangeEventsForDay,
   filterCalendarEvents,
   findConflictingEvents,
+  findNextFreeSlotsAcrossAccounts,
   detectCrossAccountConflicts,
   suggestAvailableSlots,
   exportEventsToICS,
@@ -251,7 +253,19 @@ export default function CalendarApp({
   const [evNotificationMins, setEvNotificationMins] = useState(15);
   const [evVisibility, setEvVisibility] = useState<'default' | 'public' | 'private'>('default');
   const [evBusyStatus, setEvBusyStatus] = useState<'busy' | 'free'>('busy');
+  const [evSendUpdates, setEvSendUpdates] = useState<'all' | 'externalOnly' | 'none'>('all');
+  const [evMirrorBusyHold, setEvMirrorBusyHold] = useState<boolean>(false);
+  const [copyTargetAccountId, setCopyTargetAccountId] = useState<string>('');
   const [draggedEventKey, setDraggedEventKey] = useState<string | null>(null);
+  const [resizingEvent, setResizingEvent] = useState<{
+    event: EnrichedCalendarEvent;
+    baseKey: string;
+    startY: number;
+    origStartMs: number;
+    origEndMs: number;
+    previewEndMs: number;
+  } | null>(null);
+  const justResizedAtRef = useRef<number>(0);
   const [creatingMeetSpace, setCreatingMeetSpace] = useState(false);
   const [isSyncingCalendar, setIsSyncingCalendar] = useState(false);
   const [lastCalendarSyncAt, setLastCalendarSyncAt] = useState<number | null>(
@@ -287,6 +301,49 @@ export default function CalendarApp({
       if (undoTimerRef.current) window.clearTimeout(undoTimerRef.current);
     };
   }, []);
+
+  useEffect(() => {
+    if (!resizingEvent) return;
+    const handleMouseMove = (moveEv: MouseEvent) => {
+      const deltaY = moveEv.clientY - resizingEvent.startY;
+      const deltaMins = Math.round((deltaY * (60 / 56)) / 15) * 15;
+      const nextEndMs = Math.max(
+        resizingEvent.origStartMs + 15 * 60_000,
+        resizingEvent.origEndMs + deltaMins * 60_000,
+      );
+      setResizingEvent((prev) => (prev ? { ...prev, previewEndMs: nextEndMs } : null));
+    };
+    const handleMouseUp = async () => {
+      const current = resizingEvent;
+      setResizingEvent(null);
+      justResizedAtRef.current = Date.now();
+      if (!current || current.previewEndMs === current.origEndMs) return;
+
+      const baseId = getBaseEventId(current.event.id);
+      const nextEndIso = new Date(current.previewEndMs).toISOString();
+      const updated = await bridge.updateCalendarEvent({
+        ...current.event,
+        id: baseId,
+        end: nextEndIso,
+      });
+      if (!updated.success) return;
+      const nextList = events.map((item) =>
+        getBaseEventKey(item) === current.baseKey
+          ? { ...item, end: nextEndIso, ...(updated.event || {}) }
+          : item,
+      );
+      setEvents(nextList);
+      onUpdateEvents?.(nextList);
+      showToast?.('Duração do evento ajustada na agenda.');
+    };
+
+    window.addEventListener('mousemove', handleMouseMove);
+    window.addEventListener('mouseup', handleMouseUp);
+    return () => {
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mouseup', handleMouseUp);
+    };
+  }, [resizingEvent, events]);
 
   useEffect(() => {
     if (data?.events) setEvents(data.events);
@@ -820,6 +877,8 @@ export default function CalendarApp({
     setEvNotificationMins(15);
     setEvVisibility('default');
     setEvBusyStatus('busy');
+    setEvSendUpdates('all');
+    setEvMirrorBusyHold(false);
     setShowCreateDropdown(false);
     setShowEventModal(true);
   };
@@ -862,6 +921,8 @@ export default function CalendarApp({
     setEvNotificationMins(sourceEv.notificationMinutes ?? 15);
     setEvVisibility(sourceEv.visibility || 'default');
     setEvBusyStatus(sourceEv.busyStatus || 'busy');
+    setEvSendUpdates('all');
+    setEvMirrorBusyHold(false);
     setSelectedEvent(null);
     setShowEventModal(true);
   };
@@ -957,6 +1018,7 @@ export default function CalendarApp({
       notificationMinutes: evNotificationMins,
       visibility: evVisibility,
       busyStatus: evBusyStatus,
+      sendUpdates: evGuests.length > 0 ? evSendUpdates : undefined,
     };
 
     let nextEvents: EnrichedCalendarEvent[];
@@ -972,7 +1034,17 @@ export default function CalendarApp({
       if (!created.success) return;
       const persistedEvent = created.event ? { ...payload, ...created.event } : payload;
       nextEvents = [persistedEvent, ...events];
-      showToast?.('Evento criado e sincronizado com a Google Agenda.');
+      if (evMirrorBusyHold && entryType !== 'task' && effectiveAccounts.length >= 2) {
+        const holdRes = await bridge.mirrorBusyHoldAcrossAccounts(persistedEvent, effectiveAccounts);
+        if (holdRes.created.length > 0) {
+          nextEvents = [...holdRes.created, ...nextEvents];
+          showToast?.(`Evento criado e horário bloqueado em mais ${holdRes.created.length} conta(s).`);
+        } else {
+          showToast?.('Evento criado e sincronizado com a Google Agenda.');
+        }
+      } else {
+        showToast?.('Evento criado e sincronizado com a Google Agenda.');
+      }
     }
 
     await syncEventsEverywhere(nextEvents);
@@ -1240,6 +1312,19 @@ export default function CalendarApp({
     const diff = safeEh * 60 + safeEm - (safeSh * 60 + safeSm);
     return diff >= 15 ? diff : 45;
   }, [evStartTime, evEndTime, evIsAllDay]);
+
+  const freeSlotsAcrossAccounts = useMemo(() => {
+    if (!showEventModal || entryType === 'task' || evIsAllDay || !evDate) return [];
+    const [yyyy, mm, dd] = evDate.split('-').map(Number);
+    if (!yyyy || !mm || !dd) return [];
+    return findNextFreeSlotsAcrossAccounts(events, {
+      date: new Date(yyyy, mm - 1, dd),
+      durationMinutes: modalDurationMins,
+      maxSlots: 4,
+      excludeEventId: editingId || undefined,
+      minStartMs: Date.now(),
+    });
+  }, [showEventModal, entryType, evIsAllDay, evDate, events, modalDurationMins, editingId]);
 
   const modalConflicts = useMemo(() => {
     if (!showEventModal || entryType === 'task' || !evDate) return [];
@@ -2265,17 +2350,25 @@ export default function CalendarApp({
 
                         {/* Positioned Timed Events */}
                         {positioned.map((ev) => {
+                          const baseKey = getBaseEventKey(ev);
+                          const isBeingResized = resizingEvent?.baseKey === baseKey;
+                          const effectiveEndDate = isBeingResized
+                            ? new Date(resizingEvent.previewEndMs)
+                            : ev.endDate;
                           const startMins = ev.startDate.getHours() * 60 + ev.startDate.getMinutes();
                           const durationMins = Math.max(
-                            30,
-                            (ev.endDate.getTime() - ev.startDate.getTime()) / 60000
+                            15,
+                            (effectiveEndDate.getTime() - ev.startDate.getTime()) / 60000
                           );
                           const topPx = startMins * (56 / 60);
-                          const heightPx = Math.max(26, durationMins * (56 / 60) - 2);
+                          const heightPx = Math.max(24, durationMins * (56 / 60) - 2);
                           const widthPct = 100 / ev.totalCols;
                           const leftPct = ev.colIndex * widthPct;
                           const timeStr = `${String(ev.startDate.getHours()).padStart(2, '0')}:${String(
                             ev.startDate.getMinutes()
+                          ).padStart(2, '0')}`;
+                          const endTimeStr = `${String(effectiveEndDate.getHours()).padStart(2, '0')}:${String(
+                            effectiveEndDate.getMinutes()
                           ).padStart(2, '0')}`;
                           const evKey = getCalendarEventKey(ev);
                           const accVisual = resolveEventAccountVisual(ev);
@@ -2290,17 +2383,18 @@ export default function CalendarApp({
                           return (
                             <div
                               key={evKey}
-                              draggable={ev.entryType !== 'task'}
-                              onDragStart={() => setDraggedEventKey(getBaseEventKey(ev))}
+                              draggable={ev.entryType !== 'task' && !isBeingResized}
+                              onDragStart={() => setDraggedEventKey(baseKey)}
                               data-testid={`calendar-event-chip-${ev.id}`}
                               title={conflictTooltip}
                               onClick={(e) => {
                                 e.stopPropagation();
+                                if (Date.now() - justResizedAtRef.current < 250) return;
                                 setSelectedEvent(ev);
                               }}
-                              className={`absolute z-10 rounded-lg px-2 py-1 text-white shadow-md cursor-pointer overflow-hidden hover:brightness-110 transition-all border ${
+                              className={`group/card absolute z-10 rounded-lg px-2 py-1 text-white shadow-md cursor-pointer overflow-hidden hover:brightness-110 transition-all border ${
                                 hasCrossConflict ? 'border-amber-300 ring-2 ring-amber-400/80' : 'border-white/20'
-                              }`}
+                              } ${isBeingResized ? 'ring-2 ring-white z-30' : ''}`}
                               style={{
                                 top: `${topPx}px`,
                                 height: `${heightPx}px`,
@@ -2321,13 +2415,35 @@ export default function CalendarApp({
                               </div>
                               {heightPx >= 36 && (
                                 <div className="flex items-center gap-1.5 text-[10px] opacity-95 truncate mt-0.5">
-                                  <span className="tabular-nums shrink-0">{timeStr}</span>
+                                  <span className="tabular-nums shrink-0">
+                                    {isBeingResized ? `${timeStr} - ${endTimeStr}` : timeStr}
+                                  </span>
                                   {accVisual && (
                                     <span className="px-1 py-0 rounded bg-black/25 text-white/95 font-medium truncate">
                                       {accVisual.shortLabel}
                                     </span>
                                   )}
                                   {!accVisual && (ev.meetLink ? 'Google Meet' : ev.location || '')}
+                                </div>
+                              )}
+                              {ev.entryType !== 'task' && (
+                                <div
+                                  title="Arraste para ajustar duração"
+                                  onMouseDown={(e) => {
+                                    e.stopPropagation();
+                                    e.preventDefault();
+                                    setResizingEvent({
+                                      event: ev,
+                                      baseKey,
+                                      startY: e.clientY,
+                                      origStartMs: ev.startDate.getTime(),
+                                      origEndMs: ev.endDate.getTime(),
+                                      previewEndMs: ev.endDate.getTime(),
+                                    });
+                                  }}
+                                  className="absolute bottom-0 left-0 right-0 h-2 cursor-ns-resize opacity-0 group-hover/card:opacity-100 flex items-center justify-center bg-black/20"
+                                >
+                                  <span className="w-5 h-0.5 rounded-full bg-white/80" />
                                 </div>
                               )}
                             </div>
@@ -2909,6 +3025,72 @@ export default function CalendarApp({
                         </button>
                       </div>
 
+                      {/* Multi-account Busy Hold & Mirror */}
+                      {effectiveAccounts.length >= 2 && (
+                        <div className={`p-2.5 rounded-xl border ${borderSubtle} flex flex-wrap items-center justify-between gap-2`}>
+                          <button
+                            type="button"
+                            data-testid="calendar-mirror-busy-btn"
+                            onClick={async () => {
+                              const res = await bridge.mirrorBusyHoldAcrossAccounts(selectedEvent, effectiveAccounts);
+                              if (res.created.length > 0) {
+                                const merged = [...res.created, ...events];
+                                await syncEventsEverywhere(merged);
+                                showToast?.(`Horário bloqueado em ${res.created.length} outra(s) conta(s) sem expor detalhes.`);
+                              } else {
+                                showToast?.('Este horário já está bloqueado nas outras contas.');
+                              }
+                            }}
+                            className={`px-3 py-1.5 rounded-lg border ${borderSubtle} ${hoverItem} text-xs font-medium inline-flex items-center gap-1.5`}
+                          >
+                            <Lock size={13} className="text-amber-500" />
+                            <span>Bloquear nas outras contas</span>
+                          </button>
+
+                          {(() => {
+                            const srcAcc = normalizeAccountId(selectedEvent.accountId || selectedEvent.accountEmail || '');
+                            const otherAccounts = effectiveAccounts.filter((a) => normalizeAccountId(a.id || a.email) !== srcAcc);
+                            if (otherAccounts.length === 0) return null;
+                            const chosenTarget =
+                              otherAccounts.some((a) => a.id === copyTargetAccountId)
+                                ? copyTargetAccountId
+                                : otherAccounts[0].id;
+                            return (
+                              <div className="flex items-center gap-1.5">
+                                <select
+                                  aria-label="Conta destino para copiar evento"
+                                  value={chosenTarget}
+                                  onChange={(e) => setCopyTargetAccountId(e.target.value)}
+                                  className={`px-2 py-1.5 rounded-lg border ${borderSubtle} text-[11px] outline-none ${
+                                    isDarkMode ? 'bg-[#20232B] text-white' : 'bg-white text-gray-800'
+                                  }`}
+                                >
+                                  {otherAccounts.map((acc) => (
+                                    <option key={`copy_${acc.id}`} value={acc.id}>
+                                      {acc.email}
+                                    </option>
+                                  ))}
+                                </select>
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    const res = await bridge.copyEventToAccount(selectedEvent, chosenTarget);
+                                    if (res.success && res.event) {
+                                      await syncEventsEverywhere([res.event, ...events]);
+                                      showToast?.(`Compromisso espelhado para ${chosenTarget}.`);
+                                    }
+                                  }}
+                                  className={`px-2.5 py-1.5 rounded-lg border ${borderSubtle} ${hoverItem} text-[11px] font-medium inline-flex items-center gap-1`}
+                                >
+                                  <Copy size={12} />
+                                  <span>Copiar</span>
+                                </button>
+                              </div>
+                            );
+                          })()}
+                        </div>
+                      )}
+
                       {/* RSVP Bar */}
                       <div className={`pt-3 border-t ${borderSubtle} flex flex-wrap items-center justify-between gap-2`}>
                         <span className={textMuted}>Você vai participar?</span>
@@ -3111,6 +3293,33 @@ export default function CalendarApp({
                           </>
                         )}
                       </div>
+
+                      {freeSlotsAcrossAccounts.length > 0 && (
+                        <div data-testid="calendar-free-slots-bar" className="flex flex-wrap items-center gap-1.5">
+                          <span className={`text-[11px] font-medium ${textMuted}`}>
+                            Livres em todas as contas:
+                          </span>
+                          {freeSlotsAcrossAccounts.map((slot) => (
+                            <button
+                              key={`${slot.dateStr}_${slot.startTime}`}
+                              type="button"
+                              onClick={() => {
+                                setEvDate(slot.dateStr);
+                                setEvEndDate(slot.dateStr);
+                                setEvStartTime(slot.startTime);
+                                setEvEndTime(slot.endTime);
+                              }}
+                              className={`px-2 py-0.5 rounded-full text-[11px] font-medium border transition-colors ${
+                                isDarkMode
+                                  ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20'
+                                  : 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                              }`}
+                            >
+                              {slot.label}
+                            </button>
+                          ))}
+                        </div>
+                      )}
 
                       {/* Real-time Conflict Warning */}
                       {modalConflicts.length > 0 && (
@@ -3359,9 +3568,38 @@ export default function CalendarApp({
                                   <span>Editar evento</span>
                                 </label>
                               </div>
+                              <div className="flex flex-wrap items-center gap-2 pt-1">
+                                <span className={`text-[11px] ${textMuted}`}>Notificar convidados:</span>
+                                <select
+                                  aria-label="Notificar convidados por e-mail"
+                                  value={evSendUpdates}
+                                  onChange={(e) =>
+                                    setEvSendUpdates(e.target.value as 'all' | 'externalOnly' | 'none')
+                                  }
+                                  className={`px-2 py-1 rounded-lg border ${borderSubtle} text-[11px] outline-none ${
+                                    isDarkMode ? 'bg-[#20232B] text-white' : 'bg-white text-gray-800'
+                                  }`}
+                                >
+                                  <option value="all">Enviar para todos</option>
+                                  <option value="externalOnly">Apenas externos</option>
+                                  <option value="none">Não enviar e-mail</option>
+                                </select>
+                              </div>
                             </div>
                           )}
                         </div>
+                      )}
+
+                      {!editingId && entryType !== 'task' && effectiveAccounts.length >= 2 && (
+                        <label className="flex items-center gap-2 text-xs cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={evMirrorBusyHold}
+                            onChange={(e) => setEvMirrorBusyHold(e.target.checked)}
+                            className="rounded accent-amber-500"
+                          />
+                          <span>Bloquear horário como Ocupado (privado) nas outras contas</span>
+                        </label>
                       )}
 
                       {/* Location & Description */}

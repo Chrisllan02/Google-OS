@@ -1069,3 +1069,179 @@ export function createDemoCalendarBundle(nowMs = Date.now()): {
 
   return { calendars, events: eventsWithAccount };
 }
+
+function normCalAccountId(raw?: string): string {
+  return (raw || '').trim().toLowerCase();
+}
+
+export function buildCrossAccountHoldEvents(
+  sourceEvent: CalendarEvent,
+  accounts: Array<{ id: string; email: string; color?: string }>,
+  existingEvents: CalendarEvent[],
+): Array<Omit<CalendarEvent, 'id'>> {
+  const sourceAcc = normCalAccountId(sourceEvent.accountId || sourceEvent.accountEmail || '');
+  const sourceBaseId = getBaseCalendarEventId(sourceEvent.id);
+  const srcStartMs = new Date(sourceEvent.start).getTime();
+  const srcEndMs = new Date(sourceEvent.end).getTime();
+  if (Number.isNaN(srcStartMs) || Number.isNaN(srcEndMs)) return [];
+
+  const seenTargets = new Set<string>();
+  const holds: Array<Omit<CalendarEvent, 'id'>> = [];
+
+  for (const acc of accounts) {
+    const accId = normCalAccountId(acc.id || acc.email);
+    const accEmail = (acc.email || acc.id || '').trim();
+    if (!accId || !accEmail || accId === sourceAcc || seenTargets.has(accId)) continue;
+    seenTargets.add(accId);
+
+    const alreadyBlocked = existingEvents.some((ev) => {
+      const evAcc = normCalAccountId(ev.accountId || ev.accountEmail || '');
+      if (evAcc !== accId) return false;
+      if (ev.mirroredFromEventId && ev.mirroredFromEventId === sourceBaseId) return true;
+      if (ev.busyStatus === 'free') return false;
+      const evS = new Date(ev.start).getTime();
+      const evE = new Date(ev.end).getTime();
+      return Math.abs(evS - srcStartMs) < 60_000 && Math.abs(evE - srcEndMs) < 60_000;
+    });
+    if (alreadyBlocked) continue;
+
+    holds.push({
+      title: 'Ocupado (Compromisso em outra conta)',
+      start: new Date(srcStartMs).toISOString(),
+      end: new Date(srcEndMs).toISOString(),
+      isAllDay: sourceEvent.isAllDay,
+      calendarId: `${accId}::primary`,
+      rawCalendarId: 'primary',
+      accountId: accId,
+      accountEmail: accEmail,
+      accountColor: acc.color,
+      color: '#616161',
+      entryType: 'event',
+      busyStatus: 'busy',
+      visibility: 'private',
+      sendUpdates: 'none',
+      description: 'Horário bloqueado automaticamente pelo Google OS para evitar conflito entre contas.',
+      mirroredFromEventId: sourceBaseId,
+      isDemo: false,
+    });
+  }
+
+  return holds;
+}
+
+export interface FreeSlotSuggestion {
+  dateStr: string;
+  startTime: string;
+  endTime: string;
+  startIso: string;
+  endIso: string;
+  label: string;
+}
+
+function formatDateInputLocal(d: Date): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function formatTimeHmLocal(totalMins: number): string {
+  const h = Math.floor(totalMins / 60);
+  const m = totalMins % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+}
+
+export function findNextFreeSlotsAcrossAccounts(
+  events: CalendarEvent[],
+  options: {
+    date: Date;
+    durationMinutes?: number;
+    workStartHour?: number;
+    workEndHour?: number;
+    maxSlots?: number;
+    excludeEventId?: string;
+    minStartMs?: number;
+  },
+): FreeSlotSuggestion[] {
+  const duration = Math.max(15, Math.round(options.durationMinutes ?? 60));
+  const workStartMin = Math.max(0, Math.min(23, options.workStartHour ?? 8)) * 60;
+  const workEndMin = Math.max(workStartMin + duration, Math.min(24, options.workEndHour ?? 19) * 60);
+  const maxSlots = Math.max(1, options.maxSlots ?? 4);
+  const excludeBase = options.excludeEventId ? getBaseCalendarEventId(options.excludeEventId) : null;
+
+  const baseDay = new Date(options.date.getFullYear(), options.date.getMonth(), options.date.getDate());
+  const todayStr = formatDateInputLocal(new Date());
+  const suggestions: FreeSlotSuggestion[] = [];
+
+  for (let offset = 0; offset < 3 && suggestions.length < maxSlots; offset += 1) {
+    const day = new Date(baseDay);
+    day.setDate(baseDay.getDate() + offset);
+    const dayStartMs = day.getTime();
+    const dateStr = formatDateInputLocal(day);
+
+    const dayEvents = expandEventsForDay(events, day, [], false);
+    const busyIntervals: Array<[number, number]> = [];
+
+    for (const ev of dayEvents) {
+      if (excludeBase && getBaseCalendarEventId(ev.id) === excludeBase) continue;
+      if (ev.busyStatus === 'free') continue;
+      if (ev.entryType === 'task' && (ev as EnrichedCalendarEvent & { completed?: boolean }).completed) continue;
+      if (ev.isAllDay && ev.entryType !== 'outOfOffice') continue;
+
+      const sMs = new Date(ev.start).getTime();
+      const eMs = new Date(ev.end).getTime();
+      if (Number.isNaN(sMs) || Number.isNaN(eMs) || eMs <= sMs) continue;
+
+      const sMin = Math.max(workStartMin, Math.floor((sMs - dayStartMs) / 60_000));
+      const eMin = Math.min(workEndMin, Math.ceil((eMs - dayStartMs) / 60_000));
+      if (eMin > sMin) busyIntervals.push([sMin, eMin]);
+    }
+
+    busyIntervals.sort((a, b) => a[0] - b[0]);
+    const merged: Array<[number, number]> = [];
+    for (const iv of busyIntervals) {
+      const prev = merged[merged.length - 1];
+      if (!prev || iv[0] > prev[1]) {
+        merged.push([...iv]);
+      } else {
+        prev[1] = Math.max(prev[1], iv[1]);
+      }
+    }
+
+    let earliestMin = workStartMin;
+    if (options.minStartMs && options.minStartMs > dayStartMs) {
+      const deltaMin = Math.ceil((options.minStartMs - dayStartMs) / 60_000);
+      earliestMin = Math.max(workStartMin, Math.ceil(deltaMin / 15) * 15);
+    }
+
+    let cursorMin = earliestMin;
+    for (let i = 0; i <= merged.length && suggestions.length < maxSlots; i += 1) {
+      const gapEnd = i < merged.length ? merged[i][0] : workEndMin;
+      if (gapEnd - cursorMin >= duration) {
+        const slotStart = cursorMin;
+        const slotEnd = cursorMin + duration;
+        const startTime = formatTimeHmLocal(slotStart);
+        const endTime = formatTimeHmLocal(slotEnd);
+        const startIso = new Date(dayStartMs + slotStart * 60_000).toISOString();
+        const endIso = new Date(dayStartMs + slotEnd * 60_000).toISOString();
+        const dayPrefix =
+          dateStr === todayStr
+            ? 'Hoje'
+            : `${String(day.getDate()).padStart(2, '0')}/${String(day.getMonth() + 1).padStart(2, '0')}`;
+        suggestions.push({
+          dateStr,
+          startTime,
+          endTime,
+          startIso,
+          endIso,
+          label: `${dayPrefix} ${startTime} - ${endTime}`,
+        });
+      }
+      if (i < merged.length) {
+        cursorMin = Math.max(cursorMin, Math.ceil(merged[i][1] / 15) * 15);
+      }
+    }
+  }
+
+  return suggestions;
+}

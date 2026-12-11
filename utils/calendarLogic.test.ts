@@ -471,6 +471,99 @@ test('detectCrossAccountConflicts flags overlapping events across different acco
   assert.equal(conflicts.has(keyAdj), false, 'Adjacent slots (12:00 == 12:00) must not conflict');
 });
 
+test('buildCrossAccountHoldEvents creates private busy holds without leaking title/guests and stays idempotent', async () => {
+  const { buildCrossAccountHoldEvents } = await import('./calendarLogic');
+  const source: EnrichedCalendarEvent = {
+    id: 'ev_secret_1',
+    title: 'Negociação Confidencial Salário',
+    description: 'Detalhes confidenciais',
+    guests: [{ email: 'ceo@empresa.com' }],
+    start: '2026-12-10T14:00:00.000Z',
+    end: '2026-12-10T15:00:00.000Z',
+    calendarId: 'produto@empresa.com::primary',
+    accountId: 'produto@empresa.com',
+    accountEmail: 'produto@empresa.com',
+    busyStatus: 'busy',
+  };
+  const accounts = [
+    { id: 'produto@empresa.com', email: 'produto@empresa.com', color: '#2563EB' },
+    { id: 'consultoria@studio.dev', email: 'consultoria@studio.dev', color: '#059669' },
+    { id: 'freela@agencia.io', email: 'freela@agencia.io', color: '#D97706' },
+  ];
+  const existing: EnrichedCalendarEvent[] = [
+    source,
+    {
+      id: 'ev_already_blocked',
+      title: 'Ocupado (Compromisso em outra conta)',
+      start: '2026-12-10T14:00:00.000Z',
+      end: '2026-12-10T15:00:00.000Z',
+      calendarId: 'freela@agencia.io::primary',
+      accountId: 'freela@agencia.io',
+      accountEmail: 'freela@agencia.io',
+      busyStatus: 'busy',
+    },
+  ];
+
+  const holds = buildCrossAccountHoldEvents(source, accounts, existing);
+  assert.equal(holds.length, 1);
+  assert.equal(holds[0].accountId, 'consultoria@studio.dev');
+  assert.equal(holds[0].visibility, 'private');
+  assert.equal(holds[0].sendUpdates, 'none');
+  assert.equal(holds[0].title, 'Ocupado (Compromisso em outra conta)');
+  assert.equal(holds[0].guests, undefined);
+  assert.equal(holds[0].title.includes('Confidencial'), false);
+  assert.equal(holds[0].mirroredFromEventId, 'ev_secret_1');
+});
+
+test('findNextFreeSlotsAcrossAccounts merges busy times from multiple accounts and ignores free events', async () => {
+  const { findNextFreeSlotsAcrossAccounts } = await import('./calendarLogic');
+  const day = new Date(2026, 11, 10, 0, 0, 0, 0);
+  const mkLocal = (h: number, m = 0) => new Date(2026, 11, 10, h, m, 0, 0).toISOString();
+
+  const events: EnrichedCalendarEvent[] = [
+    {
+      id: 'b1',
+      title: 'Daily Conta A',
+      start: mkLocal(8, 0),
+      end: mkLocal(9, 0),
+      calendarId: 'primary',
+      accountId: 'a@empresa.com',
+      busyStatus: 'busy',
+    },
+    {
+      id: 'b2',
+      title: 'Call Conta B',
+      start: mkLocal(8, 45),
+      end: mkLocal(10, 15),
+      calendarId: 'cal_b',
+      accountId: 'b@studio.dev',
+      busyStatus: 'busy',
+    },
+    {
+      id: 'free_lunch',
+      title: 'Lembrete livre',
+      start: mkLocal(10, 15),
+      end: mkLocal(11, 30),
+      calendarId: 'primary',
+      accountId: 'a@empresa.com',
+      busyStatus: 'free',
+    },
+  ];
+
+  const slots = findNextFreeSlotsAcrossAccounts(events, {
+    date: day,
+    durationMinutes: 60,
+    workStartHour: 8,
+    workEndHour: 18,
+    maxSlots: 2,
+  });
+
+  assert.equal(slots.length, 2);
+  assert.equal(slots[0].dateStr, '2026-12-10');
+  assert.equal(slots[0].startTime, '10:15');
+  assert.equal(slots[0].endTime, '11:15');
+});
+
 
 
 
