@@ -18,8 +18,8 @@ import {
   Download,
   Printer,
   HelpCircle,
-  Sparkles,
   FileText,
+  Settings,
   Mail,
   Copy,
   CheckCircle2,
@@ -214,6 +214,16 @@ export default function CalendarApp({
   const [newCalendarColor, setNewCalendarColor] = useState('#33B679');
   const [showShortcutsModal, setShowShortcutsModal] = useState(false);
   const [showMobileSidebar, setShowMobileSidebar] = useState(false);
+  const [showCalSearch, setShowCalSearch] = useState(false);
+  const [showCalendarSettingsMenu, setShowCalendarSettingsMenu] = useState(false);
+  const [showMobileViewMenu, setShowMobileViewMenu] = useState(false);
+  const [showWorldClock, setShowWorldClock] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('workspace_calendar_show_world_clock_v1') === 'true';
+    } catch {
+      return false;
+    }
+  });
   const [undoDeletedEvent, setUndoDeletedEvent] = useState<EnrichedCalendarEvent | null>(null);
   const [nowTick, setNowTick] = useState<Date>(() => new Date());
 
@@ -289,6 +299,9 @@ export default function CalendarApp({
 
   const gridScrollRef = useRef<HTMLDivElement>(null);
   const icsFileInputRef = useRef<HTMLInputElement>(null);
+  const calSearchRef = useRef<HTMLDivElement>(null);
+  const calendarSettingsRef = useRef<HTMLDivElement>(null);
+  const mobileViewMenuRef = useRef<HTMLDivElement>(null);
   const undoTimerRef = useRef<number | null>(null);
   const notifiedRemindersRef = useRef<Set<string>>(new Set());
 
@@ -297,7 +310,33 @@ export default function CalendarApp({
   ) => getCalendarEventKey({ ...ev, id: getBaseEventId(ev.id) });
 
   useEffect(() => {
+    try {
+      localStorage.setItem('workspace_calendar_show_world_clock_v1', showWorldClock ? 'true' : 'false');
+    } catch { /* storage unavailable */ }
+    if (!showWorldClock) {
+      setSecondaryTimeZone(null);
+      try {
+        localStorage.removeItem('workspace_calendar_secondary_tz_v1');
+      } catch { /* storage unavailable */ }
+    }
+  }, [showWorldClock]);
+
+  useEffect(() => {
+    const onOutside = (ev: MouseEvent) => {
+      const target = ev.target as Node;
+      if (calSearchRef.current && !calSearchRef.current.contains(target)) {
+        setShowCalSearch(false);
+      }
+      if (calendarSettingsRef.current && !calendarSettingsRef.current.contains(target)) {
+        setShowCalendarSettingsMenu(false);
+      }
+      if (mobileViewMenuRef.current && !mobileViewMenuRef.current.contains(target)) {
+        setShowMobileViewMenu(false);
+      }
+    };
+    document.addEventListener('mousedown', onOutside);
     return () => {
+      document.removeEventListener('mousedown', onOutside);
       if (undoTimerRef.current) window.clearTimeout(undoTimerRef.current);
     };
   }, []);
@@ -1548,34 +1587,35 @@ export default function CalendarApp({
 
   const renderSidebarContent = (isMobileDrawer = false) => (
     <>
-      <div className="space-y-5">
-        {/* + Criar button with dropdown for Event / Focus Time / Out of Office / Task */}
+      <div className="space-y-4">
+        {/* + Criar rounded-full unified pill */}
         <div className="relative">
-          <div className="flex items-center">
+          <div className="flex items-center rounded-full overflow-hidden bg-[#1A73E8] shadow-sm hover:shadow-md transition-shadow">
             <button
               data-testid={isMobileDrawer ? 'calendar-mobile-drawer-create-btn' : 'calendar-create-btn'}
               onClick={() => {
                 if (isMobileDrawer) setShowMobileSidebar(false);
                 openCreateModal('event');
               }}
-              className="flex-1 flex items-center justify-center gap-2.5 py-2.5 px-4 rounded-l-2xl bg-[#1A73E8] hover:bg-[#1557B0] text-white font-medium text-sm shadow-md transition-all"
+              className="flex-1 flex items-center justify-center gap-2 py-2.5 pl-4 pr-3 hover:bg-[#1557B0] text-white font-semibold text-xs transition-colors"
             >
-              <Plus size={18} />
+              <Plus size={16} />
               <span>Criar</span>
             </button>
             <button
               data-testid={isMobileDrawer ? 'calendar-mobile-drawer-create-menu-btn' : 'calendar-create-menu-btn'}
               onClick={() => setShowCreateDropdown((v) => !v)}
-              className="py-2.5 px-2.5 rounded-r-2xl bg-[#1765CC] hover:bg-[#1557B0] text-white border-l border-white/20 shadow-md transition-all"
+              className="py-2.5 px-3 bg-[#1765CC] hover:bg-[#1557B0] text-white border-l border-white/20 transition-colors"
               title="Escolher tipo de registro"
+              aria-label="Opções de criação"
             >
-              <ChevronDown size={18} />
+              <ChevronDown size={15} />
             </button>
           </div>
 
           {showCreateDropdown && (
             <div
-              className={`absolute left-0 right-0 mt-2 rounded-2xl border ${cardSurface} shadow-2xl p-1.5 z-40 space-y-1`}
+              className={`absolute left-0 right-0 mt-2 rounded-2xl border ${cardSurface} shadow-2xl p-1.5 z-40 space-y-0.5`}
             >
               {(Object.keys(ENTRY_TYPE_META) as CalendarEntryType[]).map((tKey) => {
                 const meta = ENTRY_TYPE_META[tKey];
@@ -1587,10 +1627,10 @@ export default function CalendarApp({
                       if (isMobileDrawer) setShowMobileSidebar(false);
                       openCreateModal(tKey);
                     }}
-                    className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-left text-xs ${hoverItem} transition-colors`}
+                    className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-full text-left text-xs ${hoverItem} transition-colors`}
                   >
                     <span
-                      className="w-6 h-6 rounded-lg flex items-center justify-center text-white shrink-0"
+                      className="w-6 h-6 rounded-full flex items-center justify-center text-white shrink-0"
                       style={{ backgroundColor: meta.defaultColor }}
                     >
                       {meta.icon}
@@ -1606,9 +1646,13 @@ export default function CalendarApp({
           )}
         </div>
 
-        {/* Interactive Mini Calendar */}
-        <div>
-          <div className="flex items-center justify-between mb-2 px-1">
+        {/* Interactive Mini Calendar Card */}
+        <div
+          className={`rounded-2xl border p-3 ${
+            isDarkMode ? 'border-white/10 bg-white/[0.025]' : 'border-black/10 bg-white'
+          }`}
+        >
+          <div className="flex items-center justify-between mb-2.5 px-1">
             <span className="text-xs font-semibold">
               {MONTH_NAMES[miniCalMonth.getMonth()]} {miniCalMonth.getFullYear()}
             </span>
@@ -1617,24 +1661,24 @@ export default function CalendarApp({
                 onClick={() =>
                   setMiniCalMonth(new Date(miniCalMonth.getFullYear(), miniCalMonth.getMonth() - 1, 1))
                 }
-                className={`p-1.5 rounded ${hoverItem}`}
+                className={`p-1.5 rounded-full ${hoverItem}`}
                 aria-label="Mês anterior"
               >
-                <ChevronLeft size={14} />
+                <ChevronLeft size={13} />
               </button>
               <button
                 onClick={() =>
                   setMiniCalMonth(new Date(miniCalMonth.getFullYear(), miniCalMonth.getMonth() + 1, 1))
                 }
-                className={`p-1.5 rounded ${hoverItem}`}
+                className={`p-1.5 rounded-full ${hoverItem}`}
                 aria-label="Próximo mês"
               >
-                <ChevronRight size={14} />
+                <ChevronRight size={13} />
               </button>
             </div>
           </div>
 
-          <div className="grid grid-cols-7 text-center text-[10px] font-semibold opacity-60 mb-1">
+          <div className="grid grid-cols-7 text-center text-[10px] font-medium opacity-55 mb-1">
             {['D', 'S', 'T', 'Q', 'Q', 'S', 'S'].map((d, i) => (
               <span key={i}>{d}</span>
             ))}
@@ -1652,9 +1696,9 @@ export default function CalendarApp({
                   }}
                   className={`h-7 w-7 mx-auto rounded-full text-[11px] flex items-center justify-center transition-colors ${
                     isToday
-                      ? 'bg-[#1A73E8] text-white font-bold'
+                      ? 'bg-[#1A73E8] text-white font-semibold'
                       : isSelected
-                      ? 'bg-blue-500/25 text-blue-400 font-semibold'
+                      ? 'bg-blue-500/20 text-blue-500 font-semibold'
                       : cell.inMonth
                       ? hoverItem
                       : 'opacity-30'
@@ -1667,23 +1711,25 @@ export default function CalendarApp({
           </div>
         </div>
 
-        {/* Reunir-se com... (Meet with people) */}
+        {/* Reunir-se com... pill search */}
         <div className="space-y-1.5">
-          <label className={`text-[11px] font-semibold uppercase tracking-wider ${textMuted}`}>
-            Reunir-se com...
-          </label>
-          <div className={`flex items-center gap-2 px-2.5 py-1.5 rounded-xl border ${borderSubtle}`}>
+          <div
+            className={`flex items-center gap-2 px-3 py-2 rounded-full border ${
+              isDarkMode ? 'border-white/10 bg-white/[0.03]' : 'border-black/10 bg-white'
+            }`}
+          >
             <Users size={13} className={textMuted} />
             <input
               type="text"
               value={meetWithQuery}
               onChange={(e) => setMeetWithQuery(e.target.value)}
-              placeholder="Pesquisar pessoas..."
+              placeholder="Reunir-se com..."
+              aria-label="Reunir-se com..."
               className="bg-transparent text-xs outline-none w-full"
             />
           </div>
           {contactSuggestions.length > 0 && (
-            <div className={`rounded-xl border ${cardSurface} p-1 space-y-0.5 shadow-lg`}>
+            <div className={`rounded-2xl border ${cardSurface} p-1 space-y-0.5 shadow-lg`}>
               {contactSuggestions.map((c) => (
                 <button
                   key={c.email}
@@ -1693,9 +1739,9 @@ export default function CalendarApp({
                     if (isMobileDrawer) setShowMobileSidebar(false);
                     openCreateModal('event', currentDate, 10, c);
                   }}
-                  className={`w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-left text-xs ${hoverItem}`}
+                  className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded-full text-left text-xs ${hoverItem}`}
                 >
-                  <div className="w-5 h-5 rounded-full bg-blue-600 text-white text-[10px] font-bold flex items-center justify-center">
+                  <div className="w-5 h-5 rounded-full bg-blue-600 text-white text-[10px] font-bold flex items-center justify-center shrink-0">
                     {c.name[0]}
                   </div>
                   <div className="min-w-0 flex-1">
@@ -1708,31 +1754,34 @@ export default function CalendarApp({
           )}
         </div>
 
-        {/* Minhas Agendas */}
-        <div className="space-y-2">
-          <div className="flex items-center justify-between">
-            <span className={`text-[11px] font-semibold uppercase tracking-wider ${textMuted}`}>
-              Minhas agendas
-            </span>
+        {/* Minhas agendas */}
+        <div className="space-y-2.5">
+          <div className="flex items-center justify-between px-1">
+            <span className={`text-xs font-semibold ${textMuted}`}>Minhas agendas</span>
             <button
               data-testid={isMobileDrawer ? 'mobile-add-calendar-btn' : 'add-calendar-btn'}
               onClick={() => setShowNewCalendarInput((v) => !v)}
-              className={`p-1.5 rounded ${hoverItem}`}
+              className={`p-1.5 rounded-full ${hoverItem}`}
               title="Adicionar nova agenda"
+              aria-label="Adicionar nova agenda"
             >
               <Plus size={13} />
             </button>
           </div>
 
           {showNewCalendarInput && (
-            <div className={`p-2 rounded-xl border ${borderSubtle} space-y-2`}>
+            <div
+              className={`p-2.5 rounded-2xl border ${
+                isDarkMode ? 'border-white/10 bg-white/[0.03]' : 'border-black/10 bg-white'
+              } space-y-2`}
+            >
               <input
                 data-testid={isMobileDrawer ? 'mobile-new-calendar-name-input' : 'new-calendar-name-input'}
                 type="text"
                 value={newCalendarName}
                 onChange={(e) => setNewCalendarName(e.target.value)}
                 placeholder="Nome da agenda..."
-                className={`w-full px-2 py-1.5 rounded text-xs border ${borderSubtle} bg-transparent outline-none`}
+                className={`w-full px-3 py-1.5 rounded-full text-xs border ${borderSubtle} bg-transparent outline-none`}
               />
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-1.5">
@@ -1741,8 +1790,8 @@ export default function CalendarApp({
                       key={hex}
                       type="button"
                       onClick={() => setNewCalendarColor(hex)}
-                      className={`w-5 h-5 rounded-full ${
-                        newCalendarColor === hex ? 'ring-2 ring-white scale-110' : ''
+                      className={`w-4 h-4 rounded-full ${
+                        newCalendarColor === hex ? 'ring-2 ring-blue-500 scale-110' : ''
                       }`}
                       style={{ backgroundColor: hex }}
                     />
@@ -1751,7 +1800,7 @@ export default function CalendarApp({
                 <button
                   data-testid={isMobileDrawer ? 'mobile-save-new-calendar-btn' : 'save-new-calendar-btn'}
                   onClick={handleCreateNewCalendar}
-                  className="px-2.5 py-1 rounded-lg bg-[#1A73E8] text-white text-[11px] font-medium"
+                  className="px-3 py-1 rounded-full bg-[#1A73E8] text-white text-[11px] font-medium"
                 >
                   Criar
                 </button>
@@ -1759,11 +1808,16 @@ export default function CalendarApp({
             </div>
           )}
 
-          <div className="space-y-3">
+          <div className="space-y-2">
             {groupedAccountCalendars.map((group) => (
-              <div key={group.groupKey} className="space-y-1">
+              <div
+                key={group.groupKey}
+                className={`rounded-2xl border p-2 space-y-1 ${
+                  isDarkMode ? 'border-white/10 bg-white/[0.02]' : 'border-black/10 bg-white'
+                }`}
+              >
                 {groupedAccountCalendars.length > 1 && (
-                  <div className={`flex items-center gap-1.5 px-2 pt-1 text-[10px] font-semibold uppercase tracking-wide ${textMuted}`}>
+                  <div className={`flex items-center gap-1.5 px-1.5 pb-1 text-[11px] font-semibold ${textMuted}`}>
                     <span
                       className="w-2 h-2 rounded-full shrink-0"
                       style={{ backgroundColor: group.color }}
@@ -1780,9 +1834,9 @@ export default function CalendarApp({
                   return (
                     <div
                       key={cal.id}
-                      className={`group flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs ${hoverItem}`}
+                      className={`group flex items-center gap-1.5 px-2 py-1 rounded-full text-xs ${hoverItem}`}
                     >
-                      <label className="flex items-center gap-2.5 flex-1 min-w-0 cursor-pointer">
+                      <label className="flex items-center gap-2 flex-1 min-w-0 cursor-pointer">
                         <input
                           type="checkbox"
                           checked={cal.checked}
@@ -1790,13 +1844,13 @@ export default function CalendarApp({
                           className="sr-only"
                         />
                         <span
-                          className="w-4 h-4 rounded flex items-center justify-center border transition-all shrink-0"
+                          className="w-3.5 h-3.5 rounded-md flex items-center justify-center border transition-all shrink-0"
                           style={{
                             backgroundColor: cal.checked ? cal.color : 'transparent',
                             borderColor: cal.color,
                           }}
                         >
-                          {cal.checked && <Check size={11} className="text-white stroke-[3]" />}
+                          {cal.checked && <Check size={10} className="text-white stroke-[3]" />}
                         </span>
                         <span className="min-w-0 flex-1">
                           <span className="block truncate">{cal.name}</span>
@@ -1813,7 +1867,7 @@ export default function CalendarApp({
                           data-testid={`delete-calendar-${cal.id}`}
                           onClick={() => handleDeleteCalendar(cal.id)}
                           title={`Remover agenda ${cal.name}`}
-                          className="p-1 rounded opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 hover:bg-red-500/20 hover:text-red-400 transition-all shrink-0"
+                          className="p-1 rounded-full opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 hover:bg-red-500/20 hover:text-red-400 transition-all shrink-0"
                         >
                           <Trash2 size={12} />
                         </button>
@@ -1827,100 +1881,102 @@ export default function CalendarApp({
         </div>
       </div>
 
-      {/* World Clock Widget + Mobile ICS actions */}
-      <div className={`mt-6 pt-4 border-t ${borderSubtle} space-y-3`}>
-        {isMobileDrawer && (
-          <div className="flex items-center gap-2 pb-2 border-b border-white/10">
-            <button
-              type="button"
-              onClick={() => {
-                setShowMobileSidebar(false);
-                icsFileInputRef.current?.click();
-              }}
-              className={`flex-1 py-1.5 px-2 rounded-lg border ${borderSubtle} ${hoverItem} text-xs flex items-center justify-center gap-1.5`}
-            >
-              <Upload size={13} /> Importar .ics
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setShowMobileSidebar(false);
-                handleExportICS();
-              }}
-              className={`flex-1 py-1.5 px-2 rounded-lg border ${borderSubtle} ${hoverItem} text-xs flex items-center justify-center gap-1.5`}
-            >
-              <Download size={13} /> Exportar .ics
-            </button>
-          </div>
-        )}
-        <div className="space-y-2">
-          <div className="flex items-center justify-between gap-1.5">
-            <div className="flex items-center gap-1.5">
-              <Globe size={13} className={textMuted} />
-              <span className={`text-[11px] font-semibold uppercase tracking-wider ${textMuted}`}>
-                Relógio mundial
-              </span>
-            </div>
-            {secondaryTimeZone && (
+      {/* Optional World Clock + Mobile ICS actions */}
+      {(showWorldClock || isMobileDrawer) && (
+        <div className={`mt-5 pt-4 border-t ${borderSubtle} space-y-3`}>
+          {isMobileDrawer && (
+            <div className="flex items-center gap-2 pb-2 border-b border-current/10">
               <button
                 type="button"
-                onClick={() => handleToggleSecondaryTimeZone(secondaryTimeZone)}
-                className="text-[10px] text-[#1A73E8] hover:underline"
-                title="Ocultar fuso secundário da grade"
+                onClick={() => {
+                  setShowMobileSidebar(false);
+                  icsFileInputRef.current?.click();
+                }}
+                className={`flex-1 py-1.5 px-2.5 rounded-full border ${borderSubtle} ${hoverItem} text-xs flex items-center justify-center gap-1.5`}
               >
-                Ocultar
+                <Upload size={13} /> Importar .ics
               </button>
-            )}
-          </div>
-          <div className="space-y-1">
-            {WORLD_CLOCKS.map((wc) => {
-              let formatted = '';
-              try {
-                formatted = new Intl.DateTimeFormat('pt-BR', {
-                  hour: '2-digit',
-                  minute: '2-digit',
-                  timeZone: wc.tz,
-                }).format(nowTick);
-              } catch {
-                formatted = nowTick.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
-              }
-              const isPinned = secondaryTimeZone === wc.tz;
-              return (
-                <button
-                  key={wc.city}
-                  type="button"
-                  data-testid={`world-clock-${wc.tz.replace(/\//g, '_')}`}
-                  onClick={() => handleToggleSecondaryTimeZone(wc.tz)}
-                  title={isPinned ? 'Remover da grade' : `Mostrar ${wc.city} como fuso secundário na grade`}
-                  className={`w-full flex items-center justify-between text-xs px-1.5 py-1 rounded-lg transition-colors ${
-                    isPinned
-                      ? isDarkMode
-                        ? 'bg-blue-500/15 text-blue-300 font-medium'
-                        : 'bg-blue-50 text-blue-700 font-medium'
-                      : hoverItem
-                  }`}
-                >
-                  <span className={isPinned ? '' : textMuted}>{wc.city}</span>
-                  <span className="font-mono font-medium">{formatted}</span>
-                </button>
-              );
-            })}
-          </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowMobileSidebar(false);
+                  handleExportICS();
+                }}
+                className={`flex-1 py-1.5 px-2.5 rounded-full border ${borderSubtle} ${hoverItem} text-xs flex items-center justify-center gap-1.5`}
+              >
+                <Download size={13} /> Exportar .ics
+              </button>
+            </div>
+          )}
+          {showWorldClock && (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-1.5 px-1">
+                <div className="flex items-center gap-1.5">
+                  <Globe size={13} className={textMuted} />
+                  <span className={`text-xs font-semibold ${textMuted}`}>Relógio mundial</span>
+                </div>
+                {secondaryTimeZone && (
+                  <button
+                    type="button"
+                    onClick={() => handleToggleSecondaryTimeZone(secondaryTimeZone)}
+                    className="text-[10px] text-[#1A73E8] hover:underline"
+                    title="Ocultar fuso secundário da grade"
+                  >
+                    Ocultar
+                  </button>
+                )}
+              </div>
+              <div className="space-y-1">
+                {WORLD_CLOCKS.map((wc) => {
+                  let formatted = '';
+                  try {
+                    formatted = new Intl.DateTimeFormat('pt-BR', {
+                      hour: '2-digit',
+                      minute: '2-digit',
+                      timeZone: wc.tz,
+                    }).format(nowTick);
+                  } catch {
+                    formatted = nowTick.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+                  }
+                  const isPinned = secondaryTimeZone === wc.tz;
+                  return (
+                    <button
+                      key={wc.city}
+                      type="button"
+                      data-testid={`world-clock-${wc.tz.replace(/\//g, '_')}`}
+                      onClick={() => handleToggleSecondaryTimeZone(wc.tz)}
+                      title={isPinned ? 'Remover da grade' : `Mostrar ${wc.city} como fuso secundário na grade`}
+                      className={`w-full flex items-center justify-between text-xs px-2.5 py-1 rounded-full transition-colors ${
+                        isPinned
+                          ? isDarkMode
+                            ? 'bg-blue-500/15 text-blue-300 font-medium'
+                            : 'bg-blue-50 text-blue-700 font-medium'
+                          : hoverItem
+                      }`}
+                    >
+                      <span className={isPinned ? '' : textMuted}>{wc.city}</span>
+                      <span className="font-mono font-medium">{formatted}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
-      </div>
+      )}
     </>
   );
 
   return (
     <div className={`flex-1 flex flex-col h-full overflow-hidden select-none relative ${bgMain}`}>
       {/* TOP HEADER BAR */}
-      <header className={`min-h-14 px-3 sm:px-5 py-2 border-b ${borderSubtle} flex flex-wrap items-center justify-between gap-2 sm:gap-3 shrink-0`}>
-        <div className="flex items-center gap-1.5 sm:gap-3 min-w-0">
+      <header className={`min-h-14 px-3 sm:px-5 py-2 border-b ${borderSubtle} flex flex-wrap items-center justify-between gap-2 sm:gap-3 shrink-0 relative z-40`}>
+        <div className="flex items-center gap-1.5 sm:gap-2.5 min-w-0">
           <button
             type="button"
             data-testid="calendar-mobile-menu-btn"
             onClick={() => setShowMobileSidebar((v) => !v)}
-            className={`md:hidden p-2 rounded-lg border ${borderSubtle} ${hoverItem} min-w-[32px] min-h-[32px] flex items-center justify-center shrink-0`}
+            className={`md:hidden w-9 h-9 rounded-full border ${borderSubtle} ${hoverItem} flex items-center justify-center shrink-0`}
             title="Abrir menu de agendas"
             aria-label="Abrir menu de agendas"
           >
@@ -1928,7 +1984,7 @@ export default function CalendarApp({
           </button>
 
           <div className="flex items-center gap-2 pr-1 shrink-0">
-            <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-blue-500/15 border border-blue-500/30 flex items-center justify-center shrink-0">
+            <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-full bg-blue-500/15 border border-blue-500/30 flex items-center justify-center shrink-0">
               <GoogleIcons.Calendar className="w-4 h-4 sm:w-5 sm:h-5" />
             </div>
             <div className="hidden sm:block">
@@ -1939,7 +1995,7 @@ export default function CalendarApp({
           <button
             data-testid="calendar-today-btn"
             onClick={handleToday}
-            className={`px-2.5 sm:px-3.5 py-1.5 rounded-lg text-xs font-medium border ${borderSubtle} ${hoverItem} transition-colors min-h-[32px] shrink-0`}
+            className={`px-3.5 h-8 rounded-full text-xs font-medium border ${borderSubtle} ${hoverItem} transition-colors shrink-0`}
             title="Ir para hoje (Atalho: T)"
           >
             Hoje
@@ -1949,18 +2005,18 @@ export default function CalendarApp({
             <button
               data-testid="calendar-prev-btn"
               onClick={() => handleNavigate(-1)}
-              className={`p-1.5 rounded-full ${hoverItem} transition-colors min-w-[30px] min-h-[30px] flex items-center justify-center`}
+              className={`w-8 h-8 rounded-full ${hoverItem} transition-colors flex items-center justify-center`}
               title="Período anterior"
             >
-              <ChevronLeft size={17} />
+              <ChevronLeft size={16} />
             </button>
             <button
               data-testid="calendar-next-btn"
               onClick={() => handleNavigate(1)}
-              className={`p-1.5 rounded-full ${hoverItem} transition-colors min-w-[30px] min-h-[30px] flex items-center justify-center`}
+              className={`w-8 h-8 rounded-full ${hoverItem} transition-colors flex items-center justify-center`}
               title="Próximo período"
             >
-              <ChevronRight size={17} />
+              <ChevronRight size={16} />
             </button>
           </div>
 
@@ -1970,87 +2026,118 @@ export default function CalendarApp({
           >
             {headerTitle}
           </h2>
-          {crossAccountConflictInfo.firstConflictingEvent && (
-            <button
-              type="button"
-              data-testid="calendar-cross-account-conflicts"
-              onClick={() => setSelectedEvent(crossAccountConflictInfo.firstConflictingEvent)}
-              title="Existem compromissos em contas diferentes no mesmo horário. Clique para revisar."
-              className={`hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-semibold shrink-0 transition-colors cursor-pointer ${
-                isDarkMode
-                  ? 'border-amber-400/40 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25'
-                  : 'border-amber-400/80 bg-amber-50 text-amber-800 hover:bg-amber-100'
-              }`}
-            >
-              <AlertTriangle size={12} className="shrink-0" />
-              <span>Conflito entre contas ({crossAccountConflictInfo.totalConflictingEvents})</span>
-            </button>
-          )}
         </div>
 
-        {/* Search + Account Switcher + View Switcher + Utilities */}
-        <div className="flex items-center gap-1.5 sm:gap-2.5 w-full sm:w-auto justify-between sm:justify-end">
-          <AccountSwitcherBar
-            accounts={effectiveAccounts}
-            selectedAccountId={selectedAccountId}
-            onSelectAccount={setSelectedAccountId}
-            onAddAccount={() => handleAddGoogleAccount()}
-            onReconnectAccount={(acc) => handleAddGoogleAccount(acc.email)}
-            onRemoveAccount={handleRemoveGoogleAccount}
-            isDarkMode={isDarkMode}
-            busy={isAddingAccount}
-            compact
-            alignRight={false}
-          />
+        {/* Right Controls: Expandable Search Sphere + Soft Pill View Switcher + Refresh + Settings + Close */}
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          {/* Expandable Search Sphere */}
           <div
-            className={`flex items-center gap-2 px-2.5 py-1.5 rounded-xl border ${borderSubtle} ${
-              isDarkMode ? 'bg-white/5' : 'bg-black/[0.03]'
-            } flex-1 sm:flex-none sm:w-40 lg:w-48 xl:w-56 min-w-0`}
+            ref={calSearchRef}
+            onMouseEnter={() => setShowCalSearch(true)}
+            onMouseLeave={() => {
+              if (!searchQuery && document.activeElement?.getAttribute('data-cal-search') !== 'true') {
+                setShowCalSearch(false);
+              }
+            }}
+            className={`h-9 rounded-full border flex items-center transition-all duration-200 overflow-hidden ${
+              showCalSearch || searchQuery.trim().length > 0
+                ? isDarkMode
+                  ? 'w-44 sm:w-56 px-3 gap-2 bg-white/10 border-white/20 text-white'
+                  : 'w-44 sm:w-56 px-3 gap-2 bg-white border-black/15 text-[#202124] shadow-xs'
+                : isDarkMode
+                ? 'w-9 justify-center bg-white/5 hover:bg-white/10 border-white/10 text-white/80 cursor-pointer'
+                : 'w-9 justify-center bg-black/[0.04] hover:bg-black/[0.08] border-black/10 text-[#5F6368] cursor-pointer'
+            }`}
           >
-            <Search size={14} className={`${textMuted} shrink-0`} />
+            <Search size={15} className="shrink-0 opacity-75" />
             <input
               data-testid="calendar-search-input"
+              data-cal-search="true"
               type="text"
               value={searchQuery}
+              onFocus={() => setShowCalSearch(true)}
+              onBlur={() => {
+                if (!searchQuery) setShowCalSearch(false);
+              }}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Pesquisar eventos..."
-              className="bg-transparent text-xs outline-none w-full min-w-0 placeholder:text-gray-400"
+              placeholder="Buscar"
+              aria-label="Buscar eventos na agenda"
+              className={`bg-transparent text-xs outline-none transition-all min-w-0 ${
+                showCalSearch || searchQuery.trim().length > 0 ? 'w-full opacity-100' : 'w-0 opacity-0 pointer-events-none'
+              }`}
             />
             {searchQuery && (
-              <button onClick={() => setSearchQuery('')} className="opacity-60 hover:opacity-100 shrink-0">
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                aria-label="Limpar busca"
+                className="opacity-60 hover:opacity-100 shrink-0"
+              >
                 <X size={13} />
               </button>
             )}
           </div>
 
-          {/* Compact View Selector on Tablet / Mobile */}
-          <select
-            data-testid="calendar-view-select"
-            aria-label="Modo de visualização"
-            value={viewMode}
-            onChange={(e) => setViewMode(e.target.value as CalendarViewMode)}
-            className={`lg:hidden px-2 py-1.5 rounded-xl border text-xs font-medium outline-none min-h-[32px] shrink-0 ${borderSubtle} ${
-              isDarkMode ? 'bg-[#20232B] text-[#E8EAED]' : 'bg-white text-[#202124]'
-            }`}
-          >
-            {VIEW_MODE_OPTIONS.map((v) => (
-              <option key={v.id} value={v.id}>
-                {v.label}
-              </option>
-            ))}
-          </select>
+          {/* Mobile/Tablet View Switcher Pill + Popover */}
+          <div ref={mobileViewMenuRef} className="relative lg:hidden">
+            <button
+              type="button"
+              data-testid="calendar-view-select"
+              aria-label="Modo de visualização"
+              onClick={() => setShowMobileViewMenu((v) => !v)}
+              className={`px-3 h-9 rounded-full border text-xs font-medium flex items-center gap-1.5 ${borderSubtle} ${
+                isDarkMode ? 'bg-white/5 text-[#E8EAED]' : 'bg-white text-[#202124]'
+              }`}
+            >
+              <span>{VIEW_MODE_OPTIONS.find((v) => v.id === viewMode)?.label || 'Semana'}</span>
+              <ChevronDown size={12} className="opacity-60" />
+            </button>
 
-          {/* 6 Native View Modes Switcher on Desktop */}
-          <div className={`hidden lg:flex items-center p-1 rounded-xl border ${borderSubtle} ${isDarkMode ? 'bg-black/25' : 'bg-gray-100'} shrink-0`}>
+            {showMobileViewMenu && (
+              <div
+                className={`absolute right-0 top-full mt-1.5 w-40 rounded-2xl border shadow-2xl z-50 p-1 space-y-0.5 ${cardSurface}`}
+              >
+                {VIEW_MODE_OPTIONS.map((v) => (
+                  <button
+                    key={`mob_v_${v.id}`}
+                    type="button"
+                    onClick={() => {
+                      setViewMode(v.id);
+                      setShowMobileViewMenu(false);
+                    }}
+                    className={`w-full text-left px-3 py-1.5 rounded-full text-xs flex items-center justify-between transition-colors ${
+                      viewMode === v.id
+                        ? isDarkMode
+                          ? 'bg-blue-500/20 text-blue-300 font-semibold'
+                          : 'bg-blue-50 text-[#1A73E8] font-semibold'
+                        : hoverItem
+                    }`}
+                  >
+                    <span>{v.label}</span>
+                    {viewMode === v.id && <Check size={12} />}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* 6 Native View Modes Pill Switcher on Desktop */}
+          <div
+            className={`hidden lg:flex items-center p-1 rounded-full border ${borderSubtle} ${
+              isDarkMode ? 'bg-white/[0.04]' : 'bg-black/[0.04]'
+            } shrink-0`}
+          >
             {VIEW_MODE_OPTIONS.map((v) => (
               <button
                 key={v.id}
                 data-testid={`calendar-view-${v.id}`}
                 onClick={() => setViewMode(v.id)}
                 title={`${v.label} (Atalho: ${v.shortcut})`}
-                className={`px-2.5 py-1 rounded-lg text-xs font-medium ${
+                className={`px-3 h-7 rounded-full text-xs font-medium transition-all ${
                   viewMode === v.id
-                    ? 'bg-[#1A73E8] text-white shadow-sm'
+                    ? isDarkMode
+                      ? 'bg-white/15 text-white shadow-xs'
+                      : 'bg-white text-[#1A73E8] shadow-xs'
                     : `${textMuted} hover:text-current`
                 }`}
               >
@@ -2064,7 +2151,7 @@ export default function CalendarApp({
             type="button"
             data-testid="calendar-mobile-create-btn"
             onClick={() => openCreateModal('event')}
-            className="md:hidden px-2.5 py-1.5 rounded-xl bg-[#1A73E8] hover:bg-[#1557B0] text-white text-xs font-semibold flex items-center gap-1 min-h-[32px] shrink-0"
+            className="md:hidden px-3 h-9 rounded-full bg-[#1A73E8] hover:bg-[#1557B0] text-white text-xs font-semibold flex items-center gap-1 shrink-0"
             title="Criar evento"
           >
             <Plus size={14} />
@@ -2084,7 +2171,7 @@ export default function CalendarApp({
             data-testid="calendar-refresh-btn"
             onClick={handleSyncCalendar}
             disabled={isSyncingCalendar}
-            className={`p-2 rounded-lg border ${borderSubtle} ${hoverItem} transition-colors flex items-center justify-center min-w-[32px] min-h-[32px] shrink-0 disabled:opacity-60`}
+            className={`w-9 h-9 rounded-full border ${borderSubtle} ${hoverItem} transition-colors flex items-center justify-center shrink-0 disabled:opacity-60`}
             title={
               lastCalendarSyncAt
                 ? `Atualizar agenda (Última sincronização: ${new Date(lastCalendarSyncAt).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })})`
@@ -2095,46 +2182,113 @@ export default function CalendarApp({
             <RefreshCw size={15} className={isSyncingCalendar ? 'animate-spin text-[#1A73E8]' : ''} />
           </button>
 
-          <button
-            data-testid="calendar-import-ics-btn"
-            onClick={() => icsFileInputRef.current?.click()}
-            className={`hidden sm:flex p-2 rounded-lg border ${borderSubtle} ${hoverItem} transition-colors items-center justify-center shrink-0`}
-            title="Importar agenda (.ics)"
-            aria-label="Importar agenda (.ics)"
-          >
-            <Upload size={15} />
-          </button>
+          {/* Settings Gear Sphere + Consolidated Popover (Accounts, World Clock toggle, ICS, Print, Shortcuts) */}
+          <div ref={calendarSettingsRef} className="relative">
+            <button
+              type="button"
+              aria-label="Configurações da Agenda"
+              title="Configurações da Agenda"
+              onClick={() => setShowCalendarSettingsMenu((v) => !v)}
+              className={`w-9 h-9 rounded-full border ${borderSubtle} transition-colors flex items-center justify-center shrink-0 ${
+                showCalendarSettingsMenu
+                  ? isDarkMode
+                    ? 'bg-blue-500/20 text-blue-300 border-blue-400/40'
+                    : 'bg-blue-50 text-[#1A73E8] border-blue-200'
+                  : hoverItem
+              }`}
+            >
+              <Settings size={15} />
+            </button>
 
-          <button
-            data-testid="calendar-export-ics-btn"
-            onClick={handleExportICS}
-            className={`hidden sm:flex p-2 rounded-lg border ${borderSubtle} ${hoverItem} transition-colors items-center justify-center shrink-0`}
-            title="Exportar agenda (.ics)"
-          >
-            <Download size={15} />
-          </button>
+            {showCalendarSettingsMenu && (
+              <div
+                className={`absolute right-0 top-full mt-2 w-72 sm:w-80 rounded-2xl border ${cardSurface} shadow-2xl z-50 p-3 space-y-3`}
+              >
+                <div className="space-y-1.5">
+                  <div className={`text-xs font-semibold ${textMuted}`}>Contas conectadas</div>
+                  <AccountSwitcherBar
+                    accounts={effectiveAccounts}
+                    selectedAccountId={selectedAccountId}
+                    onSelectAccount={setSelectedAccountId}
+                    onAddAccount={() => handleAddGoogleAccount()}
+                    onReconnectAccount={(acc) => handleAddGoogleAccount(acc.email)}
+                    onRemoveAccount={handleRemoveGoogleAccount}
+                    isDarkMode={isDarkMode}
+                    busy={isAddingAccount}
+                    compact
+                    alignRight={false}
+                  />
+                </div>
 
-          <button
-            onClick={() => window.print()}
-            className={`hidden md:flex p-2 rounded-lg border ${borderSubtle} ${hoverItem} transition-colors items-center justify-center shrink-0`}
-            title="Imprimir agenda"
-          >
-            <Printer size={15} />
-          </button>
+                <div className={`pt-2 border-t ${borderSubtle}`}>
+                  <label className={`flex items-center justify-between gap-2 px-2 py-1.5 rounded-full cursor-pointer text-xs ${hoverItem}`}>
+                    <span className="flex items-center gap-2 font-medium">
+                      <Globe size={14} className={textMuted} />
+                      <span>Relógio mundial</span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={showWorldClock}
+                      onChange={(e) => setShowWorldClock(e.target.checked)}
+                      className="rounded accent-[#1A73E8]"
+                    />
+                  </label>
+                </div>
 
-          <button
-            data-testid="calendar-shortcuts-btn"
-            onClick={() => setShowShortcutsModal(true)}
-            className={`hidden md:flex p-2 rounded-lg border ${borderSubtle} ${hoverItem} transition-colors items-center justify-center shrink-0`}
-            title="Atalhos de teclado (?)"
-          >
-            <HelpCircle size={15} />
-          </button>
+                <div className={`pt-2 border-t ${borderSubtle} space-y-1`}>
+                  <button
+                    type="button"
+                    data-testid="calendar-import-ics-btn"
+                    onClick={() => {
+                      setShowCalendarSettingsMenu(false);
+                      icsFileInputRef.current?.click();
+                    }}
+                    className={`w-full text-left px-3 py-1.5 rounded-full text-xs flex items-center gap-2 ${hoverItem}`}
+                  >
+                    <Upload size={14} /> <span>Importar agenda (.ics)</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="calendar-export-ics-btn"
+                    onClick={() => {
+                      setShowCalendarSettingsMenu(false);
+                      handleExportICS();
+                    }}
+                    className={`w-full text-left px-3 py-1.5 rounded-full text-xs flex items-center gap-2 ${hoverItem}`}
+                  >
+                    <Download size={14} /> <span>Exportar agenda (.ics)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowCalendarSettingsMenu(false);
+                      window.print();
+                    }}
+                    className={`w-full text-left px-3 py-1.5 rounded-full text-xs flex items-center gap-2 ${hoverItem}`}
+                  >
+                    <Printer size={14} /> <span>Imprimir agenda</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="calendar-shortcuts-btn"
+                    onClick={() => {
+                      setShowCalendarSettingsMenu(false);
+                      setShowShortcutsModal(true);
+                    }}
+                    className={`w-full text-left px-3 py-1.5 rounded-full text-xs flex items-center gap-2 ${hoverItem}`}
+                  >
+                    <HelpCircle size={14} /> <span>Atalhos de teclado (?)</span>
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
 
           <button
             onClick={onClose}
-            className={`p-2 rounded-lg border ${borderSubtle} hover:bg-red-500/20 hover:text-red-400 transition-colors min-w-[32px] min-h-[32px] flex items-center justify-center shrink-0`}
+            className={`w-9 h-9 rounded-full border ${borderSubtle} hover:bg-red-500/20 hover:text-red-400 transition-colors flex items-center justify-center shrink-0`}
             title="Fechar Agenda"
+            aria-label="Fechar Agenda"
           >
             <X size={15} />
           </button>
@@ -2160,7 +2314,7 @@ export default function CalendarApp({
               className={`relative z-10 w-72 max-w-[85%] h-full border-r ${bgSidebar} flex flex-col justify-between overflow-y-auto custom-scrollbar p-4 shadow-2xl`}
             >
               <div className="flex items-center justify-between mb-3 pb-2 border-b border-white/10">
-                <span className="text-xs font-semibold uppercase tracking-wider opacity-80">Agendas & Navegação</span>
+                <span className="text-xs font-semibold opacity-80">Agendas e navegação</span>
                 <button
                   type="button"
                   onClick={() => setShowMobileSidebar(false)}
@@ -2871,7 +3025,7 @@ export default function CalendarApp({
                     <div className="space-y-1.5" data-testid="event-detail-attachments">
                       <div className="flex items-center gap-1.5">
                         <Paperclip size={13} className={textMuted} />
-                        <span className={`font-semibold uppercase tracking-wider text-[10px] ${textMuted}`}>
+                        <span className={`font-semibold text-[11px] ${textMuted}`}>
                           Anexos ({selectedEvent.attachments.length})
                         </span>
                       </div>
@@ -2944,8 +3098,8 @@ export default function CalendarApp({
                   {selectedEvent.guests && selectedEvent.guests.length > 0 && (
                     <div className="space-y-2">
                       <div className="flex items-center justify-between gap-2">
-                        <span className={`font-semibold uppercase tracking-wider text-[10px] ${textMuted}`}>
-                          {selectedEvent.guests.length} Convidado(s)
+                        <span className={`font-semibold text-[11px] ${textMuted}`}>
+                          {selectedEvent.guests.length} convidado(s)
                         </span>
                         <button
                           onClick={() => {
@@ -3213,7 +3367,7 @@ export default function CalendarApp({
                         : `border-transparent ${textMuted}`
                     }`}
                   >
-                    <Sparkles size={13} />
+                    <Clock size={13} />
                     Encontrar um horário
                   </button>
                 </div>

@@ -8,14 +8,14 @@ import {
   Paperclip as PaperclipIcon,
   Bold, Italic, Underline, List as ListIcon,
   ChevronDown, ChevronUp, Check, Copy,
-  Download, Sparkles, Archive, Reply, Forward,
+  Download, Archive, Reply, Forward,
   LayoutTemplate, Video,
   Bookmark, RotateCcw,
   Minimize2, Maximize2, Printer, Pencil,
   Smile, RemoveFormatting, RefreshCw,
   Loader2, MailOpen, Wand2, Globe, Lock, ShieldAlert, ReplyAll,
   Pin, VolumeX, Keyboard, Link as LinkIcon, ExternalLink,
-  Upload, Users, UserPlus, HardDrive
+  Upload, Users, UserPlus, HardDrive, MoreHorizontal, Filter
 } from 'lucide-react';
 import { GoogleIcons } from '../GoogleIcons';
 import {
@@ -317,7 +317,6 @@ export default function MailApp({
     bridge.getConnectedAccounts({ capability: 'mail' }),
   );
   const [selectedAccountId, setSelectedAccountId] = useState<'all' | string>('all');
-  const [showAccountMenu, setShowAccountMenu] = useState(false);
   const [isAddingAccount, setIsAddingAccount] = useState(false);
   const [composeAccountId, setComposeAccountId] = useState<string>('');
   const [composeFromAlias, setComposeFromAlias] = useState<string>('');
@@ -330,8 +329,6 @@ export default function MailApp({
   const [editingLabelId, setEditingLabelId] = useState<string | null>(null);
   const [editingLabelName, setEditingLabelName] = useState<string>('');
   const [editingLabelColor, setEditingLabelColor] = useState<string>('text-blue-400');
-  const accountMenuRef = useRef<HTMLDivElement>(null);
-  const emlInputRef = useRef<HTMLInputElement>(null);
   const [syncMeta, setSyncMeta] = useState<GmailSyncMeta>(() => bridge.getGmailSyncMeta('all'));
   const [isSyncing, setIsSyncing] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
@@ -379,9 +376,28 @@ export default function MailApp({
   const [showBatchLabelMenu, setShowBatchLabelMenu] = useState(false);
   const [showSnoozeMenu, setShowSnoozeMenu] = useState(false);
 
-  // Quick Reply State
+  // Quick Reply & Minimalist Shell State
   const [quickReplyText, setQuickReplyText] = useState('');
   const [isQuickReplying, setIsQuickReplying] = useState(false);
+  const [quickReplyAttachments, setQuickReplyAttachments] = useState<
+    { file?: File; name: string; size: string; mimeType?: string; data?: string }[]
+  >([]);
+  const [showQuickReplyEmoji, setShowQuickReplyEmoji] = useState(false);
+  const [showHeaderSearch, setShowHeaderSearch] = useState(false);
+  const [unifiedFilterOpen, setUnifiedFilterOpen] = useState(false);
+  const [densityMenuOpen, setDensityMenuOpen] = useState(false);
+  const [moreActionsOpen, setMoreActionsOpen] = useState(false);
+  const [mailSplitPct, setMailSplitPct] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('workspace_mail_split_pct_v1'));
+      return Number.isFinite(saved) && saved >= 26 && saved <= 65 ? saved : 42;
+    } catch {
+      return 42;
+    }
+  });
+  const [isDesktopViewport, setIsDesktopViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
+  );
 
   // Composer State (templates persisted in localStorage)
   const [templates, setTemplates] = useState(() => {
@@ -470,6 +486,14 @@ export default function MailApp({
 
   const editorRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const quickReplyEditorRef = useRef<HTMLDivElement>(null);
+  const quickReplyFileInputRef = useRef<HTMLInputElement>(null);
+  const splitContainerRef = useRef<HTMLDivElement>(null);
+  const isResizingSplitRef = useRef<boolean>(false);
+  const headerSearchRef = useRef<HTMLDivElement>(null);
+  const unifiedFilterRef = useRef<HTMLDivElement>(null);
+  const densityMenuRef = useRef<HTMLDivElement>(null);
+  const moreActionsRef = useRef<HTMLDivElement>(null);
 
   const toast = (msg: string) => {
     if (showToast) showToast(msg);
@@ -505,6 +529,40 @@ export default function MailApp({
   onUpdateEmailsRef.current = onUpdateEmails;
 
   useEffect(() => {
+    try {
+      localStorage.setItem('workspace_mail_split_pct_v1', String(mailSplitPct));
+    } catch { /* storage unavailable */ }
+  }, [mailSplitPct]);
+
+  useEffect(() => {
+    const onResize = () => setIsDesktopViewport(window.innerWidth >= 1024);
+    const onSplitMouseMove = (ev: MouseEvent) => {
+      if (!isResizingSplitRef.current || !splitContainerRef.current) return;
+      const rect = splitContainerRef.current.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const rawPct = ((ev.clientX - rect.left) / rect.width) * 100;
+      const clamped = Math.max(26, Math.min(65, Math.round(rawPct * 10) / 10));
+      setMailSplitPct(clamped);
+    };
+    const stopResize = () => {
+      if (!isResizingSplitRef.current) return;
+      isResizingSplitRef.current = false;
+      document.body.style.cursor = '';
+      document.body.classList.remove('select-none');
+    };
+    window.addEventListener('resize', onResize);
+    window.addEventListener('mousemove', onSplitMouseMove);
+    window.addEventListener('mouseup', stopResize);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('mousemove', onSplitMouseMove);
+      window.removeEventListener('mouseup', stopResize);
+      document.body.style.cursor = '';
+      document.body.classList.remove('select-none');
+    };
+  }, []);
+
+  useEffect(() => {
     const unsub = bridge.subscribeConnectedAccounts(
       (nextAccounts) => {
         setAccounts(nextAccounts);
@@ -513,8 +571,19 @@ export default function MailApp({
       { capability: 'mail' },
     );
     const onOutside = (ev: MouseEvent) => {
-      if (accountMenuRef.current && !accountMenuRef.current.contains(ev.target as Node)) {
-        setShowAccountMenu(false);
+      const target = ev.target as Node;
+      if (headerSearchRef.current && !headerSearchRef.current.contains(target)) {
+        setShowHeaderSearch(false);
+        setShowFilterPanel(false);
+      }
+      if (unifiedFilterRef.current && !unifiedFilterRef.current.contains(target)) {
+        setUnifiedFilterOpen(false);
+      }
+      if (densityMenuRef.current && !densityMenuRef.current.contains(target)) {
+        setDensityMenuOpen(false);
+      }
+      if (moreActionsRef.current && !moreActionsRef.current.contains(target)) {
+        setMoreActionsOpen(false);
       }
     };
     document.addEventListener('mousedown', onOutside);
@@ -655,7 +724,6 @@ export default function MailApp({
   ) => {
     isAddingAccountRef.current = true;
     setIsAddingAccount(true);
-    setShowAccountMenu(false);
     try {
       const { account, syncResult } = await bridge.connectAccount(providerId, loginHint);
       if (syncResult) {
@@ -702,35 +770,6 @@ export default function MailApp({
     setSyncMeta(bridge.getGmailSyncMeta(selectedAccountId === account.id ? 'all' : selectedAccountId));
     if (onUpdateEmails) onUpdateEmails(deduped);
     toast(`Conta ${account.email} removida deste navegador.`);
-  };
-
-  const handleImportEmlFiles = async (fileList: FileList | null) => {
-    if (!fileList || fileList.length === 0) return;
-    const payload: Array<{ name: string; content: string }> = [];
-    for (let i = 0; i < fileList.length; i += 1) {
-      const file = fileList[i];
-      if (!file) continue;
-      try {
-        const content = await file.text();
-        payload.push({ name: file.name, content });
-      } catch {
-        // skip unreadable file
-      }
-    }
-    if (emlInputRef.current) emlInputRef.current.value = '';
-    if (payload.length === 0) {
-      toast('Nenhum arquivo .eml válido encontrado.');
-      return;
-    }
-    const res = await bridge.importEmlFiles(payload, selectedAccountId);
-    const deduped = deduplicateAndGroupEmailsByThread(res.emails);
-    setEmails(deduped);
-    if (onUpdateEmails) onUpdateEmails(deduped);
-    setSyncMeta(bridge.getGmailSyncMeta(selectedAccountId));
-    if (res.importedCount > 0) {
-      setMailFolder('inbox');
-      toast(`${res.importedCount} e-mail(s) .eml importado(s) com sucesso!`);
-    }
   };
 
   const runGmailSync = async (options?: { forceFull?: boolean; silent?: boolean; manualRetry?: boolean }) => {
@@ -913,7 +952,7 @@ export default function MailApp({
     };
   }, [mailFolder, hasWorkspaceToken, selectedAccountId]);
 
-  // Debounced remote Gmail API search (makes has:attachment & all Gmail operators work across all connected accounts)
+  // Debounced remote Gmail API search (global keyword search searches all accounts & folders)
   useEffect(() => {
     const remoteQuery = buildRemoteGmailSearchQuery(localSearch, filterCriteria);
     if (!remoteQuery) {
@@ -926,11 +965,12 @@ export default function MailApp({
       return;
     }
 
+    const searchAccountScope = localSearch.trim() ? 'all' : selectedAccountId;
     let cancelled = false;
     const timer = setTimeout(async () => {
       setIsSearchingRemote(true);
       try {
-        const results = await bridge.searchGmailRemote(remoteQuery, selectedAccountId);
+        const results = await bridge.searchGmailRemote(remoteQuery, searchAccountScope);
         if (cancelled) return;
         setRemoteSearchResults(results);
         const latestAll = await bridge.getEmails();
@@ -974,21 +1014,23 @@ export default function MailApp({
     });
   }, [emails, selectedAccountId]);
 
-  // Filtered emails using pure mailLogic (merged with remote Gmail search results when active)
+  const isGlobalKeywordSearch = localSearch.trim().length > 0;
+
+  // Filtered emails using pure mailLogic (keyword search searches globally across all emails & accounts)
   const displayedEmails = useMemo(() => {
     const basePool =
       remoteSearchResults && remoteSearchResults.length > 0
         ? deduplicateAndGroupEmailsByThread([...remoteSearchResults, ...emails])
         : emails;
     return filterEmails(basePool, {
-      folder: mailFolder,
-      category: inboxCategory,
+      folder: isGlobalKeywordSearch ? 'all' : mailFolder,
+      category: isGlobalKeywordSearch ? 'all' : inboxCategory,
       searchQuery: localSearch,
       criteria: filterCriteria,
       labels: customLabels,
-      accountId: selectedAccountId,
+      accountId: isGlobalKeywordSearch ? 'all' : selectedAccountId,
     });
-  }, [emails, remoteSearchResults, mailFolder, inboxCategory, localSearch, filterCriteria, customLabels, selectedAccountId]);
+  }, [emails, remoteSearchResults, isGlobalKeywordSearch, mailFolder, inboxCategory, localSearch, filterCriteria, customLabels, selectedAccountId]);
 
   const activeEmail = useMemo(
     () =>
@@ -1338,6 +1380,11 @@ export default function MailApp({
     }
     setLoadingThread(email.bodyLoaded === false);
     setQuickReplyText('');
+    setQuickReplyAttachments([]);
+    setShowQuickReplyEmoji(false);
+    if (quickReplyEditorRef.current) {
+      quickReplyEditorRef.current.innerHTML = '';
+    }
     setThreadSummary(null);
     setTranslatedBodyMap({});
     setCollapsedMsgIds(new Set());
@@ -1795,11 +1842,41 @@ export default function MailApp({
     setLinkTextInput('');
   };
 
-  const handleInsertViaGooglePicker = async () => {
+  const serializeAttachmentItems = async (
+    items: { file?: File; name: string; size: string; mimeType?: string; data?: string }[],
+  ): Promise<EmailAttachment[]> => {
+    const processed: EmailAttachment[] = [];
+    for (const att of items) {
+      if (att.file) {
+        try {
+          const base64 = await fileToBase64(att.file);
+          processed.push({
+            name: att.name,
+            mimeType: att.file.type || 'application/octet-stream',
+            data: base64,
+          });
+        } catch (err) {
+          console.error('Erro anexo', err);
+        }
+      } else if (att.data) {
+        processed.push({
+          name: att.name,
+          mimeType: att.mimeType || 'application/octet-stream',
+          data: att.data,
+        });
+      }
+    }
+    return processed;
+  };
+
+  const insertDrivePickerIntoEditor = async (target: 'compose' | 'quickReply') => {
     if (openingDrivePicker) return;
     setOpeningDrivePicker(true);
     try {
-      const targetAccId = composeAccountId || resolveDefaultComposeAccountId() || undefined;
+      const targetAccId =
+        target === 'quickReply'
+          ? activeEmail?.accountId || activeEmail?.accountEmail || resolveDefaultComposeAccountId() || undefined
+          : composeAccountId || resolveDefaultComposeAccountId() || undefined;
       const result = await bridge.openDrivePicker({
         accountId: targetAccId,
         multiSelect: true,
@@ -1822,9 +1899,14 @@ export default function MailApp({
         })
         .join('');
 
-      if (editorRef.current && linksHtml) {
-        editorRef.current.innerHTML = sanitizeHtml(`${editorRef.current.innerHTML}${linksHtml}`);
-        setComposeBodyTick((t) => t + 1);
+      const targetEl = target === 'quickReply' ? quickReplyEditorRef.current : editorRef.current;
+      if (targetEl && linksHtml) {
+        targetEl.innerHTML = sanitizeHtml(`${targetEl.innerHTML}${linksHtml}`);
+        if (target === 'quickReply') {
+          setQuickReplyText(targetEl.innerText || 'Arquivo do Google Drive');
+        } else {
+          setComposeBodyTick((t) => t + 1);
+        }
       }
       toast(
         result.pickedItems.length === 1
@@ -1837,6 +1919,8 @@ export default function MailApp({
       setOpeningDrivePicker(false);
     }
   };
+
+  const handleInsertViaGooglePicker = () => insertDrivePickerIntoEditor('compose');
 
   const executeSendPayload = async (payload: PendingSendPayload, isUnmount = false) => {
     const res = await bridge.sendEmail(
@@ -1900,23 +1984,7 @@ export default function MailApp({
       : '';
     const finalBody = `${confidentialBanner}${rawBody}`;
 
-    const processedAttachments: EmailAttachment[] = [];
-    for (const att of composeAttachments) {
-      if (att.file) {
-        try {
-          const base64 = await fileToBase64(att.file);
-          processedAttachments.push({ name: att.name, mimeType: att.file.type || 'application/octet-stream', data: base64 });
-        } catch (err) {
-          console.error('Erro anexo', err);
-        }
-      } else if (att.data) {
-        processedAttachments.push({
-          name: att.name,
-          mimeType: att.mimeType || 'application/octet-stream',
-          data: att.data,
-        });
-      }
-    }
+    const processedAttachments = await serializeAttachmentItems(composeAttachments);
 
     const recipient = composeTo.trim();
     if (!recipient) {
@@ -2247,8 +2315,10 @@ export default function MailApp({
   };
 
   const handleQuickReply = async (customText?: string) => {
-    const textToSend = (customText ?? quickReplyText).trim();
-    if (!activeEmail || !textToSend) return;
+    const editorHtml = quickReplyEditorRef.current?.innerHTML || '';
+    const editorPlain = (quickReplyEditorRef.current?.innerText || quickReplyText || '').trim();
+    const textToSend = (customText ?? editorPlain).trim();
+    if (!activeEmail || (!textToSend && quickReplyAttachments.length === 0)) return;
     if (pendingSendRef.current) {
       flushPendingSend(false);
     }
@@ -2257,12 +2327,18 @@ export default function MailApp({
       const lastMsg = activeThreadMessages[activeThreadMessages.length - 1];
       const toAddress = lastMsg?.fromEmail || activeEmail.senderEmail || activeEmail.sender;
       const subject = /^re:/i.test(activeEmail.subject) ? activeEmail.subject : `Re: ${activeEmail.subject}`;
-      const bodyHtml = `<p>${escapeHtml(textToSend).replace(/\n/g, '<br/>')}</p>`;
+      const bodyHtml =
+        customText !== undefined
+          ? `<p>${escapeHtml(customText.trim()).replace(/\n/g, '<br/>')}</p>`
+          : editorHtml.trim()
+          ? sanitizeHtml(editorHtml)
+          : `<p>${escapeHtml(textToSend).replace(/\n/g, '<br/>')}</p>`;
+      const processedAttachments = await serializeAttachmentItems(quickReplyAttachments);
       const msgIdHeader = lastMsg?.messageIdHeader || activeEmail.messageIdHeader;
       const refs = [lastMsg?.referencesHeader || activeEmail.referencesHeader, msgIdHeader].filter(Boolean).join(' ').trim();
       const ownerAccId = activeEmail.accountId || activeEmail.accountEmail || undefined;
 
-      const res = await bridge.sendEmail(toAddress, subject, bodyHtml, [], {
+      const res = await bridge.sendEmail(toAddress, subject, bodyHtml, processedAttachments, {
         threadId: activeEmail.threadId || activeEmail.id,
         inReplyTo: msgIdHeader,
         references: refs || undefined,
@@ -2279,6 +2355,11 @@ export default function MailApp({
         setActiveEmailId(String(res.email.id));
       }
       setQuickReplyText('');
+      setQuickReplyAttachments([]);
+      setShowQuickReplyEmoji(false);
+      if (quickReplyEditorRef.current) {
+        quickReplyEditorRef.current.innerHTML = '';
+      }
       toast(
         res.queued
           ? 'Resposta na fila offline — será enviada ao reconectar!'
@@ -2524,442 +2605,96 @@ export default function MailApp({
       <div className={`${appHeaderClass} relative z-40`}>
         <div className="flex items-center gap-2.5 min-w-0">
           <GoogleIcons.Gmail className="w-7 h-7 sm:w-8 sm:h-8 shrink-0 hover:-translate-y-0.5 transition-transform drop-shadow-md" />
-          <div className="flex flex-col lg:flex-row lg:items-baseline gap-0.5 lg:gap-2 min-w-0">
-            <div className="flex items-baseline gap-2 shrink-0">
-              <span className={`text-sm sm:text-lg font-semibold tracking-[-0.02em] whitespace-nowrap shrink-0 ${isDarkMode ? 'text-white' : 'text-[#1D1D1F]'}`}>
-                <span className="hidden sm:inline">Google </span>Gmail
-              </span>
-              <span className={`hidden sm:inline-block text-xs font-medium whitespace-nowrap tabular-nums ${isDarkMode ? 'text-white/50' : 'text-[#6E6E73]'}`}>
-                · {folderCounts.inboxUnread} não lidos
-              </span>
-            </div>
-            <div className="hidden lg:flex items-center gap-1.5 text-[11px] min-w-0">
-              <span
-                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                  isSyncing
-                    ? 'bg-blue-400 animate-pulse'
-                    : syncPauseLabel
-                    ? 'bg-amber-400'
-                    : isGmailConnected
-                    ? 'bg-emerald-500'
-                    : 'bg-amber-400'
-                }`}
-              />
-              <span
-                className={`truncate max-w-[190px] ${isDarkMode ? 'text-white/55' : 'text-[#6E6E73]'}`}
-                title={
-                  selectedAccountRecord
-                    ? selectedAccountRecord.email
-                    : accounts.length > 1
-                    ? `${accounts.length} contas na visão unificada`
-                    : connectedAccountEmail || (isDemoMode ? 'Modo demonstração' : 'Modo local')
-                }
-              >
-                {selectedAccountRecord
-                  ? selectedAccountRecord.email
-                  : accounts.length > 1
-                  ? `${accounts.filter((a) => a.status === 'connected').length}/${accounts.length} contas`
-                  : isGmailConnected
-                  ? connectedAccountEmail || 'Gmail conectado'
-                  : connectedAccountEmail
-                  ? `${connectedAccountEmail} (reconectar)`
-                  : isDemoMode
-                  ? 'Modo demonstração'
-                  : 'Modo local'}
-              </span>
-              {pendingOutboxCount > 0 && (
-                <span className="whitespace-nowrap px-1.5 py-0.5 rounded-md bg-amber-500/15 text-amber-500 font-semibold text-[10px]">
-                  {pendingOutboxCount} na fila
-                </span>
-              )}
-              {!syncPauseLabel && syncMeta.lastSyncAt && (
-                <span className={`whitespace-nowrap tabular-nums ${isDarkMode ? 'text-white/40' : 'text-[#8E8E93]'}`}>
-                  · {isSyncing
-                    ? 'Sincronizando...'
-                    : `Sinc. ${new Date(syncMeta.lastSyncAt).toLocaleTimeString('pt-BR', {
-                        hour: '2-digit',
-                        minute: '2-digit',
-                        second: '2-digit',
-                      })}`}
-                </span>
-              )}
-              {!syncPauseLabel && !syncMeta.lastSyncAt && isSyncing && (
-                <span className={`whitespace-nowrap ${isDarkMode ? 'text-white/40' : 'text-[#8E8E93]'}`}>
-                  · Sincronizando...
-                </span>
-              )}
-              {syncPauseLabel ? (
-                <span
-                  className="text-amber-400 truncate max-w-[240px] xl:max-w-none tabular-nums"
-                  title={syncPauseLabel}
-                >
-                  · {syncPauseLabel}
-                </span>
-              ) : syncError ? (
-                <span
-                  className="text-amber-400 truncate max-w-[200px]"
-                  title="Sincronização temporariamente indisponível — tentando novamente em breve"
-                >
-                  · Sincronização pausada
-                </span>
-              ) : null}
-              {!isGmailConnected && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (accounts[0]) {
-                      void handleAddOrReconnectAccount(accounts[0].email);
-                    } else if (onSignInGoogle) {
-                      onSignInGoogle();
-                    } else {
-                      void handleAddOrReconnectAccount();
-                    }
-                  }}
-                  className="text-blue-500 hover:underline font-medium whitespace-nowrap ml-0.5"
-                >
-                  Conectar
-                </button>
-              )}
-            </div>
-          </div>
+          <span className={`text-sm sm:text-lg font-semibold tracking-[-0.02em] whitespace-nowrap shrink-0 ${isDarkMode ? 'text-white' : 'text-[#1D1D1F]'}`}>
+            <span className="hidden sm:inline">Google </span>Gmail
+          </span>
         </div>
 
-        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-          {/* Multi-Account Quick Switcher */}
-          <div className="relative" ref={accountMenuRef}>
-            <button
-              type="button"
-              onClick={() => setShowAccountMenu((prev) => !prev)}
-              aria-label="Selecionar conta"
-              aria-expanded={showAccountMenu}
-              title={
-                selectedAccountRecord
-                  ? `Filtrado por: ${selectedAccountRecord.email}`
-                  : accounts.length > 0
-                  ? `Todas as contas (${accounts.length})`
-                  : 'Gerenciar contas conectadas'
+        <div className="flex items-center gap-2 shrink-0">
+          {/* Expandable Global Keyword Search Sphere */}
+          <div
+            ref={headerSearchRef}
+            onMouseEnter={() => setShowHeaderSearch(true)}
+            onMouseLeave={() => {
+              if (!localSearch && !showFilterPanel && document.activeElement?.getAttribute('data-mail-search') !== 'true') {
+                setShowHeaderSearch(false);
               }
-              className={`px-2.5 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors min-h-[34px] border ${
-                isDarkMode
-                  ? 'bg-white/5 hover:bg-white/10 border-white/10 text-white/90'
-                  : 'bg-gray-100 hover:bg-gray-200 border-gray-200/80 text-gray-800'
+            }}
+            className="relative"
+          >
+            <div
+              className={`h-9 rounded-full border flex items-center transition-all duration-200 overflow-hidden ${
+                showHeaderSearch || localSearch.trim().length > 0 || showFilterPanel
+                  ? isDarkMode
+                    ? 'w-52 sm:w-64 px-3 gap-2 bg-white/10 border-white/20 text-white'
+                    : 'w-52 sm:w-64 px-3 gap-2 bg-white border-gray-300 text-gray-900 shadow-xs'
+                  : isDarkMode
+                  ? 'w-9 justify-center bg-white/5 hover:bg-white/10 border-white/10 text-white/80 cursor-pointer'
+                  : 'w-9 justify-center bg-gray-100 hover:bg-gray-200 border-gray-200/80 text-gray-700 cursor-pointer'
               }`}
             >
-              {selectedAccountRecord || selectedPillAccount ? (
-                <span
-                  className="w-2.5 h-2.5 rounded-full shrink-0 ring-2 ring-white/30"
-                  style={{ backgroundColor: (selectedAccountRecord || selectedPillAccount)!.color }}
-                />
-              ) : (accounts.length > 0 ? accounts : mailboxAccountPills.items).length > 0 ? (
-                <span className="flex items-center -space-x-1 shrink-0">
-                  {(accounts.length > 0 ? accounts : mailboxAccountPills.items).slice(0, 3).map((acc) => (
-                    <span
-                      key={`hdr_dot_${acc.id}`}
-                      className="w-2.5 h-2.5 rounded-full ring-1 ring-white/80"
-                      style={{ backgroundColor: acc.color }}
-                    />
-                  ))}
-                </span>
-              ) : (
-                <Users size={14} className="opacity-70 shrink-0" />
+              <Search size={15} className="shrink-0 opacity-75" />
+              <input
+                type="text"
+                data-mail-search="true"
+                aria-label="Buscar no Gmail"
+                placeholder="Buscar"
+                value={localSearch}
+                onFocus={() => setShowHeaderSearch(true)}
+                onBlur={() => {
+                  if (!localSearch && !showFilterPanel) {
+                    setShowHeaderSearch(false);
+                  }
+                }}
+                onChange={(e) => setLocalSearch(e.target.value)}
+                className={`bg-transparent border-none outline-none text-xs transition-all min-w-0 ${
+                  showHeaderSearch || localSearch.trim().length > 0 || showFilterPanel
+                    ? 'w-full opacity-100'
+                    : 'w-0 opacity-0 pointer-events-none'
+                } ${isDarkMode ? 'text-white placeholder:text-white/45' : 'text-gray-900 placeholder:text-gray-500'}`}
+              />
+              {(showHeaderSearch || localSearch.trim().length > 0 || showFilterPanel) && (
+                <div className="flex items-center gap-0.5 shrink-0">
+                  {localSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setLocalSearch('')}
+                      aria-label="Limpar busca"
+                      className="p-1 rounded-full opacity-60 hover:opacity-100"
+                    >
+                      <X size={13} />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowHeaderSearch(true);
+                      setShowFilterPanel((prev) => !prev);
+                    }}
+                    aria-label="Filtros avançados"
+                    title="Filtros avançados"
+                    className={`p-1 rounded-full transition-colors ${
+                      showFilterPanel
+                        ? 'bg-blue-500/20 text-blue-500'
+                        : isDarkMode
+                        ? 'hover:bg-white/10 text-white/65'
+                        : 'hover:bg-gray-200 text-gray-600'
+                    }`}
+                  >
+                    <SlidersHorizontal size={13} />
+                  </button>
+                </div>
               )}
-              <span className="hidden sm:inline max-w-[110px] truncate">
-                {selectedAccountRecord || selectedPillAccount
-                  ? formatShortAccountTag((selectedAccountRecord || selectedPillAccount)!.email)
-                  : (accounts.length > 0 ? accounts : mailboxAccountPills.items).length > 1
-                  ? `Todas (${(accounts.length > 0 ? accounts : mailboxAccountPills.items).length})`
-                  : (accounts.length > 0 ? accounts : mailboxAccountPills.items).length === 1
-                  ? formatShortAccountTag((accounts.length > 0 ? accounts : mailboxAccountPills.items)[0].email)
-                  : 'Contas'}
-              </span>
-              <ChevronDown size={12} className="opacity-60 shrink-0" />
-            </button>
-
-            {showAccountMenu && (
-              <div
-                className={`absolute right-0 top-full mt-2 w-72 sm:w-80 rounded-2xl border shadow-2xl z-50 p-2 space-y-1.5 ${
-                  isDarkMode
-                    ? 'bg-[#252629] border-white/15 text-white'
-                    : 'bg-white border-gray-200 text-gray-900'
-                }`}
-              >
-                <div className="px-2.5 pt-1 pb-1.5 flex items-center justify-between border-b border-current/10">
-                  <span className="text-[11px] font-bold uppercase tracking-wider opacity-60">
-                    Contas conectadas
-                  </span>
-                  <span className="text-[10px] opacity-60 tabular-nums">
-                    {accounts.filter((a) => a.status === 'connected').length} conectada(s)
-                  </span>
-                </div>
-
-                {/* Unified Inbox Option */}
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedAccountId('all');
-                    setShowAccountMenu(false);
-                  }}
-                  className={`w-full flex items-center justify-between px-2.5 py-2 rounded-xl text-xs transition-colors min-h-[36px] ${
-                    selectedAccountId === 'all'
-                      ? isDarkMode
-                        ? 'bg-blue-500/20 text-blue-200 font-semibold'
-                        : 'bg-blue-50 text-blue-700 font-semibold'
-                      : isDarkMode
-                      ? 'hover:bg-white/5 text-white/85'
-                      : 'hover:bg-gray-100 text-gray-700'
-                  }`}
-                >
-                  <span className="flex items-center gap-2 min-w-0">
-                    <Users size={14} className="shrink-0 text-blue-500" />
-                    <span className="truncate">Todas as contas (Unificado)</span>
-                  </span>
-                  {selectedAccountId === 'all' && <Check size={14} className="text-blue-500 shrink-0" />}
-                </button>
-
-                {/* Individual Accounts List */}
-                {accounts.length > 0 ? (
-                  <div className="max-h-56 overflow-y-auto custom-scrollbar space-y-1">
-                    {accounts.map((acc) => {
-                      const isSel = selectedAccountId === acc.id;
-                      const isConn = acc.status === 'connected';
-                      const statusLabel =
-                        acc.status === 'connected'
-                          ? 'Conectada'
-                          : acc.status === 'paused'
-                          ? 'Pausada'
-                          : 'Desconectada';
-                      return (
-                        <div
-                          key={acc.id}
-                          className={`rounded-xl border px-2.5 py-2 transition-colors ${
-                            isSel
-                              ? isDarkMode
-                                ? 'bg-blue-500/15 border-blue-500/35'
-                                : 'bg-blue-50/80 border-blue-200'
-                              : isDarkMode
-                              ? 'bg-white/[0.03] border-white/5 hover:bg-white/[0.06]'
-                              : 'bg-gray-50/70 border-gray-100 hover:bg-gray-100/80'
-                          }`}
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setSelectedAccountId(acc.id);
-                                setShowAccountMenu(false);
-                              }}
-                              className="flex items-center gap-2 min-w-0 flex-1 text-left"
-                            >
-                              <span
-                                className="w-7 h-7 rounded-full flex items-center justify-center text-[11px] font-bold text-white shrink-0 shadow-xs"
-                                style={{ backgroundColor: acc.color }}
-                              >
-                                {(acc.name || acc.email || 'C')[0].toUpperCase()}
-                              </span>
-                              <div className="min-w-0 flex-1">
-                                <div className="flex items-center gap-1.5">
-                                  <span className="text-xs font-semibold truncate">{acc.name || acc.email}</span>
-                                  {isSel && <Check size={12} className="text-blue-500 shrink-0" />}
-                                </div>
-                                <div className="text-[11px] opacity-65 truncate">{acc.email}</div>
-                              </div>
-                            </button>
-                            <div className="flex items-center gap-1 shrink-0">
-                              {!isConn && (
-                                <button
-                                  type="button"
-                                  onClick={() => void handleAddOrReconnectAccount(acc.email, acc.provider)}
-                                  className="px-2 py-1 rounded-lg bg-blue-600 text-white text-[10px] font-semibold hover:bg-blue-500 min-h-[24px]"
-                                >
-                                  Reconectar
-                                </button>
-                              )}
-                              <button
-                                type="button"
-                                aria-label={`Remover conta ${acc.email}`}
-                                title={`Remover conta ${acc.email}`}
-                                onClick={() => void handleRemoveAccount(acc)}
-                                className="p-1.5 rounded-lg opacity-60 hover:opacity-100 hover:text-rose-500 min-w-[26px] min-h-[26px] flex items-center justify-center"
-                              >
-                                <Trash2 size={13} />
-                              </button>
-                            </div>
-                          </div>
-                          <div className="mt-1.5 pl-9 flex items-center gap-1.5 text-[10px]">
-                            <span
-                              className={`w-1.5 h-1.5 rounded-full ${
-                                isConn ? 'bg-emerald-500' : acc.status === 'paused' ? 'bg-amber-400' : 'bg-gray-400'
-                              }`}
-                            />
-                            <span className="opacity-70">{statusLabel}</span>
-                            <span className="opacity-45">· {getProviderLabel(acc.provider)}</span>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                ) : (
-                  <p className="px-2.5 py-2 text-[11px] opacity-65 leading-relaxed">
-                    Nenhuma conta conectada. Você pode ler, buscar, escrever e importar arquivos .eml offline, ou adicionar contas para sincronizar ao vivo.
-                  </p>
-                )}
-
-                <div className="pt-1 border-t border-current/10">
-                  <button
-                    type="button"
-                    disabled={isAddingAccount}
-                    onClick={() => void handleAddOrReconnectAccount(undefined, 'google')}
-                    className="w-full py-2 px-3 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors disabled:opacity-60 min-h-[34px]"
-                  >
-                    {isAddingAccount ? <Loader2 size={14} className="animate-spin" /> : <UserPlus size={14} />}
-                    <span>{isAddingAccount ? 'Conectando...' : 'Adicionar conta'}</span>
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
-
-          <button
-            type="button"
-            onClick={() => void runGmailSync({ forceFull: true, silent: false, manualRetry: true })}
-            disabled={isSyncing}
-            title={
-              syncPauseLabel
-                ? `${syncPauseLabel} (clique para tentar agora)`
-                : syncMeta.lastSyncAt
-                ? `Atualizar agora (última sincronização: ${new Date(syncMeta.lastSyncAt).toLocaleTimeString('pt-BR')})`
-                : 'Atualizar e sincronizar com o Gmail'
-            }
-            aria-label="Atualizar Gmail"
-            className={`px-2.5 sm:px-3 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors min-h-[34px] disabled:opacity-60 ${
-              isDarkMode
-                ? 'bg-white/5 hover:bg-white/10 text-white/85'
-                : 'bg-gray-100 hover:bg-gray-200 text-gray-700'
-            }`}
-          >
-            <RefreshCw size={14} className={isSyncing ? 'animate-spin text-blue-500' : ''} />
-            <span className="hidden sm:inline">{isSyncing ? 'Atualizando' : 'Atualizar'}</span>
-          </button>
-          <button
-            type="button"
-            onClick={openNewComposer}
-            className="bg-[#C2E7FF] text-[#001D35] px-3 sm:px-4 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 sm:gap-2 hover:shadow-md transition-all active:scale-95 min-h-[34px]"
-          >
-            <Plus size={16} /> <span>Escrever</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setShowShortcutsModal(true)}
-            title="Atalhos de Teclado do Gmail (?)"
-            aria-label="Atalhos de Teclado do Gmail"
-            className={`hidden sm:flex w-9 h-9 rounded-full items-center justify-center transition-colors ${
-              isDarkMode
-                ? 'bg-white/5 hover:bg-white/10 text-white/80'
-                : 'bg-gray-100 hover:bg-gray-200 text-gray-700'
-            }`}
-          >
-            <Keyboard size={17} />
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setActivePane('settings');
-              setMobileView('detail');
-            }}
-            title="Configurações do Gmail"
-            aria-label="Configurações do Gmail"
-            className={`w-9 h-9 rounded-full flex items-center justify-center transition-colors ${
-              activePane === 'settings'
-                ? isDarkMode
-                  ? 'bg-white/20 text-white'
-                  : 'bg-blue-100 text-blue-700'
-                : isDarkMode
-                ? 'bg-white/5 hover:bg-white/10 text-white/80'
-                : 'bg-gray-100 hover:bg-gray-200 text-gray-700'
-            }`}
-          >
-            <Settings size={18} />
-          </button>
-          <div className={`h-6 w-[1px] mx-0.5 sm:mx-1 ${isDarkMode ? 'bg-white/10' : 'bg-gray-200'}`} />
-          <button
-            type="button"
-            aria-label="Fechar Gmail"
-            className={`p-2 rounded-full cursor-pointer transition-colors ${
-              isDarkMode ? 'hover:bg-white/10 text-white/80' : 'hover:bg-gray-100 text-gray-600'
-            }`}
-            onClick={onClose}
-          >
-            <X size={20} />
-          </button>
-        </div>
-      </div>
-
-      {/* Main Split Workspace */}
-      <div className="flex-1 flex overflow-hidden relative p-2 sm:p-3 gap-2 sm:gap-3">
-        {/* LEFT PANEL: Folders, Categories, Search & Email List */}
-        <div
-          className={`${
-            mobileView === 'detail' ? 'hidden lg:flex' : 'flex'
-          } w-full lg:w-[46%] lg:min-w-[380px] flex-col rounded-[20px] sm:rounded-[24px] border overflow-hidden relative shadow-sm ${
-            isDarkMode ? 'bg-[#1E1E1E] border-white/5' : 'bg-white border-gray-200'
-          }`}
-        >
-          {/* Search & Filter Header */}
-          <div className={`flex flex-col border-b shrink-0 ${isDarkMode ? 'border-white/5 bg-[#1E1E1E]' : 'border-gray-100 bg-white'}`}>
-            <div className="flex items-center gap-2 px-4 pt-3 pb-2">
-              <div
-                className={`flex-1 border rounded-xl h-10 flex items-center px-3 relative focus-within:border-blue-500/50 transition-all ${
-                  isDarkMode ? 'bg-white/5 border-white/10 focus-within:bg-black/20' : 'bg-gray-100 border-gray-200 focus-within:bg-white'
-                }`}
-              >
-                <Search size={15} className={isDarkMode ? 'text-white/40' : 'text-gray-400'} />
-                <input
-                  type="text"
-                  placeholder="Pesquisar no e-mail (ex: has:attachment, is:unread, is:starred)"
-                  className={`bg-transparent border-none outline-none flex-1 ml-2 text-xs ${
-                    isDarkMode ? 'text-white placeholder:text-white/35' : 'text-gray-800 placeholder:text-gray-400'
-                  }`}
-                  value={localSearch}
-                  onChange={(e) => setLocalSearch(e.target.value)}
-                />
-                {localSearch && (
-                  <button
-                    type="button"
-                    onClick={() => setLocalSearch('')}
-                    className="p-1 text-white/40 hover:text-white"
-                    title="Limpar pesquisa"
-                  >
-                    <X size={13} />
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => setShowFilterPanel(!showFilterPanel)}
-                  className={`p-1.5 rounded-lg transition-colors ${
-                    showFilterPanel
-                      ? 'bg-blue-500/20 text-blue-500'
-                      : isDarkMode
-                      ? 'hover:bg-white/10 text-white/60'
-                      : 'hover:bg-gray-200 text-gray-500'
-                  }`}
-                  title="Filtros Avançados de Pesquisa"
-                >
-                  <SlidersHorizontal size={15} />
-                </button>
-              </div>
             </div>
 
-            {/* Advanced Filter Dropdown Panel */}
             {showFilterPanel && (
               <div
-                className={`mx-4 mb-3 p-3.5 rounded-xl border shadow-xl z-40 space-y-2.5 ${
-                  isDarkMode ? 'bg-[#262729] border-white/10' : 'bg-gray-50 border-gray-200'
+                className={`absolute right-0 top-full mt-2 w-80 sm:w-96 p-3.5 rounded-2xl border shadow-2xl z-50 space-y-2.5 ${
+                  isDarkMode ? 'bg-[#262729] border-white/15 text-white' : 'bg-white border-gray-200 text-gray-900'
                 }`}
               >
                 <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-bold uppercase tracking-wider opacity-60">
-                    Filtros Avançados e Regras
-                  </span>
+                  <span className="text-xs font-semibold opacity-80">Filtros avançados e regras</span>
                   <button type="button" onClick={() => setShowFilterPanel(false)} aria-label="Fechar filtros">
                     <X size={14} />
                   </button>
@@ -2970,8 +2705,8 @@ export default function MailApp({
                     placeholder="De (Remetente)"
                     value={filterCriteria.from || ''}
                     onChange={(e) => setFilterCriteria({ ...filterCriteria, from: e.target.value })}
-                    className={`border rounded-lg px-2.5 py-1.5 text-xs outline-none ${
-                      isDarkMode ? 'bg-black/30 border-white/10 text-white' : 'bg-white border-gray-200 text-gray-800'
+                    className={`border rounded-full px-3 py-1.5 text-xs outline-none ${
+                      isDarkMode ? 'bg-black/30 border-white/10 text-white' : 'bg-gray-50 border-gray-200 text-gray-800'
                     }`}
                   />
                   <input
@@ -2979,8 +2714,8 @@ export default function MailApp({
                     placeholder="Para (Destinatário)"
                     value={filterCriteria.to || ''}
                     onChange={(e) => setFilterCriteria({ ...filterCriteria, to: e.target.value })}
-                    className={`border rounded-lg px-2.5 py-1.5 text-xs outline-none ${
-                      isDarkMode ? 'bg-black/30 border-white/10 text-white' : 'bg-white border-gray-200 text-gray-800'
+                    className={`border rounded-full px-3 py-1.5 text-xs outline-none ${
+                      isDarkMode ? 'bg-black/30 border-white/10 text-white' : 'bg-gray-50 border-gray-200 text-gray-800'
                     }`}
                   />
                   <input
@@ -2988,8 +2723,8 @@ export default function MailApp({
                     placeholder="Assunto contém"
                     value={filterCriteria.subject || ''}
                     onChange={(e) => setFilterCriteria({ ...filterCriteria, subject: e.target.value })}
-                    className={`border rounded-lg px-2.5 py-1.5 text-xs outline-none ${
-                      isDarkMode ? 'bg-black/30 border-white/10 text-white' : 'bg-white border-gray-200 text-gray-800'
+                    className={`border rounded-full px-3 py-1.5 text-xs outline-none ${
+                      isDarkMode ? 'bg-black/30 border-white/10 text-white' : 'bg-gray-50 border-gray-200 text-gray-800'
                     }`}
                   />
                   <input
@@ -2997,8 +2732,8 @@ export default function MailApp({
                     placeholder="Nome do anexo (ex: pdf)"
                     value={filterCriteria.filename || ''}
                     onChange={(e) => setFilterCriteria({ ...filterCriteria, filename: e.target.value })}
-                    className={`border rounded-lg px-2.5 py-1.5 text-xs outline-none ${
-                      isDarkMode ? 'bg-black/30 border-white/10 text-white' : 'bg-white border-gray-200 text-gray-800'
+                    className={`border rounded-full px-3 py-1.5 text-xs outline-none ${
+                      isDarkMode ? 'bg-black/30 border-white/10 text-white' : 'bg-gray-50 border-gray-200 text-gray-800'
                     }`}
                   />
                   <input
@@ -3006,17 +2741,17 @@ export default function MailApp({
                     placeholder="Contém as palavras"
                     value={filterCriteria.hasWords || ''}
                     onChange={(e) => setFilterCriteria({ ...filterCriteria, hasWords: e.target.value })}
-                    className={`border rounded-lg px-2.5 py-1.5 text-xs outline-none ${
-                      isDarkMode ? 'bg-black/30 border-white/10 text-white' : 'bg-white border-gray-200 text-gray-800'
+                    className={`border rounded-full px-3 py-1.5 text-xs outline-none ${
+                      isDarkMode ? 'bg-black/30 border-white/10 text-white' : 'bg-gray-50 border-gray-200 text-gray-800'
                     }`}
                   />
                   <input
                     type="text"
-                    placeholder="Não contém (excluir)"
+                    placeholder="Não contém"
                     value={filterCriteria.excludeWords || ''}
                     onChange={(e) => setFilterCriteria({ ...filterCriteria, excludeWords: e.target.value })}
-                    className={`border rounded-lg px-2.5 py-1.5 text-xs outline-none ${
-                      isDarkMode ? 'bg-black/30 border-white/10 text-white' : 'bg-white border-gray-200 text-gray-800'
+                    className={`border rounded-full px-3 py-1.5 text-xs outline-none ${
+                      isDarkMode ? 'bg-black/30 border-white/10 text-white' : 'bg-gray-50 border-gray-200 text-gray-800'
                     }`}
                   />
                   <label className="flex flex-col gap-0.5 text-[10px] opacity-75">
@@ -3025,8 +2760,8 @@ export default function MailApp({
                       type="date"
                       value={filterCriteria.after || ''}
                       onChange={(e) => setFilterCriteria({ ...filterCriteria, after: e.target.value })}
-                      className={`border rounded-lg px-2 py-1 text-xs outline-none ${
-                        isDarkMode ? 'bg-black/30 border-white/10 text-white' : 'bg-white border-gray-200 text-gray-800'
+                      className={`border rounded-full px-2.5 py-1 text-xs outline-none ${
+                        isDarkMode ? 'bg-black/30 border-white/10 text-white' : 'bg-gray-50 border-gray-200 text-gray-800'
                       }`}
                     />
                   </label>
@@ -3036,13 +2771,12 @@ export default function MailApp({
                       type="date"
                       value={filterCriteria.before || ''}
                       onChange={(e) => setFilterCriteria({ ...filterCriteria, before: e.target.value })}
-                      className={`border rounded-lg px-2 py-1 text-xs outline-none ${
-                        isDarkMode ? 'bg-black/30 border-white/10 text-white' : 'bg-white border-gray-200 text-gray-800'
+                      className={`border rounded-full px-2.5 py-1 text-xs outline-none ${
+                        isDarkMode ? 'bg-black/30 border-white/10 text-white' : 'bg-gray-50 border-gray-200 text-gray-800'
                       }`}
                     />
                   </label>
                 </div>
-
                 <div className="flex items-center gap-4 flex-wrap">
                   <label className="flex items-center gap-1.5 text-xs cursor-pointer">
                     <input
@@ -3061,18 +2795,14 @@ export default function MailApp({
                     <span>Apenas não lidos</span>
                   </label>
                 </div>
-
-                {/* Configurable actions when saving as an automatic filter rule */}
                 <div className={`pt-2 border-t space-y-1.5 ${isDarkMode ? 'border-white/10' : 'border-gray-200'}`}>
-                  <span className="text-[10px] font-bold uppercase tracking-wider opacity-55 block">
-                    Ações ao criar regra automática
-                  </span>
+                  <span className="text-[11px] font-medium opacity-70 block">Ações ao criar regra automática</span>
                   <div className="flex items-center gap-2 flex-wrap text-xs">
                     <select
                       aria-label="Marcador da regra"
                       value={ruleActionDraft.applyLabelId}
                       onChange={(e) => setRuleActionDraft((r) => ({ ...r, applyLabelId: e.target.value }))}
-                      className={`border rounded-lg px-2 py-1 text-xs outline-none ${
+                      className={`border rounded-full px-2.5 py-1 text-xs outline-none ${
                         isDarkMode ? 'bg-black/30 border-white/10 text-white' : 'bg-white border-gray-200 text-gray-800'
                       }`}
                     >
@@ -3109,7 +2839,6 @@ export default function MailApp({
                     </label>
                   </div>
                 </div>
-
                 <div className="flex items-center justify-end gap-2 pt-1">
                   <button
                     type="button"
@@ -3127,27 +2856,106 @@ export default function MailApp({
                         unreadOnly: false,
                       })
                     }
-                    className="text-xs opacity-60 hover:opacity-100 px-2 py-1"
+                    className="text-xs opacity-65 hover:opacity-100 px-2.5 py-1 rounded-full"
                   >
                     Limpar
                   </button>
                   <button
                     type="button"
                     onClick={handleCreateAutoRuleFromFilter}
-                    className="text-xs px-2.5 py-1 rounded-lg border border-blue-500/40 text-blue-400 hover:bg-blue-500/10 font-medium"
+                    className="text-xs px-3 py-1 rounded-full border border-blue-500/40 text-blue-500 hover:bg-blue-500/10 font-medium"
                   >
-                    Criar filtro automático
+                    Criar regra
                   </button>
                   <button
                     type="button"
                     onClick={() => setShowFilterPanel(false)}
-                    className="bg-blue-600 text-white text-xs px-3 py-1 rounded-lg font-medium"
+                    className="bg-[#1A73E8] hover:bg-[#1557B0] text-white text-xs px-3.5 py-1 rounded-full font-medium"
                   >
                     Aplicar
                   </button>
                 </div>
               </div>
             )}
+          </div>
+
+          {/* Icon-only Refresh Sphere */}
+          <button
+            type="button"
+            onClick={() => void runGmailSync({ forceFull: true, silent: false, manualRetry: true })}
+            disabled={isSyncing}
+            title={
+              syncMeta.lastSyncAt
+                ? `Atualizar (última sincronização: ${new Date(syncMeta.lastSyncAt).toLocaleTimeString('pt-BR')})`
+                : 'Atualizar Gmail'
+            }
+            aria-label="Atualizar Gmail"
+            className={`w-9 h-9 rounded-full flex items-center justify-center transition-colors border disabled:opacity-60 ${
+              isDarkMode
+                ? 'bg-white/5 hover:bg-white/10 border-white/10 text-white/80'
+                : 'bg-gray-100 hover:bg-gray-200 border-gray-200/80 text-gray-700'
+            }`}
+          >
+            <RefreshCw size={15} className={isSyncing ? 'animate-spin text-blue-500' : ''} />
+          </button>
+
+          {/* Gear Sphere */}
+          <button
+            type="button"
+            onClick={() => {
+              setActivePane((prev) => (prev === 'settings' ? 'email' : 'settings'));
+              setMobileView('detail');
+            }}
+            title="Configurações do Gmail"
+            aria-label="Configurações do Gmail"
+            className={`w-9 h-9 rounded-full flex items-center justify-center transition-colors border ${
+              activePane === 'settings'
+                ? isDarkMode
+                  ? 'bg-blue-500/20 border-blue-400/40 text-blue-300'
+                  : 'bg-blue-100 border-blue-200 text-blue-700'
+                : isDarkMode
+                ? 'bg-white/5 hover:bg-white/10 border-white/10 text-white/80'
+                : 'bg-gray-100 hover:bg-gray-200 border-gray-200/80 text-gray-700'
+            }`}
+          >
+            <Settings size={16} />
+          </button>
+
+          {/* Compose Pill */}
+          <button
+            type="button"
+            onClick={openNewComposer}
+            className="bg-[#C2E7FF] text-[#001D35] px-3.5 h-9 rounded-full text-xs font-semibold flex items-center gap-1.5 hover:shadow-md transition-all active:scale-95 shrink-0"
+          >
+            <Plus size={15} /> <span className="hidden sm:inline">Escrever</span>
+          </button>
+
+          <button
+            type="button"
+            aria-label="Fechar Gmail"
+            className={`w-9 h-9 rounded-full flex items-center justify-center cursor-pointer transition-colors ${
+              isDarkMode ? 'hover:bg-white/10 text-white/80' : 'hover:bg-gray-100 text-gray-600'
+            }`}
+            onClick={onClose}
+          >
+            <X size={18} />
+          </button>
+        </div>
+      </div>
+
+      {/* Main Split Workspace */}
+      <div ref={splitContainerRef} className="flex-1 flex overflow-hidden relative p-2 sm:p-3 gap-2 lg:gap-0">
+        {/* LEFT PANEL: Account Pills, Unified Filter & Email List */}
+        <div
+          style={isDesktopViewport ? { width: `${mailSplitPct}%` } : undefined}
+          className={`${
+            mobileView === 'detail' ? 'hidden lg:flex' : 'flex'
+          } w-full lg:min-w-[300px] lg:max-w-[65%] shrink-0 flex-col rounded-[20px] sm:rounded-[24px] border overflow-hidden relative shadow-sm ${
+            isDarkMode ? 'bg-[#1E1E1E] border-white/5' : 'bg-white border-gray-200'
+          }`}
+        >
+          {/* Minimalist Account & Unified Filter Header */}
+          <div className={`flex flex-col shrink-0 ${isDarkMode ? 'bg-[#1E1E1E]' : 'bg-white'}`}>
 
             {/* Unified Multi-Account Inbox Pills */}
             <div
@@ -3243,259 +3051,17 @@ export default function MailApp({
               </button>
             </div>
 
-            {/* Folders & Labels Strip */}
-            <div className="flex flex-wrap items-center gap-1 px-3 py-1.5">
-              {primaryFolders.map((folder) => {
-                const Icon = folder.icon;
-                const active = mailFolder === folder.id;
-                return (
-                  <button
-                    type="button"
-                    key={folder.id}
-                    onClick={() => {
-                      setMailFolder(folder.id);
-                      setSelectedEmailIds(new Set());
-                    }}
-                    className={`flex items-center gap-1 px-2 py-1 rounded-full text-[11px] font-medium transition-all whitespace-nowrap shrink-0 ${
-                      active
-                        ? isDarkMode
-                          ? 'bg-[#0A84FF]/20 text-[#64B5FF]'
-                          : 'bg-[#0071E3]/10 text-[#0071E3]'
-                        : isDarkMode
-                        ? 'text-white/60 hover:bg-white/[0.06] hover:text-white'
-                        : 'text-[#515154] hover:bg-black/[0.045] hover:text-[#1D1D1F]'
-                    }`}
-                  >
-                    <Icon size={12} />
-                    <span>{folder.label}</span>
-                    {folder.badge > 0 && (
-                      <span
-                        className={`text-[10px] px-1.5 py-0.5 leading-none rounded-full font-bold ${
-                          active ? 'bg-blue-500 text-white' : isDarkMode ? 'bg-white/10 text-white/70' : 'bg-gray-200 text-gray-700'
-                        }`}
-                      >
-                        {folder.badge}
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
-
-              <div className={`w-[1px] h-5 mx-1 shrink-0 ${isDarkMode ? 'bg-white/10' : 'bg-gray-200'}`} />
-
-              {/* Custom Labels */}
-              {customLabels.map((lbl) =>
-                editingLabelId === lbl.id ? (
-                  <div
-                    key={lbl.id}
-                    className={`flex items-center gap-1 px-2 py-1 rounded-full border shrink-0 ${
-                      isDarkMode ? 'bg-black/30 border-blue-500/40' : 'bg-white border-blue-400'
-                    }`}
-                  >
-                    <input
-                      type="text"
-                      value={editingLabelName}
-                      onChange={(e) => setEditingLabelName(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') void handleUpdateLabel();
-                        if (e.key === 'Escape') setEditingLabelId(null);
-                      }}
-                      aria-label={`Novo nome para ${lbl.name}`}
-                      className={`w-28 bg-transparent text-xs outline-none ${
-                        isDarkMode ? 'text-white' : 'text-gray-800'
-                      }`}
-                      autoFocus
-                    />
-                    {[
-                      { cls: 'text-blue-400', dot: 'bg-blue-400', label: 'Azul' },
-                      { cls: 'text-emerald-400', dot: 'bg-emerald-400', label: 'Verde' },
-                      { cls: 'text-amber-400', dot: 'bg-amber-400', label: 'Âmbar' },
-                      { cls: 'text-purple-400', dot: 'bg-purple-400', label: 'Roxo' },
-                      { cls: 'text-rose-400', dot: 'bg-rose-400', label: 'Vermelho' },
-                      { cls: 'text-cyan-400', dot: 'bg-cyan-400', label: 'Ciano' },
-                    ].map((c) => (
-                      <button
-                        key={c.cls}
-                        type="button"
-                        aria-label={`Cor ${c.label}`}
-                        onClick={() => setEditingLabelColor(c.cls)}
-                        className={`w-3 h-3 rounded-full ${c.dot} ${
-                          editingLabelColor === c.cls ? 'ring-2 ring-blue-500 scale-110' : 'opacity-60 hover:opacity-100'
-                        }`}
-                      />
-                    ))}
-                    <button
-                      type="button"
-                      aria-label="Salvar marcador"
-                      onClick={() => void handleUpdateLabel()}
-                      className="p-0.5 text-blue-500 hover:opacity-80"
-                    >
-                      <Check size={12} />
-                    </button>
-                    <button
-                      type="button"
-                      aria-label="Cancelar edição de marcador"
-                      onClick={() => setEditingLabelId(null)}
-                      className="p-0.5 opacity-55 hover:opacity-100"
-                    >
-                      <X size={12} />
-                    </button>
-                  </div>
-                ) : (
-                  <div
-                    key={lbl.id}
-                    className={`flex items-center rounded-full border transition-all whitespace-nowrap ${
-                      mailFolder === lbl.id
-                        ? 'bg-blue-500/20 text-blue-300 border-blue-500/40'
-                        : isDarkMode
-                        ? 'text-white/65 border-white/10 hover:bg-white/5'
-                        : 'text-gray-600 border-gray-200 hover:bg-gray-100'
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => setMailFolder(lbl.id)}
-                      className="flex items-center gap-1.5 pl-3 pr-1.5 py-1.5 text-xs font-medium min-h-[28px]"
-                    >
-                      <Tag size={12} className={lbl.colorClass} />
-                      <span>{lbl.name}</span>
-                    </button>
-                    <button
-                      type="button"
-                      aria-label={`Editar marcador ${lbl.name}`}
-                      title={`Editar marcador ${lbl.name}`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setEditingLabelId(lbl.id);
-                        setEditingLabelName(lbl.name);
-                        setEditingLabelColor(lbl.colorClass || 'text-blue-400');
-                      }}
-                      className="px-1 py-1 opacity-50 hover:opacity-100 hover:text-blue-400 transition-opacity"
-                    >
-                      <Pencil size={10} />
-                    </button>
-                    <button
-                      type="button"
-                      aria-label={`Excluir marcador ${lbl.name}`}
-                      title={`Excluir marcador ${lbl.name}`}
-                      onClick={(e) => handleDeleteLabel(lbl.id, e)}
-                      className="pr-2 pl-0.5 py-1 opacity-50 hover:opacity-100 hover:text-rose-400 transition-opacity"
-                    >
-                      <X size={11} />
-                    </button>
-                  </div>
-                ),
-              )}
-
-              {isCreatingLabel ? (
-                <div className="flex items-center gap-1 shrink-0">
-                  <input
-                    type="text"
-                    placeholder="Nome ou Pai/Filho..."
-                    value={newLabelName}
-                    onChange={(e) => setNewLabelName(e.target.value)}
-                    onKeyDown={(e) => e.key === 'Enter' && handleCreateLabel()}
-                    className={`w-36 px-2 py-1 rounded-lg text-xs border outline-none ${
-                      isDarkMode ? 'bg-black/30 border-white/15 text-white' : 'bg-white border-gray-300 text-gray-800'
-                    }`}
-                    autoFocus
-                  />
-                  <div className="flex items-center gap-0.5 px-1" role="radiogroup" aria-label="Cor do marcador">
-                    {[
-                      { cls: 'text-blue-400', dot: 'bg-blue-400', label: 'Azul' },
-                      { cls: 'text-emerald-400', dot: 'bg-emerald-400', label: 'Verde' },
-                      { cls: 'text-amber-400', dot: 'bg-amber-400', label: 'Âmbar' },
-                      { cls: 'text-purple-400', dot: 'bg-purple-400', label: 'Roxo' },
-                      { cls: 'text-rose-400', dot: 'bg-rose-400', label: 'Vermelho' },
-                      { cls: 'text-cyan-400', dot: 'bg-cyan-400', label: 'Ciano' },
-                    ].map((c) => (
-                      <button
-                        key={c.cls}
-                        type="button"
-                        aria-label={`Cor ${c.label}`}
-                        title={c.label}
-                        onClick={() => setNewLabelColor(c.cls)}
-                        className={`w-3.5 h-3.5 rounded-full ${c.dot} transition-transform ${
-                          newLabelColor === c.cls ? 'ring-2 ring-offset-1 ring-blue-500 scale-110' : 'opacity-65 hover:opacity-100'
-                        }`}
-                      />
-                    ))}
-                  </div>
-                  <button
-                    type="button"
-                    aria-label="Confirmar novo marcador"
-                    onClick={handleCreateLabel}
-                    className="p-1 bg-blue-600 text-white rounded-md text-xs"
-                  >
-                    <Check size={12} />
-                  </button>
-                  <button
-                    type="button"
-                    aria-label="Cancelar novo marcador"
-                    onClick={() => setIsCreatingLabel(false)}
-                    className="p-1 opacity-60 hover:opacity-100"
-                  >
-                    <X size={12} />
-                  </button>
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => setIsCreatingLabel(true)}
-                  className={`flex items-center gap-1 px-2.5 py-1.5 rounded-full text-xs whitespace-nowrap border border-dashed ${
-                    isDarkMode ? 'border-white/15 text-white/60 hover:text-white' : 'border-gray-300 text-gray-600'
-                  }`}
-                >
-                  <Plus size={12} /> Marcador
-                </button>
-              )}
-            </div>
-
-            {/* Inbox Category Tabs (Primary, Promotions, Social, Updates) */}
-            {mailFolder === 'inbox' && (
-              <div className={`flex items-center border-t px-3 sm:px-4 overflow-x-auto custom-scrollbar gap-1 ${isDarkMode ? 'border-white/5' : 'border-gray-100'}`}>
-                {[
-                  { id: 'all', label: 'Todas', count: categoryCounts.all },
-                  { id: 'primary', label: 'Principal', count: categoryCounts.primary },
-                  { id: 'promotions', label: 'Promoções', count: categoryCounts.promotions },
-                  { id: 'social', label: 'Social', count: categoryCounts.social },
-                  { id: 'updates', label: 'Atualizações', count: categoryCounts.updates },
-                ].map((cat) => {
-                  const active = inboxCategory === cat.id;
-                  return (
-                    <button
-                      type="button"
-                      key={cat.id}
-                      onClick={() => setInboxCategory(cat.id as InboxCategory)}
-                      className={`flex-1 min-w-fit px-2 py-2 text-xs font-medium border-b-2 transition-all flex items-center justify-center gap-1.5 whitespace-nowrap ${
-                        active
-                          ? 'border-blue-500 text-blue-400 font-semibold'
-                          : 'border-transparent opacity-60 hover:opacity-100'
-                      }`}
-                    >
-                      <span>{cat.label}</span>
-                      {cat.count > 0 && (
-                        <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-blue-500/20 text-blue-400">
-                          {cat.count}
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-
-            {/* List Action Bar (Select All, Mark All Read, Density, Batch Toolbar) */}
+            {/* Unified Minimalist Filter & List Toolbar */}
             <div
-              className={`flex items-center justify-between px-4 py-2 border-t text-xs ${
-                isDarkMode ? 'border-white/5 bg-white/[0.02]' : 'border-gray-100 bg-gray-50/80'
+              className={`flex items-center justify-between gap-2 px-4 py-2 border-t text-xs ${
+                isDarkMode ? 'border-white/5 bg-white/[0.02]' : 'border-gray-100 bg-gray-50/70'
               }`}
             >
-              <div className="flex items-center gap-3">
+              <div className="flex items-center gap-2 flex-wrap min-w-0">
                 <button
                   type="button"
                   onClick={handleSelectAll}
-                  className={`w-4 h-4 rounded border flex items-center justify-center transition-colors ${
+                  className={`w-4 h-4 rounded border flex items-center justify-center transition-colors shrink-0 ${
                     displayedEmails.length > 0 && selectedEmailIds.size === displayedEmails.length
                       ? 'bg-blue-500 border-blue-500 text-white'
                       : isDarkMode
@@ -3510,12 +3076,12 @@ export default function MailApp({
                 </button>
 
                 {selectedEmailIds.size > 0 ? (
-                  <div className="flex items-center gap-1.5">
-                    <span className="font-semibold text-blue-400 mr-1">{selectedEmailIds.size} sel.</span>
+                  <div className="flex items-center gap-1">
+                    <span className="font-semibold text-blue-500 mr-1">{selectedEmailIds.size}</span>
                     <button
                       type="button"
                       onClick={() => handleBatchAction('archive')}
-                      className="p-1.5 rounded hover:bg-white/10"
+                      className="p-1.5 rounded-full hover:bg-white/10"
                       title="Arquivar selecionados"
                     >
                       <Archive size={14} />
@@ -3523,7 +3089,7 @@ export default function MailApp({
                     <button
                       type="button"
                       onClick={() => handleBatchAction('spam')}
-                      className="p-1.5 rounded hover:bg-white/10"
+                      className="p-1.5 rounded-full hover:bg-white/10"
                       title="Denunciar Spam"
                     >
                       <AlertOctagon size={14} />
@@ -3531,7 +3097,7 @@ export default function MailApp({
                     <button
                       type="button"
                       onClick={() => handleBatchAction('trash')}
-                      className="p-1.5 rounded hover:bg-white/10 text-rose-400"
+                      className="p-1.5 rounded-full hover:bg-white/10 text-rose-400"
                       title="Excluir selecionados"
                     >
                       <Trash2 size={14} />
@@ -3539,7 +3105,7 @@ export default function MailApp({
                     <button
                       type="button"
                       onClick={() => handleBatchAction('read')}
-                      className="p-1.5 rounded hover:bg-white/10"
+                      className="p-1.5 rounded-full hover:bg-white/10"
                       title="Marcar como lidos"
                     >
                       <MailOpen size={14} />
@@ -3547,32 +3113,24 @@ export default function MailApp({
                     <button
                       type="button"
                       onClick={() => handleBatchAction('star')}
-                      className="p-1.5 rounded hover:bg-white/10 text-amber-400"
+                      className="p-1.5 rounded-full hover:bg-white/10 text-amber-400"
                       title="Adicionar estrela"
                     >
                       <Star size={14} />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleBatchAction('mute')}
-                      className="p-1.5 rounded hover:bg-white/10"
-                      title="Silenciar conversas"
-                    >
-                      <VolumeX size={14} />
                     </button>
                     <div className="relative">
                       <button
                         type="button"
                         onClick={() => setShowBatchLabelMenu(!showBatchLabelMenu)}
-                        className="p-1.5 rounded hover:bg-white/10"
+                        className="p-1.5 rounded-full hover:bg-white/10"
                         title="Aplicar marcador"
                       >
                         <Tag size={14} />
                       </button>
                       {showBatchLabelMenu && (
                         <div
-                          className={`absolute top-full left-0 mt-1 w-44 rounded-xl border shadow-xl z-50 py-1.5 ${
-                            isDarkMode ? 'bg-[#2d2e30] border-white/10 text-white' : 'bg-white border-gray-200 text-gray-800'
+                          className={`absolute top-full left-0 mt-1 w-44 rounded-2xl border shadow-xl z-50 py-1.5 ${
+                            isDarkMode ? 'bg-[#25262B] border-white/15 text-white' : 'bg-white border-gray-200 text-gray-800'
                           }`}
                         >
                           {customLabels.map((lbl) => (
@@ -3592,30 +3150,283 @@ export default function MailApp({
                   </div>
                 ) : (
                   <div className="flex items-center gap-1.5 flex-wrap">
+                    {/* Single Unified Filter Pill + Popover (Folders + Categories + Labels) */}
+                    <div ref={unifiedFilterRef} className="relative">
+                      <button
+                        type="button"
+                        onClick={() => setUnifiedFilterOpen((v) => !v)}
+                        aria-label="Filtrar emails"
+                        className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-semibold border transition-colors ${
+                          isDarkMode
+                            ? 'bg-white/5 hover:bg-white/10 border-white/15 text-white/90'
+                            : 'bg-white hover:bg-gray-100 border-gray-200 text-gray-800'
+                        }`}
+                      >
+                        <Filter size={11} className="opacity-70 shrink-0" />
+                        <span className="truncate max-w-[155px]">
+                          {(() => {
+                            const activeFolderObj = primaryFolders.find((f) => f.id === mailFolder);
+                            const activeLabelObj = customLabels.find((l) => l.id === mailFolder);
+                            const catLabelMap: Record<InboxCategory, string> = {
+                              all: 'Todas',
+                              primary: 'Principal',
+                              promotions: 'Promoções',
+                              social: 'Social',
+                              updates: 'Atualizações',
+                            };
+                            if (activeLabelObj) return activeLabelObj.name;
+                            if (mailFolder === 'inbox') return `Entrada · ${catLabelMap[inboxCategory] || 'Todas'}`;
+                            return activeFolderObj?.label || 'Entrada';
+                          })()}
+                        </span>
+                        <ChevronDown size={11} className="opacity-60 shrink-0" />
+                      </button>
+
+                      {unifiedFilterOpen && (
+                        <div
+                          className={`absolute left-0 top-full mt-1.5 w-72 sm:w-80 rounded-2xl border shadow-2xl z-50 p-3 space-y-3 ${
+                            isDarkMode ? 'bg-[#25262B] border-white/15 text-white' : 'bg-white border-gray-200 text-gray-900'
+                          }`}
+                        >
+                          <div className="space-y-1.5">
+                            <div className="text-[11px] font-semibold opacity-65 px-1">Pastas</div>
+                            <div className="grid grid-cols-2 gap-1">
+                              {primaryFolders.map((folder) => {
+                                const Icon = folder.icon;
+                                const active = mailFolder === folder.id;
+                                return (
+                                  <button
+                                    type="button"
+                                    key={folder.id}
+                                    onClick={() => {
+                                      setMailFolder(folder.id);
+                                      setSelectedEmailIds(new Set());
+                                      if (folder.id !== 'inbox') setUnifiedFilterOpen(false);
+                                    }}
+                                    className={`flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-full text-[11px] font-medium transition-colors ${
+                                      active
+                                        ? isDarkMode
+                                          ? 'bg-[#0A84FF]/20 text-[#64B5FF]'
+                                          : 'bg-[#E8F0FE] text-[#174EA6]'
+                                        : isDarkMode
+                                        ? 'text-white/75 hover:bg-white/10'
+                                        : 'text-gray-700 hover:bg-gray-100'
+                                    }`}
+                                  >
+                                    <span className="flex items-center gap-1.5 min-w-0 truncate">
+                                      <Icon size={12} className="shrink-0" />
+                                      <span className="truncate">{folder.label}</span>
+                                    </span>
+                                    {folder.badge > 0 && (
+                                      <span className="text-[10px] opacity-70 tabular-nums shrink-0">{folder.badge}</span>
+                                    )}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+
+                          {mailFolder === 'inbox' && (
+                            <div className={`pt-2 border-t space-y-1.5 ${isDarkMode ? 'border-white/10' : 'border-gray-200'}`}>
+                              <div className="text-[11px] font-semibold opacity-65 px-1">Categorias da Entrada</div>
+                              <div className="flex flex-wrap gap-1">
+                                {[
+                                  { id: 'all', label: 'Todas', count: categoryCounts.all },
+                                  { id: 'primary', label: 'Principal', count: categoryCounts.primary },
+                                  { id: 'promotions', label: 'Promoções', count: categoryCounts.promotions },
+                                  { id: 'social', label: 'Social', count: categoryCounts.social },
+                                  { id: 'updates', label: 'Atualizações', count: categoryCounts.updates },
+                                ].map((cat) => {
+                                  const active = inboxCategory === cat.id;
+                                  return (
+                                    <button
+                                      type="button"
+                                      key={cat.id}
+                                      onClick={() => {
+                                        setInboxCategory(cat.id as InboxCategory);
+                                        setUnifiedFilterOpen(false);
+                                      }}
+                                      className={`px-2.5 py-1 rounded-full text-[11px] font-medium transition-colors flex items-center gap-1 ${
+                                        active
+                                          ? isDarkMode
+                                            ? 'bg-blue-500/20 text-blue-300'
+                                            : 'bg-blue-100 text-blue-700'
+                                          : isDarkMode
+                                          ? 'bg-white/5 text-white/70 hover:bg-white/10'
+                                          : 'bg-gray-100 text-gray-700 hover:bg-gray-200'
+                                      }`}
+                                    >
+                                      <span>{cat.label}</span>
+                                      {cat.count > 0 && <span className="text-[10px] opacity-70 tabular-nums">{cat.count}</span>}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+
+                          <div className={`pt-2 border-t space-y-1.5 ${isDarkMode ? 'border-white/10' : 'border-gray-200'}`}>
+                            <div className="flex items-center justify-between px-1">
+                              <span className="text-[11px] font-semibold opacity-65">Marcadores</span>
+                              {!isCreatingLabel && (
+                                <button
+                                  type="button"
+                                  onClick={() => setIsCreatingLabel(true)}
+                                  className="text-[11px] text-blue-500 hover:underline flex items-center gap-0.5 font-medium"
+                                >
+                                  <Plus size={11} /> Novo
+                                </button>
+                              )}
+                            </div>
+
+                            <div className="flex flex-wrap gap-1.5">
+                              {customLabels.map((lbl) =>
+                                editingLabelId === lbl.id ? (
+                                  <div
+                                    key={lbl.id}
+                                    className={`w-full flex items-center gap-1.5 px-2.5 py-1 rounded-full border ${
+                                      isDarkMode ? 'bg-black/30 border-blue-500/40' : 'bg-gray-50 border-blue-400'
+                                    }`}
+                                  >
+                                    <input
+                                      type="text"
+                                      value={editingLabelName}
+                                      onChange={(e) => setEditingLabelName(e.target.value)}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter') void handleUpdateLabel();
+                                        if (e.key === 'Escape') setEditingLabelId(null);
+                                      }}
+                                      aria-label={`Novo nome para ${lbl.name}`}
+                                      className="flex-1 bg-transparent text-xs outline-none min-w-0"
+                                      autoFocus
+                                    />
+                                    {[
+                                      { cls: 'text-blue-400', dot: 'bg-blue-400', label: 'Azul' },
+                                      { cls: 'text-emerald-400', dot: 'bg-emerald-400', label: 'Verde' },
+                                      { cls: 'text-amber-400', dot: 'bg-amber-400', label: 'Âmbar' },
+                                      { cls: 'text-purple-400', dot: 'bg-purple-400', label: 'Roxo' },
+                                      { cls: 'text-rose-400', dot: 'bg-rose-400', label: 'Vermelho' },
+                                    ].map((c) => (
+                                      <button
+                                        key={c.cls}
+                                        type="button"
+                                        aria-label={`Cor ${c.label}`}
+                                        onClick={() => setEditingLabelColor(c.cls)}
+                                        className={`w-3 h-3 rounded-full ${c.dot} ${
+                                          editingLabelColor === c.cls ? 'ring-2 ring-blue-500 scale-110' : 'opacity-60'
+                                        }`}
+                                      />
+                                    ))}
+                                    <button type="button" onClick={() => void handleUpdateLabel()} aria-label="Salvar marcador" className="text-blue-500">
+                                      <Check size={12} />
+                                    </button>
+                                    <button type="button" onClick={() => setEditingLabelId(null)} aria-label="Cancelar edição" className="opacity-60">
+                                      <X size={12} />
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <div
+                                    key={lbl.id}
+                                    className={`inline-flex items-center rounded-full border text-[11px] ${
+                                      mailFolder === lbl.id
+                                        ? 'bg-blue-500/20 text-blue-400 border-blue-500/40'
+                                        : isDarkMode
+                                        ? 'border-white/10 text-white/75 hover:bg-white/5'
+                                        : 'border-gray-200 text-gray-700 hover:bg-gray-100'
+                                    }`}
+                                  >
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setMailFolder(lbl.id);
+                                        setUnifiedFilterOpen(false);
+                                      }}
+                                      className="flex items-center gap-1 pl-2.5 pr-1 py-1"
+                                    >
+                                      <Tag size={11} className={lbl.colorClass} />
+                                      <span>{lbl.name}</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      aria-label={`Editar marcador ${lbl.name}`}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setEditingLabelId(lbl.id);
+                                        setEditingLabelName(lbl.name);
+                                        setEditingLabelColor(lbl.colorClass || 'text-blue-400');
+                                      }}
+                                      className="px-1 opacity-50 hover:opacity-100"
+                                    >
+                                      <Pencil size={10} />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      aria-label={`Excluir marcador ${lbl.name}`}
+                                      onClick={(e) => handleDeleteLabel(lbl.id, e)}
+                                      className="pr-2 pl-0.5 opacity-50 hover:opacity-100 hover:text-rose-400"
+                                    >
+                                      <X size={10} />
+                                    </button>
+                                  </div>
+                                ),
+                              )}
+                            </div>
+
+                            {isCreatingLabel && (
+                              <div className="flex items-center gap-1.5 pt-1">
+                                <input
+                                  type="text"
+                                  placeholder="Nome do marcador..."
+                                  value={newLabelName}
+                                  onChange={(e) => setNewLabelName(e.target.value)}
+                                  onKeyDown={(e) => e.key === 'Enter' && handleCreateLabel()}
+                                  className={`flex-1 px-2.5 py-1 rounded-full text-xs border outline-none min-w-0 ${
+                                    isDarkMode ? 'bg-black/30 border-white/15 text-white' : 'bg-white border-gray-300 text-gray-800'
+                                  }`}
+                                  autoFocus
+                                />
+                                {[
+                                  { cls: 'text-blue-400', dot: 'bg-blue-400', label: 'Azul' },
+                                  { cls: 'text-emerald-400', dot: 'bg-emerald-400', label: 'Verde' },
+                                  { cls: 'text-amber-400', dot: 'bg-amber-400', label: 'Âmbar' },
+                                  { cls: 'text-purple-400', dot: 'bg-purple-400', label: 'Roxo' },
+                                  { cls: 'text-rose-400', dot: 'bg-rose-400', label: 'Vermelho' },
+                                ].map((c) => (
+                                  <button
+                                    key={c.cls}
+                                    type="button"
+                                    aria-label={`Cor ${c.label}`}
+                                    onClick={() => setNewLabelColor(c.cls)}
+                                    className={`w-3 h-3 rounded-full ${c.dot} ${
+                                      newLabelColor === c.cls ? 'ring-2 ring-blue-500 scale-110' : 'opacity-65'
+                                    }`}
+                                  />
+                                ))}
+                                <button type="button" onClick={handleCreateLabel} aria-label="Confirmar novo marcador" className="p-1 bg-blue-600 text-white rounded-full">
+                                  <Check size={11} />
+                                </button>
+                                <button type="button" onClick={() => setIsCreatingLabel(false)} aria-label="Cancelar" className="p-1 opacity-60">
+                                  <X size={11} />
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
                     <button
                       type="button"
                       onClick={handleMarkAllAsRead}
-                      className="opacity-75 hover:opacity-100 flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-black/5 dark:hover:bg-white/5 min-h-[26px]"
+                      className={`p-1.5 rounded-full transition-colors ${
+                        isDarkMode ? 'text-white/65 hover:text-white hover:bg-white/10' : 'text-gray-600 hover:text-gray-900 hover:bg-black/5'
+                      }`}
                       title="Marcar todas como lidas"
+                      aria-label="Marcar todas como lidas"
                     >
-                      <MailOpen size={13} /> Marcar lidas
+                      <MailOpen size={14} />
                     </button>
-                    <input
-                      ref={emlInputRef}
-                      type="file"
-                      accept=".eml,message/rfc822"
-                      multiple
-                      className="hidden"
-                      onChange={(e) => void handleImportEmlFiles(e.target.files)}
-                    />
-                    <button
-                      type="button"
-                      onClick={() => emlInputRef.current?.click()}
-                      className="opacity-75 hover:opacity-100 flex items-center gap-1 px-2 py-1 rounded-lg hover:bg-black/5 dark:hover:bg-white/5 min-h-[26px]"
-                      title="Importar arquivo .eml do computador (funciona offline)"
-                    >
-                      <Upload size={12} /> <span className="hidden sm:inline">Importar .eml</span><span className="sm:hidden">.eml</span>
-                    </button>
+
                     {(mailFolder === 'trash' || mailFolder === 'spam') && displayedEmails.length > 0 && (
                       <button
                         type="button"
@@ -3623,35 +3434,76 @@ export default function MailApp({
                         className="text-rose-400 hover:underline font-medium flex items-center gap-1"
                       >
                         <Trash2 size={12} />
-                        {mailFolder === 'trash' ? 'Esvaziar lixeira agora' : 'Excluir todos os spams'}
+                        {mailFolder === 'trash' ? 'Esvaziar lixeira' : 'Limpar spam'}
                       </button>
                     )}
                   </div>
                 )}
               </div>
 
-              <div className="flex items-center gap-1.5">
-                {isSearchingRemote && (
-                  <Loader2 size={12} className="animate-spin text-blue-500" />
-                )}
-                <span className="opacity-50 text-[11px] tabular-nums">{displayedEmails.length} conversa(s)</span>
-                <select
-                  aria-label="Densidade da lista"
-                  value={mailSettings.density}
-                  onChange={(e) =>
-                    setMailSettings({
-                      ...mailSettings,
-                      density: e.target.value as 'default' | 'comfortable' | 'compact',
-                    })
-                  }
-                  className={`text-[11px] rounded px-1.5 py-0.5 border outline-none ${
-                    isDarkMode ? 'bg-white/5 border-white/10 text-white/80' : 'bg-white border-gray-200 text-gray-700'
-                  }`}
-                >
-                  <option value="default">Padrão</option>
-                  <option value="comfortable">Confortável</option>
-                  <option value="compact">Compacta</option>
-                </select>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {isSearchingRemote && <Loader2 size={12} className="animate-spin text-blue-500" />}
+                <span className="opacity-55 text-[11px] tabular-nums">{displayedEmails.length}</span>
+
+                {/* Custom Rounded Density Pill + Popover */}
+                <div ref={densityMenuRef} className="relative">
+                  <button
+                    type="button"
+                    aria-label="Densidade da lista"
+                    onClick={() => setDensityMenuOpen((v) => !v)}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium border transition-colors ${
+                      isDarkMode
+                        ? 'bg-white/5 hover:bg-white/10 border-white/10 text-white/80'
+                        : 'bg-white hover:bg-gray-100 border-gray-200 text-gray-700'
+                    }`}
+                  >
+                    <span>
+                      {mailSettings.density === 'comfortable'
+                        ? 'Confortável'
+                        : mailSettings.density === 'compact'
+                        ? 'Compacta'
+                        : 'Padrão'}
+                    </span>
+                    <ChevronDown size={11} className="opacity-60" />
+                  </button>
+
+                  {densityMenuOpen && (
+                    <div
+                      className={`absolute right-0 top-full mt-1.5 w-36 rounded-2xl border shadow-2xl z-50 p-1 space-y-0.5 ${
+                        isDarkMode ? 'bg-[#25262B] border-white/15 text-white' : 'bg-white border-gray-200 text-gray-900'
+                      }`}
+                    >
+                      {(
+                        [
+                          { id: 'default', label: 'Padrão' },
+                          { id: 'comfortable', label: 'Confortável' },
+                          { id: 'compact', label: 'Compacta' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => {
+                            setMailSettings({ ...mailSettings, density: opt.id });
+                            setDensityMenuOpen(false);
+                          }}
+                          className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-full text-[11px] transition-colors ${
+                            mailSettings.density === opt.id
+                              ? isDarkMode
+                                ? 'bg-blue-500/20 text-blue-300 font-semibold'
+                                : 'bg-blue-50 text-blue-700 font-semibold'
+                              : isDarkMode
+                              ? 'hover:bg-white/10 text-white/80'
+                              : 'hover:bg-gray-100 text-gray-700'
+                          }`}
+                        >
+                          <span>{opt.label}</span>
+                          {mailSettings.density === opt.id && <Check size={11} />}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
           </div>
@@ -3732,33 +3584,8 @@ export default function MailApp({
 
                     {/* Content */}
                     <div className="flex-1 min-w-0">
-                      <div className="flex justify-between items-center mb-0.5 gap-2">
-                        <div className="flex items-center gap-1.5 truncate">
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleSingleEmailAction(
-                                String(email.id),
-                                email.isImportant ? 'unimportant' : 'important'
-                              );
-                            }}
-                            title={email.isImportant ? 'Importante' : 'Marcar como importante'}
-                            className={email.isImportant ? 'text-amber-400' : 'opacity-25 hover:opacity-80'}
-                          >
-                            <Bookmark size={12} fill={email.isImportant ? 'currentColor' : 'none'} />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleSingleEmailAction(String(email.id), email.isPinned ? 'unpin' : 'pin');
-                            }}
-                            title={email.isPinned ? 'Desafixar do topo' : 'Fixar no topo'}
-                            className={email.isPinned ? 'text-blue-400' : 'opacity-20 hover:opacity-80'}
-                          >
-                            <Pin size={11} />
-                          </button>
+                      <div className="flex justify-between items-center mb-1 gap-2">
+                        <div className="flex items-center gap-1.5 truncate min-w-0">
                           <span
                             className={`text-xs truncate ${
                               !email.read
@@ -3773,39 +3600,33 @@ export default function MailApp({
                             {email.sender}
                           </span>
                           {email.messages && email.messages.length > 1 && (
-                            <span className="text-[10px] opacity-50 font-semibold">({email.messages.length})</span>
+                            <span className="text-[10px] opacity-50 font-semibold shrink-0">({email.messages.length})</span>
                           )}
                           {accountBadge && (
                             <span
-                              title={`Caixa de entrada: ${accountBadge.fullEmail}`}
-                              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-semibold shrink-0 max-w-[135px] truncate border ${
-                                isDarkMode ? 'bg-white/[0.08] border-white/10 text-white/85' : 'bg-gray-100 border-gray-200 text-gray-700'
+                              title={`Conta: ${accountBadge.fullEmail}`}
+                              style={{
+                                borderColor: `${accountBadge.color}45`,
+                                backgroundColor: isDarkMode ? `${accountBadge.color}1F` : `${accountBadge.color}14`,
+                              }}
+                              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-semibold shrink-0 max-w-[140px] border ${
+                                isDarkMode ? 'text-white/90' : 'text-gray-800'
                               }`}
                             >
                               <span
                                 className="w-2 h-2 rounded-full shrink-0"
                                 style={{ backgroundColor: accountBadge.color }}
                               />
-                              <span className="truncate">{accountBadge.fullEmail}</span>
+                              <span className="truncate">{formatShortAccountTag(accountBadge.fullEmail)}</span>
                             </span>
                           )}
                           {email.queuedForSend && (
-                            <span className="text-[9px] px-1.5 py-0.5 rounded-md bg-amber-500/20 text-amber-500 font-semibold shrink-0">
+                            <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-500 font-semibold shrink-0">
                               Na fila
                             </span>
                           )}
-                          {email.localPendingSync && !email.queuedForSend && (
-                            <span className="text-[9px] px-1.5 py-0.5 rounded-md bg-blue-500/15 text-blue-500 font-semibold shrink-0">
-                              Local
-                            </span>
-                          )}
-                          {email.isDemo && (
-                            <span className={`text-[9px] px-1.5 py-0.5 rounded-md font-medium shrink-0 ${isDarkMode ? 'bg-white/10 text-white/55' : 'bg-gray-100 text-gray-500'}`}>
-                              Exemplo
-                            </span>
-                          )}
                           {email.isMuted && (
-                            <span className="text-[9px] px-1.5 py-0.2 rounded bg-gray-500/20 text-gray-400">
+                            <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-gray-500/20 text-gray-400 shrink-0">
                               Silenciado
                             </span>
                           )}
@@ -3813,14 +3634,20 @@ export default function MailApp({
 
                         {/* Time or Hover Quick Actions */}
                         <div className="flex items-center gap-1 shrink-0">
-                          <div className="hidden group-hover:flex items-center gap-1 bg-black/40 backdrop-blur-md px-1.5 py-0.5 rounded-lg">
+                          <div
+                            className={`hidden group-hover:flex items-center gap-0.5 backdrop-blur-md px-1.5 py-0.5 rounded-full border ${
+                              isDarkMode
+                                ? 'bg-[#25262B]/95 border-white/15 text-white/80 shadow-lg'
+                                : 'bg-white/95 border-gray-200 text-gray-700 shadow-sm'
+                            }`}
+                          >
                             <button
                               type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
                                 handleSingleEmailAction(String(email.id), 'archive');
                               }}
-                              className="p-1 hover:text-blue-400"
+                              className="p-1 rounded-full hover:bg-blue-500/15 hover:text-blue-500 transition-colors"
                               title="Arquivar"
                             >
                               <Archive size={12} />
@@ -3831,7 +3658,7 @@ export default function MailApp({
                                 e.stopPropagation();
                                 handleSingleEmailAction(String(email.id), 'trash');
                               }}
-                              className="p-1 hover:text-rose-400"
+                              className="p-1 rounded-full hover:bg-rose-500/15 hover:text-rose-500 transition-colors"
                               title="Excluir"
                             >
                               <Trash2 size={12} />
@@ -3842,7 +3669,7 @@ export default function MailApp({
                                 e.stopPropagation();
                                 handleSingleEmailAction(String(email.id), email.read ? 'unread' : 'read');
                               }}
-                              className="p-1 hover:text-blue-400"
+                              className="p-1 rounded-full hover:bg-blue-500/15 hover:text-blue-500 transition-colors"
                               title={email.read ? 'Marcar como não lida' : 'Marcar como lida'}
                             >
                               <MailOpen size={12} />
@@ -3853,10 +3680,10 @@ export default function MailApp({
                                 e.stopPropagation();
                                 handleCreateTaskFromEmail(email);
                               }}
-                              className="px-1.5 py-0.5 rounded bg-blue-500/20 text-blue-300 text-[10px] font-semibold flex items-center gap-1"
+                              className="p-1 rounded-full hover:bg-blue-500/15 hover:text-blue-500 transition-colors"
                               title="Adicionar às Tarefas"
                             >
-                              <CheckSquare size={10} /> +Tarefa
+                              <CheckSquare size={12} />
                             </button>
                           </div>
 
@@ -4006,73 +3833,72 @@ export default function MailApp({
           </div>
         </div>
 
+        {/* Draggable Split Divider (Desktop) */}
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Redimensionar painéis"
+          title="Arraste para redimensionar os painéis (duplo clique restaura)"
+          onMouseDown={(e) => {
+            e.preventDefault();
+            isResizingSplitRef.current = true;
+            document.body.style.cursor = 'col-resize';
+            document.body.classList.add('select-none');
+          }}
+          onDoubleClick={() => setMailSplitPct(42)}
+          className="hidden lg:flex w-3 cursor-col-resize items-center justify-center group z-30 select-none shrink-0"
+        >
+          <div
+            className={`w-1 h-12 rounded-full transition-colors ${
+              isDarkMode
+                ? 'bg-white/10 group-hover:bg-blue-400/75'
+                : 'bg-black/10 group-hover:bg-blue-500/75'
+            }`}
+          />
+        </div>
+
         {/* RIGHT PANEL: Reading Pane, Composer, Agenda, Tasks, Keep, Settings */}
         <div
           className={`${
             mobileView === 'list' ? 'hidden lg:flex' : 'flex'
-          } flex-1 w-full lg:w-auto flex-col rounded-[20px] sm:rounded-[24px] border overflow-hidden relative shadow-sm ${
+          } flex-1 min-w-0 w-full lg:w-auto flex-col rounded-[20px] sm:rounded-[24px] border overflow-hidden relative shadow-sm ${
             isDarkMode ? 'bg-[#1E1E1E] border-white/5' : 'bg-white border-gray-200'
           }`}
         >
-          {/* Top Navigation Tabs of Right Panel */}
-          <div
-            className={`min-h-[52px] flex items-center gap-2 px-3 sm:px-4 py-2 border-b shrink-0 z-20 relative ${
-              isDarkMode ? 'border-white/5 bg-[#1E1E1E]' : 'border-gray-100 bg-white'
-            }`}
-          >
-            <button
-              type="button"
-              onClick={() => setMobileView('list')}
-              aria-label="Voltar para lista de e-mails"
-              className={`lg:hidden shrink-0 px-2.5 py-1.5 rounded-full text-xs font-semibold flex items-center gap-1 min-h-[32px] border ${
-                isDarkMode
-                  ? 'bg-white/5 border-white/10 text-white/85 hover:bg-white/10'
-                  : 'bg-gray-100 border-gray-200 text-gray-800 hover:bg-gray-200'
-              }`}
-            >
-              <ChevronLeft size={14} /> Voltar
-            </button>
+          {/* Contextual Back Bar ONLY for Secondary Panes (Composer, Settings, Tasks, Keep, Agenda) */}
+          {activePane !== 'email' && (
             <div
-              className={`flex backdrop-blur-xl border p-1 rounded-full h-9 items-center gap-1 flex-1 overflow-x-auto custom-scrollbar ${
-                isDarkMode ? 'bg-white/5 border-white/10' : 'bg-gray-100 border-gray-200'
+              className={`min-h-[48px] flex items-center justify-between gap-2 px-4 py-2 border-b shrink-0 ${
+                isDarkMode ? 'border-white/5 bg-[#1E1E1E]' : 'border-gray-100 bg-white'
               }`}
             >
-              {[
-                { id: 'email', label: 'Leitura', icon: GoogleIcons.Gmail },
-                { id: 'compose', label: 'Escrever', icon: null },
-                { id: 'agenda', label: 'Agenda', icon: GoogleIcons.Calendar },
-                { id: 'tasks', label: 'Tasks', icon: GoogleIcons.Tasks },
-                { id: 'keep', label: 'Keep', icon: GoogleIcons.Keep },
-                { id: 'settings', label: 'Config', icon: null },
-              ].map((tab) => {
-                const IconComp = tab.icon;
-                const isActive = activePane === tab.id;
-                return (
-                  <button
-                    type="button"
-                    key={tab.id}
-                    onClick={() =>
-                      setActivePane(
-                        tab.id as 'agenda' | 'email' | 'compose' | 'tasks' | 'keep' | 'event-create' | 'settings'
-                      )
-                    }
-                    className={`flex-1 min-w-fit px-2.5 h-full rounded-full text-xs font-medium transition-all flex items-center justify-center gap-1.5 whitespace-nowrap ${
-                      isActive
-                        ? isDarkMode
-                          ? 'bg-white/15 text-white shadow-xs border border-white/10'
-                          : 'bg-white text-gray-900 shadow-xs border border-gray-200'
-                        : isDarkMode
-                        ? 'text-white/50 hover:text-white'
-                        : 'text-gray-500 hover:text-gray-900'
-                    }`}
-                  >
-                    {IconComp ? <IconComp className="w-3.5 h-3.5 shrink-0" /> : null}
-                    <span>{tab.label}</span>
-                  </button>
-                );
-              })}
+              <button
+                type="button"
+                onClick={() => {
+                  setActivePane('email');
+                  if (mobileView === 'detail' && !activeEmail) setMobileView('list');
+                }}
+                className={`px-3 py-1.5 rounded-full text-xs font-medium flex items-center gap-1.5 border transition-colors ${
+                  isDarkMode
+                    ? 'bg-white/5 hover:bg-white/10 border-white/10 text-white/85'
+                    : 'bg-gray-100 hover:bg-gray-200 border-gray-200 text-gray-800'
+                }`}
+              >
+                <ChevronLeft size={14} /> Voltar
+              </button>
+              <span className="text-xs font-semibold opacity-75">
+                {activePane === 'compose'
+                  ? 'Nova mensagem'
+                  : activePane === 'settings'
+                  ? 'Configurações do Gmail'
+                  : activePane === 'agenda'
+                  ? 'Agenda rápida'
+                  : activePane === 'tasks'
+                  ? 'Tarefas'
+                  : 'Google Keep'}
+              </span>
             </div>
-          </div>
+          )}
 
           {/* 1. EMAIL READING PANE */}
           {activePane === 'email' && (
@@ -4083,6 +3909,18 @@ export default function MailApp({
                   <div className={`px-4 sm:px-6 py-3.5 border-b shrink-0 space-y-2.5 ${isDarkMode ? 'border-white/5' : 'border-gray-100'}`}>
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2 flex-wrap min-w-0">
+                        <button
+                          type="button"
+                          onClick={() => setMobileView('list')}
+                          aria-label="Voltar para lista de e-mails"
+                          className={`lg:hidden shrink-0 w-8 h-8 rounded-full flex items-center justify-center border ${
+                            isDarkMode
+                              ? 'bg-white/5 border-white/10 text-white/85 hover:bg-white/10'
+                              : 'bg-gray-100 border-gray-200 text-gray-800 hover:bg-gray-200'
+                          }`}
+                        >
+                          <ChevronLeft size={15} />
+                        </button>
                         <h2 className={`text-sm sm:text-base font-bold truncate ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>
                           {activeEmail.subject}
                         </h2>
@@ -4174,33 +4012,22 @@ export default function MailApp({
                       </div>
                     </div>
 
-                    {/* Reading Action Buttons Bar */}
-                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                    {/* Unified Minimalist Action Toolbar */}
+                    <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => handleSingleEmailAction(String(activeEmail.id), 'archive')}
-                          className={`px-2.5 py-1 rounded-lg text-xs flex items-center gap-1.5 transition-colors ${
-                            isDarkMode ? 'bg-white/5 hover:bg-white/10 text-white/80' : 'bg-gray-100 hover:bg-gray-200 text-gray-700'
-                          }`}
-                          title="Arquivar conversa"
-                        >
-                          <Archive size={13} /> Arquivar
-                        </button>
-
                         {activeEmail.folder === 'trash' || activeEmail.folder === 'spam' ? (
-                          <div className="flex items-center gap-1 flex-wrap">
+                          <div className="flex items-center gap-1.5 flex-wrap">
                             <button
                               type="button"
                               onClick={() => handleSingleEmailAction(String(activeEmail.id), 'restore')}
-                              className="px-2.5 py-1 rounded-lg text-xs bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30 flex items-center gap-1 min-h-[28px]"
+                              className="px-3 py-1.5 rounded-full text-xs bg-emerald-500/20 text-emerald-500 hover:bg-emerald-500/30 flex items-center gap-1 font-medium"
                             >
                               <RotateCcw size={13} /> Mover para Entrada
                             </button>
                             <button
                               type="button"
                               onClick={() => handleSingleEmailAction(String(activeEmail.id), 'delete_forever')}
-                              className="px-2.5 py-1 rounded-lg text-xs bg-rose-500/20 text-rose-400 hover:bg-rose-500/30 flex items-center gap-1 min-h-[28px]"
+                              className="px-3 py-1.5 rounded-full text-xs bg-rose-500/20 text-rose-500 hover:bg-rose-500/30 flex items-center gap-1 font-medium"
                               title="Excluir definitivamente"
                             >
                               <Trash2 size={13} /> Excluir definitivamente
@@ -4210,23 +4037,25 @@ export default function MailApp({
                           <>
                             <button
                               type="button"
-                              onClick={() => handleSingleEmailAction(String(activeEmail.id), 'spam')}
-                              className={`p-1.5 rounded-lg transition-colors ${
-                                isDarkMode ? 'hover:bg-white/10 text-white/70' : 'hover:bg-gray-100 text-gray-600'
+                              onClick={() => handleSingleEmailAction(String(activeEmail.id), 'archive')}
+                              className={`w-8 h-8 rounded-full flex items-center justify-center transition-colors ${
+                                isDarkMode ? 'hover:bg-white/10 text-white/75' : 'hover:bg-gray-100 text-gray-600'
                               }`}
-                              title="Denunciar Spam"
+                              title="Arquivar conversa"
+                              aria-label="Arquivar"
                             >
-                              <AlertOctagon size={14} />
+                              <Archive size={15} />
                             </button>
                             <button
                               type="button"
                               onClick={() => handleSingleEmailAction(String(activeEmail.id), 'trash')}
-                              className={`p-1.5 rounded-lg hover:text-rose-400 transition-colors ${
-                                isDarkMode ? 'hover:bg-white/10 text-white/70' : 'hover:bg-gray-100 text-gray-600'
+                              className={`w-8 h-8 rounded-full flex items-center justify-center hover:text-rose-500 transition-colors ${
+                                isDarkMode ? 'hover:bg-white/10 text-white/75' : 'hover:bg-gray-100 text-gray-600'
                               }`}
                               title="Mover para Lixeira"
+                              aria-label="Excluir"
                             >
-                              <Trash2 size={14} />
+                              <Trash2 size={15} />
                             </button>
                           </>
                         )}
@@ -4234,12 +4063,13 @@ export default function MailApp({
                         <button
                           type="button"
                           onClick={() => handleSingleEmailAction(String(activeEmail.id), 'unread')}
-                          className={`p-1.5 rounded-lg transition-colors ${
-                            isDarkMode ? 'hover:bg-white/10 text-white/70' : 'hover:bg-gray-100 text-gray-600'
+                          className={`w-8 h-8 rounded-full flex items-center justify-center transition-colors ${
+                            isDarkMode ? 'hover:bg-white/10 text-white/75' : 'hover:bg-gray-100 text-gray-600'
                           }`}
                           title="Marcar como não lida"
+                          aria-label="Marcar como não lida"
                         >
-                          <MailOpen size={14} />
+                          <MailOpen size={15} />
                         </button>
 
                         {/* Snooze dropdown */}
@@ -4247,24 +4077,25 @@ export default function MailApp({
                           <button
                             type="button"
                             onClick={() => setShowSnoozeMenu(!showSnoozeMenu)}
-                            className={`p-1.5 rounded-lg transition-colors ${
-                              isDarkMode ? 'hover:bg-white/10 text-white/70' : 'hover:bg-gray-100 text-gray-600'
+                            className={`w-8 h-8 rounded-full flex items-center justify-center transition-colors ${
+                              isDarkMode ? 'hover:bg-white/10 text-white/75' : 'hover:bg-gray-100 text-gray-600'
                             }`}
                             title="Adiar conversa"
+                            aria-label="Adiar conversa"
                           >
-                            <Clock size={14} />
+                            <Clock size={15} />
                           </button>
                           {showSnoozeMenu && (
                             <div
-                              className={`absolute top-full left-0 mt-1 w-60 border rounded-xl shadow-2xl z-50 py-1.5 ${
-                                isDarkMode ? 'bg-[#2d2e30] border-white/10 text-white' : 'bg-white border-gray-200 text-gray-800'
+                              className={`absolute top-full left-0 mt-1 w-60 border rounded-2xl shadow-2xl z-50 py-1.5 ${
+                                isDarkMode ? 'bg-[#25262B] border-white/15 text-white' : 'bg-white border-gray-200 text-gray-800'
                               }`}
                             >
-                              <div className="px-3 py-1 text-[10px] font-bold uppercase opacity-50">Adiar até...</div>
+                              <div className="px-3 py-1 text-[11px] font-semibold opacity-60">Adiar até</div>
                               <button
                                 type="button"
                                 onClick={() => handleSnooze('today')}
-                                className="w-full text-left px-3 py-1.5 text-xs hover:bg-white/10 flex justify-between"
+                                className="w-full text-left px-3 py-1.5 text-xs hover:bg-blue-500/10 flex justify-between"
                               >
                                 <span>Hoje mais tarde</span>
                                 <span className="opacity-50">18:00</span>
@@ -4272,7 +4103,7 @@ export default function MailApp({
                               <button
                                 type="button"
                                 onClick={() => handleSnooze('tomorrow')}
-                                className="w-full text-left px-3 py-1.5 text-xs hover:bg-white/10 flex justify-between"
+                                className="w-full text-left px-3 py-1.5 text-xs hover:bg-blue-500/10 flex justify-between"
                               >
                                 <span>Amanhã</span>
                                 <span className="opacity-50">08:00</span>
@@ -4280,7 +4111,7 @@ export default function MailApp({
                               <button
                                 type="button"
                                 onClick={() => handleSnooze('nextWeek')}
-                                className="w-full text-left px-3 py-1.5 text-xs hover:bg-white/10 flex justify-between"
+                                className="w-full text-left px-3 py-1.5 text-xs hover:bg-blue-500/10 flex justify-between"
                               >
                                 <span>Próxima semana</span>
                                 <span className="opacity-50">Seg 08:00</span>
@@ -4292,7 +4123,7 @@ export default function MailApp({
                                   aria-label="Data e hora para adiar"
                                   value={customSnoozeAt}
                                   onChange={(e) => setCustomSnoozeAt(e.target.value)}
-                                  className={`w-full rounded-lg px-2 py-1 text-[11px] border outline-none ${
+                                  className={`w-full rounded-full px-2.5 py-1 text-[11px] border outline-none ${
                                     isDarkMode ? 'bg-black/30 border-white/15 text-white' : 'bg-gray-50 border-gray-300 text-gray-800'
                                   }`}
                                 />
@@ -4300,7 +4131,7 @@ export default function MailApp({
                                   type="button"
                                   disabled={!customSnoozeAt}
                                   onClick={() => customSnoozeAt && handleSnooze(customSnoozeAt)}
-                                  className="w-full py-1 rounded-lg bg-blue-600 text-white text-[11px] font-semibold disabled:opacity-40"
+                                  className="w-full py-1 rounded-full bg-blue-600 text-white text-[11px] font-semibold disabled:opacity-40"
                                 >
                                   Adiar nesta data
                                 </button>
@@ -4314,20 +4145,21 @@ export default function MailApp({
                           <button
                             type="button"
                             onClick={() => setShowLabelMenu(!showLabelMenu)}
-                            className={`p-1.5 rounded-lg transition-colors ${
-                              isDarkMode ? 'hover:bg-white/10 text-white/70' : 'hover:bg-gray-100 text-gray-600'
+                            className={`w-8 h-8 rounded-full flex items-center justify-center transition-colors ${
+                              isDarkMode ? 'hover:bg-white/10 text-white/75' : 'hover:bg-gray-100 text-gray-600'
                             }`}
-                            title="Gerenciar Marcadores"
+                            title="Marcadores"
+                            aria-label="Marcadores"
                           >
-                            <Tag size={14} />
+                            <Tag size={15} />
                           </button>
                           {showLabelMenu && (
                             <div
-                              className={`absolute top-full left-0 mt-1 w-48 border rounded-xl shadow-2xl z-50 py-1.5 ${
-                                isDarkMode ? 'bg-[#2d2e30] border-white/10 text-white' : 'bg-white border-gray-200 text-gray-800'
+                              className={`absolute top-full left-0 mt-1 w-48 border rounded-2xl shadow-2xl z-50 py-1.5 ${
+                                isDarkMode ? 'bg-[#25262B] border-white/15 text-white' : 'bg-white border-gray-200 text-gray-800'
                               }`}
                             >
-                              <div className="px-3 py-1 text-[10px] font-bold uppercase opacity-50">Marcadores</div>
+                              <div className="px-3 py-1 text-[11px] font-semibold opacity-60">Marcadores</div>
                               {customLabels.map((lbl) => {
                                 const hasLbl = (activeEmail.labels || []).includes(lbl.id);
                                 return (
@@ -4342,7 +4174,7 @@ export default function MailApp({
                                       );
                                       setShowLabelMenu(false);
                                     }}
-                                    className="w-full text-left px-3 py-1.5 text-xs hover:bg-white/10 flex items-center justify-between"
+                                    className="w-full text-left px-3 py-1.5 text-xs hover:bg-blue-500/10 flex items-center justify-between"
                                   >
                                     <span className="flex items-center gap-2">
                                       <Tag size={12} className={lbl.colorClass} /> {lbl.name}
@@ -4354,57 +4186,10 @@ export default function MailApp({
                             </div>
                           )}
                         </div>
-
-                        {/* Mute / Unmute Thread */}
-                        <button
-                          type="button"
-                          onClick={() =>
-                            handleSingleEmailAction(
-                              String(activeEmail.id),
-                              activeEmail.isMuted ? 'unmute' : 'mute'
-                            )
-                          }
-                          className={`p-1.5 rounded-lg transition-colors ${
-                            activeEmail.isMuted
-                              ? 'bg-amber-500/20 text-amber-400'
-                              : isDarkMode
-                              ? 'hover:bg-white/10 text-white/70'
-                              : 'hover:bg-gray-100 text-gray-600'
-                          }`}
-                          title={activeEmail.isMuted ? 'Reativar conversa (m)' : 'Silenciar conversa (m)'}
-                        >
-                          <VolumeX size={14} />
-                        </button>
-
-                        {/* Add to Tasks & Calendar */}
-                        <button
-                          type="button"
-                          onClick={() => handleCreateTaskFromEmail(activeEmail)}
-                          className={`px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1 whitespace-nowrap min-h-[28px] ${
-                            isDarkMode
-                              ? 'bg-blue-500/15 text-blue-300 hover:bg-blue-500/25'
-                              : 'bg-blue-50 text-blue-700 border border-blue-200 hover:bg-blue-100'
-                          }`}
-                          title="Adicionar às Tarefas"
-                        >
-                          <CheckSquare size={13} /> + Tarefa
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleCreateEventFromEmail(activeEmail)}
-                          className={`px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1 whitespace-nowrap min-h-[28px] ${
-                            isDarkMode
-                              ? 'bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
-                              : 'bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100'
-                          }`}
-                          title="Criar evento na Agenda a partir deste e-mail"
-                        >
-                          <CalendarIcon size={13} /> + Agenda
-                        </button>
                       </div>
 
-                      {/* Right Tools: Expand/Collapse, Unsubscribe, AI Summary, Translate, Print */}
-                      <div className="flex items-center gap-1 flex-wrap">
+                      {/* Right Tools: Resumir + Cancelar inscrição (if present) + More Actions Popover */}
+                      <div className="flex items-center gap-1.5 shrink-0">
                         {(activeEmail.listUnsubscribeUrl || activeEmail.listUnsubscribeMailto) && (
                           <button
                             type="button"
@@ -4438,7 +4223,7 @@ export default function MailApp({
                                 }, 50);
                               }
                             }}
-                            className={`px-2.5 py-1 rounded-lg text-xs font-medium flex items-center gap-1 min-h-[28px] border ${
+                            className={`px-2.5 h-8 rounded-full text-xs font-medium flex items-center gap-1 border transition-colors ${
                               isDarkMode
                                 ? 'bg-amber-500/15 border-amber-500/30 text-amber-200 hover:bg-amber-500/25'
                                 : 'bg-amber-50 border-amber-200 text-amber-800 hover:bg-amber-100'
@@ -4446,71 +4231,139 @@ export default function MailApp({
                             title="Cancelar inscrição nesta lista de e-mails"
                           >
                             <ExternalLink size={12} />
-                            <span>Cancelar inscrição</span>
+                            <span className="hidden sm:inline">Cancelar inscrição</span>
                           </button>
                         )}
-                        {activeThreadMessages.length > 1 && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (collapsedMsgIds.size > 0) {
-                                setCollapsedMsgIds(new Set());
-                              } else {
-                                setCollapsedMsgIds(
-                                  new Set(activeThreadMessages.slice(0, -1).map((m) => m.id))
-                                );
-                              }
-                            }}
-                            className={`px-2 py-1 rounded-lg text-xs font-medium flex items-center gap-1 min-h-[28px] ${
-                              isDarkMode
-                                ? 'bg-white/5 hover:bg-white/10 text-white/75'
-                                : 'bg-gray-100 hover:bg-gray-200 text-gray-700'
-                            }`}
-                            title={collapsedMsgIds.size > 0 ? 'Expandir todas as mensagens' : 'Recolher mensagens anteriores'}
-                          >
-                            {collapsedMsgIds.size > 0 ? <ChevronDown size={12} /> : <ChevronUp size={12} />}
-                            <span>{collapsedMsgIds.size > 0 ? 'Expandir tudo' : 'Recolher'}</span>
-                          </button>
-                        )}
+
                         <button
                           type="button"
                           onClick={handleSummarizeThread}
                           disabled={isSummarizing}
-                          className={`px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1 min-h-[28px] ${
+                          className={`px-3 h-8 rounded-full text-xs font-medium flex items-center gap-1.5 border transition-colors ${
                             isDarkMode
-                              ? 'bg-purple-500/20 text-purple-300 hover:bg-purple-500/30'
-                              : 'bg-purple-50 text-purple-700 border border-purple-200 hover:bg-purple-100'
+                              ? 'bg-white/5 hover:bg-white/10 border-white/10 text-white/90'
+                              : 'bg-gray-100 hover:bg-gray-200 border-gray-200 text-gray-800'
                           }`}
                           title="Resumir conversa"
                         >
-                          <Sparkles size={12} /> {isSummarizing ? 'Resumindo...' : 'Resumir'}
+                          <FileText size={13} />
+                          <span>{isSummarizing ? 'Resumindo...' : 'Resumir'}</span>
                         </button>
-                        <button
-                          type="button"
-                          onClick={handleTranslateThread}
-                          disabled={isTranslating}
-                          className={`px-2.5 py-1 rounded-lg text-xs font-medium flex items-center gap-1 min-h-[28px] ${
-                            Object.keys(translatedBodyMap).length > 0
-                              ? 'bg-blue-600 text-white'
-                              : isDarkMode
-                              ? 'bg-white/5 hover:bg-white/10 text-white/75'
-                              : 'bg-gray-100 hover:bg-gray-200 text-gray-700'
-                          }`}
-                          title="Traduzir mensagem"
-                        >
-                          <Globe size={12} /> Traduzir
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setShowPrintModal(true)}
-                          className={`p-1.5 rounded-lg min-h-[28px] ${
-                            isDarkMode ? 'hover:bg-white/10 text-white/70' : 'hover:bg-gray-100 text-gray-600'
-                          }`}
-                          title="Imprimir / Exportar conversa"
-                          aria-label="Imprimir ou exportar conversa"
-                        >
-                          <Printer size={14} />
-                        </button>
+
+                        <div ref={moreActionsRef} className="relative">
+                          <button
+                            type="button"
+                            onClick={() => setMoreActionsOpen((v) => !v)}
+                            aria-label="Mais ações"
+                            title="Mais ações"
+                            className={`w-8 h-8 rounded-full flex items-center justify-center border transition-colors ${
+                              moreActionsOpen
+                                ? isDarkMode
+                                  ? 'bg-white/15 border-white/20 text-white'
+                                  : 'bg-gray-200 border-gray-300 text-gray-900'
+                                : isDarkMode
+                                ? 'bg-white/5 hover:bg-white/10 border-white/10 text-white/75'
+                                : 'bg-gray-100 hover:bg-gray-200 border-gray-200 text-gray-600'
+                            }`}
+                          >
+                            <MoreHorizontal size={15} />
+                          </button>
+
+                          {moreActionsOpen && (
+                            <div
+                              className={`absolute right-0 top-full mt-1.5 w-52 rounded-2xl border shadow-2xl z-50 p-1.5 space-y-0.5 ${
+                                isDarkMode ? 'bg-[#25262B] border-white/15 text-white' : 'bg-white border-gray-200 text-gray-900'
+                              }`}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setMoreActionsOpen(false);
+                                  handleCreateTaskFromEmail(activeEmail);
+                                }}
+                                className="w-full text-left px-3 py-1.5 rounded-full text-xs hover:bg-blue-500/10 flex items-center gap-2"
+                              >
+                                <CheckSquare size={13} className="text-blue-500" />
+                                <span>Criar tarefa</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setMoreActionsOpen(false);
+                                  handleCreateEventFromEmail(activeEmail);
+                                }}
+                                className="w-full text-left px-3 py-1.5 rounded-full text-xs hover:bg-blue-500/10 flex items-center gap-2"
+                              >
+                                <CalendarIcon size={13} className="text-emerald-500" />
+                                <span>Agendar reunião</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isTranslating}
+                                onClick={() => {
+                                  setMoreActionsOpen(false);
+                                  void handleTranslateThread();
+                                }}
+                                className="w-full text-left px-3 py-1.5 rounded-full text-xs hover:bg-blue-500/10 flex items-center gap-2 disabled:opacity-50"
+                              >
+                                <Globe size={13} />
+                                <span>{Object.keys(translatedBodyMap).length > 0 ? 'Traduzido (alternar)' : 'Traduzir conversa'}</span>
+                              </button>
+                              {activeThreadMessages.length > 1 && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setMoreActionsOpen(false);
+                                    if (collapsedMsgIds.size > 0) {
+                                      setCollapsedMsgIds(new Set());
+                                    } else {
+                                      setCollapsedMsgIds(new Set(activeThreadMessages.slice(0, -1).map((m) => m.id)));
+                                    }
+                                  }}
+                                  className="w-full text-left px-3 py-1.5 rounded-full text-xs hover:bg-blue-500/10 flex items-center gap-2"
+                                >
+                                  {collapsedMsgIds.size > 0 ? <ChevronDown size={13} /> : <ChevronUp size={13} />}
+                                  <span>{collapsedMsgIds.size > 0 ? 'Expandir mensagens' : 'Recolher anteriores'}</span>
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setMoreActionsOpen(false);
+                                  handleSingleEmailAction(String(activeEmail.id), activeEmail.isMuted ? 'unmute' : 'mute');
+                                }}
+                                className="w-full text-left px-3 py-1.5 rounded-full text-xs hover:bg-blue-500/10 flex items-center gap-2"
+                              >
+                                <VolumeX size={13} />
+                                <span>{activeEmail.isMuted ? 'Reativar conversa' : 'Silenciar conversa'}</span>
+                              </button>
+                              {activeEmail.folder !== 'spam' && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setMoreActionsOpen(false);
+                                    handleSingleEmailAction(String(activeEmail.id), 'spam');
+                                  }}
+                                  className="w-full text-left px-3 py-1.5 rounded-full text-xs hover:bg-rose-500/10 text-rose-500 flex items-center gap-2"
+                                >
+                                  <AlertOctagon size={13} />
+                                  <span>Denunciar spam</span>
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setMoreActionsOpen(false);
+                                  setShowPrintModal(true);
+                                }}
+                                className="w-full text-left px-3 py-1.5 rounded-full text-xs hover:bg-blue-500/10 flex items-center gap-2"
+                              >
+                                <Printer size={13} />
+                                <span>Imprimir / Exportar</span>
+                              </button>
+                            </div>
+                          )}
+                        </div>
                       </div>
                     </div>
                   </div>
@@ -4576,11 +4429,11 @@ export default function MailApp({
                     >
                       <div className="flex items-center justify-between">
                         <span
-                          className={`font-bold flex items-center gap-1.5 ${
+                          className={`font-semibold flex items-center gap-1.5 ${
                             isDarkMode ? 'text-purple-300' : 'text-purple-800'
                           }`}
                         >
-                          <Sparkles size={13} /> Resumo Inteligente da Conversa
+                          <FileText size={13} /> Resumo da conversa
                         </span>
                         <button type="button" onClick={() => setThreadSummary(null)} className="opacity-60 hover:opacity-100">
                           <X size={13} />
@@ -4725,14 +4578,19 @@ export default function MailApp({
                               <button
                                 type="button"
                                 key={idx}
-                                onClick={() => setQuickReplyText(replyText)}
+                                onClick={() => {
+                                  setQuickReplyText(replyText);
+                                  if (quickReplyEditorRef.current) {
+                                    quickReplyEditorRef.current.innerHTML = escapeHtml(replyText);
+                                    quickReplyEditorRef.current.focus();
+                                  }
+                                }}
                                 className={`px-3 py-1.5 rounded-full text-xs font-medium border transition-all flex items-center gap-1.5 ${
                                   isDarkMode
                                     ? 'bg-blue-500/10 border-blue-500/30 text-blue-300 hover:bg-blue-500/20'
                                     : 'bg-blue-50 border-blue-200 text-blue-700 hover:bg-blue-100'
                                 }`}
                               >
-                                <Sparkles size={11} />
                                 {replyText}
                               </button>
                             ))}
@@ -4770,42 +4628,182 @@ export default function MailApp({
                           </button>
                         </div>
 
-                        {/* Inline Quick Reply Box */}
+                        {/* Rich Inline Quick Reply Box */}
                         <div
-                          className={`border rounded-2xl p-3.5 flex flex-col gap-2.5 ${
-                            isDarkMode ? 'bg-black/20 border-white/10' : 'bg-gray-50 border-gray-200'
+                          className={`border rounded-2xl p-3 flex flex-col gap-2 ${
+                            isDarkMode ? 'bg-black/25 border-white/10' : 'bg-gray-50 border-gray-200'
                           }`}
                         >
-                          <textarea
-                            className={`w-full bg-transparent text-xs outline-none resize-none min-h-[54px] ${
-                              isDarkMode ? 'text-white placeholder:text-white/40' : 'text-gray-800 placeholder:text-gray-400'
+                          {/* Formatting & Attachment Bar */}
+                          <div className={`flex items-center gap-1 pb-2 border-b ${isDarkMode ? 'border-white/10' : 'border-gray-200/80'}`}>
+                            {[
+                              { cmd: 'bold', label: 'Negrito', icon: Bold },
+                              { cmd: 'italic', label: 'Itálico', icon: Italic },
+                              { cmd: 'underline', label: 'Sublinhado', icon: Underline },
+                              { cmd: 'insertUnorderedList', label: 'Lista', icon: ListIcon },
+                              { cmd: 'removeFormat', label: 'Limpar formatação', icon: RemoveFormatting },
+                            ].map((fmt) => {
+                              const FmtIcon = fmt.icon;
+                              return (
+                                <button
+                                  key={fmt.cmd}
+                                  type="button"
+                                  onClick={() => {
+                                    quickReplyEditorRef.current?.focus();
+                                    document.execCommand(fmt.cmd);
+                                    setQuickReplyText(quickReplyEditorRef.current?.innerText || '');
+                                  }}
+                                  title={fmt.label}
+                                  aria-label={fmt.label}
+                                  className={`p-1.5 rounded-full transition-colors ${
+                                    isDarkMode ? 'hover:bg-white/10 text-white/70' : 'hover:bg-gray-200 text-gray-600'
+                                  }`}
+                                >
+                                  <FmtIcon size={13} />
+                                </button>
+                              );
+                            })}
+                            <div className="relative">
+                              <button
+                                type="button"
+                                onClick={() => setShowQuickReplyEmoji((v) => !v)}
+                                title="Inserir emoji"
+                                aria-label="Inserir emoji"
+                                className={`p-1.5 rounded-full transition-colors ${
+                                  isDarkMode ? 'hover:bg-white/10 text-white/70' : 'hover:bg-gray-200 text-gray-600'
+                                }`}
+                              >
+                                <Smile size={13} />
+                              </button>
+                              {showQuickReplyEmoji && (
+                                <div
+                                  className={`absolute left-0 bottom-full mb-1.5 p-1.5 rounded-2xl border shadow-xl z-40 flex items-center gap-1 ${
+                                    isDarkMode ? 'bg-[#25262B] border-white/15' : 'bg-white border-gray-200'
+                                  }`}
+                                >
+                                  {['👍', '✅', '🙏', '👏', '📅', '🚀'].map((emo) => (
+                                    <button
+                                      key={emo}
+                                      type="button"
+                                      onClick={() => {
+                                        if (quickReplyEditorRef.current) {
+                                          quickReplyEditorRef.current.focus();
+                                          document.execCommand('insertText', false, emo);
+                                          setQuickReplyText(quickReplyEditorRef.current.innerText || '');
+                                        }
+                                        setShowQuickReplyEmoji(false);
+                                      }}
+                                      className="p-1 rounded-full hover:bg-blue-500/15 text-sm"
+                                    >
+                                      {emo}
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+
+                            <div className={`w-[1px] h-4 mx-1 ${isDarkMode ? 'bg-white/10' : 'bg-gray-300'}`} />
+
+                            <button
+                              type="button"
+                              onClick={() => quickReplyFileInputRef.current?.click()}
+                              title="Anexar arquivo"
+                              aria-label="Anexar arquivo na resposta rápida"
+                              className={`p-1.5 rounded-full transition-colors ${
+                                isDarkMode ? 'hover:bg-white/10 text-white/70' : 'hover:bg-gray-200 text-gray-600'
+                              }`}
+                            >
+                              <PaperclipIcon size={13} />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={openingDrivePicker}
+                              onClick={() => void insertDrivePickerIntoEditor('quickReply')}
+                              title="Inserir do Google Drive"
+                              aria-label="Inserir do Google Drive na resposta rápida"
+                              className={`p-1.5 rounded-full transition-colors disabled:opacity-50 ${
+                                isDarkMode ? 'hover:bg-white/10 text-white/70' : 'hover:bg-gray-200 text-gray-600'
+                              }`}
+                            >
+                              <HardDrive size={13} />
+                            </button>
+                            <input
+                              ref={quickReplyFileInputRef}
+                              type="file"
+                              multiple
+                              className="hidden"
+                              onChange={(e) => {
+                                if (e.target.files) {
+                                  const picked = Array.from(e.target.files).map((f: File) => ({
+                                    file: f,
+                                    name: f.name,
+                                    size: `${Math.max(1, Math.round(f.size / 1024))} KB`,
+                                  }));
+                                  setQuickReplyAttachments((prev) => [...prev, ...picked]);
+                                }
+                              }}
+                            />
+                          </div>
+
+                          <div
+                            ref={quickReplyEditorRef}
+                            contentEditable
+                            role="textbox"
+                            aria-label={`Resposta rápida para ${activeEmail.sender}`}
+                            data-placeholder={`Responder para ${activeEmail.sender}...`}
+                            onInput={() => setQuickReplyText(quickReplyEditorRef.current?.innerText || '')}
+                            className={`w-full bg-transparent text-xs outline-none min-h-[60px] max-h-[180px] overflow-y-auto leading-relaxed empty:before:content-[attr(data-placeholder)] empty:before:opacity-45 ${
+                              isDarkMode ? 'text-white' : 'text-gray-800'
                             }`}
-                            placeholder={`Resposta rápida para ${activeEmail.sender}...`}
-                            value={quickReplyText}
-                            onChange={(e) => setQuickReplyText(e.target.value)}
                           />
-                          <div className="flex justify-between items-center gap-2 pt-2 border-t border-white/5">
+
+                          {quickReplyAttachments.length > 0 && (
+                            <div className="flex flex-wrap gap-1.5 pt-1">
+                              {quickReplyAttachments.map((att, idx) => (
+                                <span
+                                  key={`${att.name}_${idx}`}
+                                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] border ${
+                                    isDarkMode ? 'bg-white/10 border-white/15 text-white/90' : 'bg-white border-gray-200 text-gray-700'
+                                  }`}
+                                >
+                                  <PaperclipIcon size={11} />
+                                  <span className="truncate max-w-[160px]">{att.name}</span>
+                                  <span className="opacity-55">({att.size})</span>
+                                  <button
+                                    type="button"
+                                    aria-label={`Remover anexo ${att.name}`}
+                                    onClick={() => setQuickReplyAttachments((prev) => prev.filter((_, i) => i !== idx))}
+                                    className="opacity-65 hover:opacity-100"
+                                  >
+                                    <X size={11} />
+                                  </button>
+                                </span>
+                              ))}
+                            </div>
+                          )}
+
+                          <div className={`flex justify-between items-center gap-2 pt-2 border-t ${isDarkMode ? 'border-white/10' : 'border-gray-200/80'}`}>
                             <span className="text-[11px] flex items-center gap-1.5 truncate">
                               {(() => {
                                 const b = resolveAccountBadge(activeEmail);
-                                if (b) {
-                                  return (
-                                    <span className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border font-medium ${isDarkMode ? 'bg-white/5 border-white/15 text-white/85' : 'bg-gray-100 border-gray-200 text-gray-700'}`}>
-                                      <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: b.color }} />
-                                      <span>Respondendo por {b.fullEmail}</span>
-                                    </span>
-                                  );
-                                }
-                                return <span className="opacity-65">Dica: clique em uma sugestão acima ou digite sua resposta</span>;
+                                if (!b) return null;
+                                return (
+                                  <span className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border font-medium ${isDarkMode ? 'bg-white/5 border-white/15 text-white/85' : 'bg-white border-gray-200 text-gray-700'}`}>
+                                    <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: b.color }} />
+                                    <span>Respondendo por {b.fullEmail}</span>
+                                  </span>
+                                );
                               })()}
                             </span>
                             <button
                               type="button"
-                              onClick={() => handleQuickReply()}
-                              disabled={!quickReplyText.trim() || isQuickReplying}
-                              className="bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white px-4 py-1.5 rounded-full text-xs font-semibold flex items-center gap-1.5 transition-all shrink-0"
+                              aria-label="Enviar resposta"
+                              title="Enviar resposta"
+                              onClick={() => void handleQuickReply()}
+                              disabled={(!quickReplyText.trim() && quickReplyAttachments.length === 0) || isQuickReplying}
+                              className="w-9 h-9 rounded-full bg-[#1A73E8] hover:bg-[#1557B0] disabled:opacity-40 text-white flex items-center justify-center transition-all shrink-0 shadow-sm"
                             >
-                              <Send size={12} /> Enviar Resposta
+                              {isQuickReplying ? <Loader2 size={14} className="animate-spin" /> : <Send size={14} />}
                             </button>
                           </div>
                         </div>
@@ -4832,8 +4830,8 @@ export default function MailApp({
                   }`}
                 >
                   <div className="flex items-center justify-between mb-2">
-                    <span className="text-xs font-bold flex items-center gap-1.5 text-blue-400">
-                      <Sparkles size={14} /> Help me write (Assistente de Redação)
+                    <span className="text-xs font-bold flex items-center gap-1.5 text-blue-500">
+                      <Wand2 size={14} /> Assistente de Redação
                     </span>
                     <button type="button" onClick={() => setShowAiWriter(false)}>
                       <X size={13} />
@@ -5310,7 +5308,7 @@ export default function MailApp({
                       : 'bg-blue-50 text-blue-700 border-blue-200 hover:bg-blue-100'
                   }`}
                 >
-                  <Sparkles size={12} /> Help me write
+                  <Wand2 size={12} /> Escrever com IA
                 </button>
               </div>
 
@@ -5608,7 +5606,7 @@ export default function MailApp({
                       aria-label="Conta configurada no Gmail"
                       value={settingsAccountId || accounts[0]?.id || ''}
                       onChange={(e) => setSettingsAccountId(e.target.value)}
-                      className={`rounded-xl px-3 py-1.5 text-xs font-medium border outline-none ${
+                      className={`rounded-full px-3 py-1.5 text-xs font-medium border outline-none ${
                         isDarkMode ? 'bg-black/30 border-white/15 text-white' : 'bg-white border-gray-300 text-gray-800'
                       }`}
                     >
@@ -5623,6 +5621,86 @@ export default function MailApp({
                       ))}
                     </select>
                   </div>
+                )}
+              </div>
+
+              {/* Connected Accounts Manager moved cleanly inside Settings */}
+              <div className={`p-4 rounded-2xl border space-y-3 ${isDarkMode ? 'border-white/10 bg-white/[0.02]' : 'border-gray-200 bg-gray-50'}`}>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-xs font-bold">Contas conectadas</h4>
+                    <p className="text-[11px] opacity-60">
+                      Conecte suas contas Google para unificar todas as caixas em um só lugar.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isAddingAccount}
+                    onClick={() => void handleAddOrReconnectAccount(undefined, 'google')}
+                    className="px-3 py-1.5 rounded-full bg-[#1A73E8] hover:bg-[#1557B0] text-white text-xs font-semibold flex items-center gap-1.5 transition-colors disabled:opacity-60"
+                  >
+                    {isAddingAccount ? <Loader2 size={13} className="animate-spin" /> : <UserPlus size={13} />}
+                    <span>{isAddingAccount ? 'Conectando...' : 'Adicionar conta'}</span>
+                  </button>
+                </div>
+
+                {accounts.length > 0 ? (
+                  <div className="space-y-2">
+                    {accounts.map((acc) => {
+                      const isConn = acc.status === 'connected';
+                      const statusLabel =
+                        acc.status === 'connected'
+                          ? 'Conectada'
+                          : acc.status === 'paused'
+                          ? 'Pausada'
+                          : 'Desconectada';
+                      return (
+                        <div
+                          key={`cfg_acc_${acc.id}`}
+                          className={`flex items-center justify-between gap-2 px-3 py-2 rounded-2xl border ${
+                            isDarkMode ? 'bg-black/20 border-white/10' : 'bg-white border-gray-200'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <span
+                              className="w-7 h-7 rounded-full flex items-center justify-center text-[11px] font-bold text-white shrink-0"
+                              style={{ backgroundColor: acc.color }}
+                            >
+                              {(acc.name || acc.email || 'C')[0].toUpperCase()}
+                            </span>
+                            <div className="min-w-0">
+                              <div className="text-xs font-semibold truncate">{acc.name || acc.email}</div>
+                              <div className="text-[11px] opacity-65 truncate flex items-center gap-1.5">
+                                <span>{acc.email}</span>
+                                <span>· {statusLabel}</span>
+                              </div>
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {!isConn && (
+                              <button
+                                type="button"
+                                onClick={() => void handleAddOrReconnectAccount(acc.email, acc.provider)}
+                                className="px-2.5 py-1 rounded-full bg-blue-600 text-white text-[11px] font-semibold hover:bg-blue-500"
+                              >
+                                Reconectar
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              aria-label={`Remover conta ${acc.email}`}
+                              onClick={() => void handleRemoveAccount(acc)}
+                              className="p-1.5 rounded-full opacity-65 hover:opacity-100 hover:text-rose-500"
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <p className="text-[11px] opacity-65">Nenhuma conta Google conectada no momento.</p>
                 )}
               </div>
 
