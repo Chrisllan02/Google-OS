@@ -3,7 +3,7 @@ import {
   X, Star, CloudCheck, History, MessageSquare, Share2, Download,
   Undo2, Redo2, Printer, PaintBucket, Bold, Italic, Underline, Strikethrough,
   AlignLeft, AlignCenter, AlignRight, Plus, Trash2, Filter,
-  BarChart3, LineChart, PieChart, Table2, Sparkles, CheckSquare, ChevronDown,
+  BarChart3, LineChart, PieChart, Table2, Wand2, CheckSquare, ChevronDown,
   Copy, FileSpreadsheet, ArrowUpDown, Layers, Lock, Unlock,
   Check, Calendar, FileText, Sigma, Columns, Combine, SplitSquareVertical,
   User, Link2, ExternalLink, WrapText, Grid, EyeOff, Eye, ArrowLeftRight, Globe, Send, RotateCcw, CloudUpload
@@ -11,6 +11,7 @@ import {
 import { GoogleIcons } from '../GoogleIcons';
 import { bridge, Permission } from '../../utils/GASBridge';
 import type { EnrichedDriveItem } from '../../utils/driveLogic';
+import { formatShortAccountTag, pickAccountColor } from '../../utils/accountsStore';
 import { encodeBase64Utf8, escapeHtml, sanitizeSafeUrl } from '../../utils/sanitize';
 import { fastClone } from '../../utils/perfUtils';
 import {
@@ -1671,6 +1672,27 @@ export default function SheetsApp({
                 <Star size={15} fill={doc.starred ? 'currentColor' : 'none'} />
               </button>
 
+              {(() => {
+                const ownerEmail =
+                  driveSheets.find((d) => d.id === doc.id)?.accountEmail ||
+                  (data as { accountEmail?: string })?.accountEmail;
+                if (!ownerEmail) return null;
+                return (
+                  <span
+                    title={`Conta da planilha: ${ownerEmail}`}
+                    className={`hidden md:inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] font-medium shrink-0 ${
+                      isDarkMode ? 'bg-white/5 border-white/10 text-white/80' : 'bg-gray-100 border-gray-200 text-gray-700'
+                    }`}
+                  >
+                    <span
+                      className="w-2 h-2 rounded-full shrink-0"
+                      style={{ backgroundColor: pickAccountColor(ownerEmail) }}
+                    />
+                    <span className="truncate max-w-[125px]">{formatShortAccountTag(ownerEmail)}</span>
+                  </span>
+                );
+              })()}
+
               <select
                 value={doc.id}
                 onChange={(e) => {
@@ -2205,7 +2227,7 @@ export default function SheetsApp({
                               className="w-full px-3.5 py-1.5 text-left hover:bg-[#0F9D58]/10 flex items-center justify-between"
                             >
                               <span>Minigráfico (=SPARKLINE)</span>
-                              <Sparkles size={14} className="text-amber-500" />
+                              <BarChart3 size={14} className="text-amber-500" />
                             </button>
                             <button
                               onClick={() => {
@@ -2789,7 +2811,7 @@ export default function SheetsApp({
             className="px-2 py-1 rounded text-xs flex items-center gap-1 hover:bg-black/10 shrink-0"
             title="Regras de formatação condicional"
           >
-            <Sparkles size={13} className="text-amber-500" />
+            <Wand2 size={13} className="text-amber-500" />
             <span className="hidden xl:inline">Condicional</span>
           </button>
           </div>
@@ -2800,7 +2822,7 @@ export default function SheetsApp({
                 isDarkMode ? 'bg-[#28292E] border-white/15 text-white' : 'bg-white border-gray-200 text-gray-800'
               }`}
             >
-              <div className="px-3 py-1 text-[10px] font-bold uppercase tracking-wider opacity-60 border-b border-gray-200 dark:border-white/10">
+              <div className="px-3 py-1 text-[11px] font-semibold opacity-65 border-b border-gray-200 dark:border-white/10">
                 Catálogo de Funções (Σ)
               </div>
               {FORMULA_CATALOG.map((fn) => (
@@ -2942,7 +2964,7 @@ export default function SheetsApp({
                       : 'bg-white border-gray-200 text-gray-800'
                   }`}
                 >
-                  <div className="text-[10px] uppercase tracking-wider opacity-60 px-2 pb-1">
+                  <div className="text-[11px] font-medium opacity-65 px-2 pb-1">
                     Assistente de Fórmulas do Google Planilhas
                   </div>
                   {formulaSuggestions.map((fn) => (
@@ -3577,7 +3599,7 @@ export default function SheetsApp({
             <div>
               <div className="flex items-center justify-between gap-2 mb-3">
                 <div className="min-w-0">
-                  <span className="text-[10px] font-bold uppercase tracking-wider text-[#0F9D58]">
+                  <span className="text-[11px] font-semibold text-[#0F9D58]">
                     Gráfico Dinâmico ao Vivo
                   </span>
                   <h3 className="text-xs font-bold leading-snug truncate">
@@ -3616,7 +3638,7 @@ export default function SheetsApp({
               </div>
 
               <div className="mb-3">
-                <label className="block text-[10px] font-semibold uppercase tracking-wider opacity-60 mb-1">
+                <label className="block text-[11px] font-semibold opacity-65 mb-1">
                   Série / Coluna de Métrica
                 </label>
                 <select
@@ -4211,7 +4233,7 @@ export default function SheetsApp({
                   : 'bg-white border-gray-200 text-gray-800'
               }`}
             >
-              <div className="px-3 py-1 text-[10px] font-bold uppercase tracking-wider opacity-60 border-b border-gray-200 dark:border-white/10 truncate">
+              <div className="px-3 py-1 text-[11px] font-semibold opacity-65 border-b border-gray-200 dark:border-white/10 truncate">
                 {targetSheet.name}
               </div>
               <button
@@ -4324,7 +4346,7 @@ export default function SheetsApp({
             className="px-2.5 py-1 rounded-full bg-[#0F9D58]/15 text-[#0F9D58] font-semibold flex items-center gap-1 hover:bg-[#0F9D58]/25 shrink-0"
             title="Explorar Dados (Tabela Dinâmica)"
           >
-            <Sparkles size={13} />
+            <BarChart3 size={13} />
             <span className="hidden sm:inline">Explorar Dados</span>
           </button>
         </div>
@@ -4784,7 +4806,7 @@ export default function SheetsApp({
             </button>
 
             <div className="mt-5 pt-4 border-t border-gray-200 dark:border-white/10">
-              <h3 className="text-xs font-bold uppercase tracking-wider opacity-65 mb-2.5">
+              <h3 className="text-xs font-semibold opacity-70 mb-2.5">
                 Suas Planilhas no Google Drive
               </h3>
               {driveSheets.length === 0 ? (
@@ -5232,7 +5254,7 @@ export default function SheetsApp({
                 isDarkMode ? 'bg-[#18191C] border-white/10' : 'bg-gray-50 border-gray-200'
               }`}
             >
-              <div className="text-[11px] font-bold uppercase tracking-wider opacity-65 mb-2">
+              <div className="text-[11px] font-semibold opacity-70 mb-2">
                 Acesso Geral
               </div>
               <div className="flex items-center justify-between gap-2 flex-wrap">

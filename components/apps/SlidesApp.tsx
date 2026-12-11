@@ -20,7 +20,7 @@ import {
   Image as ImageIcon,
   LayoutTemplate,
   Palette,
-  Sparkles,
+  SlidersHorizontal,
   Grid,
   Copy,
   Trash2,
@@ -55,6 +55,7 @@ import {
 import { GoogleIcons } from '../GoogleIcons';
 import { decodeBase64Utf8, encodeBase64Utf8 } from '../../utils/sanitize';
 import { bridge, Permission } from '../../utils/GASBridge';
+import { formatShortAccountTag, pickAccountColor } from '../../utils/accountsStore';
 import {
   SlideDeckBundle,
   SlidePage,
@@ -1379,6 +1380,26 @@ export default function SlidesApp({
                 className={isStarred ? 'fill-amber-400 text-amber-400' : 'opacity-50'}
               />
             </button>
+            {(() => {
+              const ownerEmail =
+                driveDecks.find((d) => d.id === activeDeckId)?.accountEmail ||
+                (data as { accountEmail?: string })?.accountEmail;
+              if (!ownerEmail) return null;
+              return (
+                <span
+                  title={`Conta da apresentação: ${ownerEmail}`}
+                  className={`hidden md:inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] font-medium shrink-0 ${
+                    isDarkMode ? 'bg-white/5 border-white/10 text-white/80' : 'bg-gray-100 border-gray-200 text-gray-700'
+                  }`}
+                >
+                  <span
+                    className="w-2 h-2 rounded-full shrink-0"
+                    style={{ backgroundColor: pickAccountColor(ownerEmail) }}
+                  />
+                  <span className="truncate max-w-[125px]">{formatShortAccountTag(ownerEmail)}</span>
+                </span>
+              );
+            })()}
             <span className="text-xs opacity-60 whitespace-nowrap shrink-0 hidden xl:inline">
               {saveState === 'saving' ? 'Salvando...' : 'Salvo no Drive'}
             </span>
@@ -1970,7 +1991,7 @@ export default function SlidesApp({
                   rightPanel === 'transition' ? 'bg-[#1A73E8]/15 text-[#1A73E8]' : subtleHover
                 }`}
               >
-                <Sparkles size={14} /> Transição
+                <SlidersHorizontal size={14} /> Transição
               </button>
             </>
           )}

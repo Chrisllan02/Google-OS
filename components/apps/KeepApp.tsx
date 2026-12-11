@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react'
 import {
   Search, X, Plus, Check, Clock, Pin, Trash2,
   MessageSquare, Calendar, CheckSquare, MoreHorizontal, Play, Pause,
-  Send, Sparkles, ExternalLink, Edit3, GitBranch, Lightbulb, Bell,
+  Send, ExternalLink, Edit3, GitBranch, Lightbulb, Bell,
   Archive, Tag, Palette, Image as ImageIcon, UserPlus, Copy, FileText,
   PenTool, LayoutGrid, Rows, RotateCcw, Eraser, ScanText, Menu
 } from 'lucide-react';
@@ -1148,7 +1148,7 @@ export default function KeepApp({
 
               {/* Labels Section */}
               <div className="pt-3 pb-1 px-3 flex items-center justify-between">
-                <span className="text-[10px] font-bold uppercase tracking-wider opacity-45">Marcadores</span>
+                <span className="text-[11px] font-semibold opacity-55">Marcadores</span>
                 <button
                   type="button"
                   onClick={() => setIsCreatingLabel(!isCreatingLabel)}
@@ -1268,7 +1268,7 @@ export default function KeepApp({
               }`}
             >
               <div className="font-bold text-amber-600 dark:text-amber-400 flex items-center gap-1">
-                <Sparkles size={12} /> Sincronia Ativa
+                <Check size={12} /> Sincronia ativa
               </div>
               <p>Suas notas fixadas também aparecem em tempo real no Mural de Post-its da Home.</p>
             </div>
@@ -1629,7 +1629,7 @@ export default function KeepApp({
             <div className={viewMode === 'list' ? 'max-w-2xl mx-auto space-y-6 pb-10' : 'space-y-7 pb-10'}>
               {pinnedNotes.length > 0 && (
                 <div className="space-y-2.5">
-                  <h4 className="text-[11px] font-bold uppercase tracking-wider opacity-50 px-1">
+                  <h4 className="text-xs font-semibold opacity-60 px-1">
                     Fixadas ({pinnedNotes.length})
                   </h4>
                   <div
@@ -1649,7 +1649,7 @@ export default function KeepApp({
               {unpinnedNotes.length > 0 && (
                 <div className="space-y-2.5">
                   {pinnedNotes.length > 0 && (
-                    <h4 className="text-[11px] font-bold uppercase tracking-wider opacity-50 px-1">
+                    <h4 className="text-xs font-semibold opacity-60 px-1">
                       Outras ({unpinnedNotes.length})
                     </h4>
                   )}
@@ -1982,8 +1982,8 @@ export default function KeepApp({
                   <MessageSquare size={18} />
                 </div>
                 <div className="min-w-0">
-                  <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-500 block">
-                    Comentários da nota · Sincronizados
+                  <span className="text-[11px] font-semibold text-emerald-500 block">
+                    Comentários da nota
                   </span>
                   <h3 className="font-bold text-sm truncate">{activeChatNote.title}</h3>
                 </div>
@@ -2572,7 +2572,7 @@ export default function KeepApp({
                         isDarkMode ? 'bg-[#20232B] border-white/15 text-white' : 'bg-white border-zinc-200 text-zinc-800'
                       }`}
                     >
-                      <div className="px-2.5 py-1 text-[10px] font-bold uppercase opacity-50">Lembrete Keep</div>
+                      <div className="px-2.5 py-1 text-[11px] font-semibold opacity-60">Lembrete Keep</div>
                       {['Hoje, 18:00', 'Amanhã, 09:00', 'Próxima seg., 09:00'].map((rem) => (
                         <button
                           type="button"
@@ -2610,7 +2610,7 @@ export default function KeepApp({
                         isDarkMode ? 'bg-[#20232B] border-white/15 text-white' : 'bg-white border-zinc-200 text-zinc-800'
                       }`}
                     >
-                      <div className="px-2.5 py-1 text-[10px] font-bold uppercase opacity-50">Colaboradores</div>
+                      <div className="px-2.5 py-1 text-[11px] font-semibold opacity-60">Colaboradores</div>
                       {collaboratorContacts.length === 0 ? (
                         <div className="px-2.5 py-2 text-[11px] opacity-60">
                           Nenhum contato sincronizado ainda.
@@ -2856,7 +2856,7 @@ export default function KeepApp({
                       isDarkMode ? 'bg-[#20232B] border-white/15 text-white' : 'bg-white border-zinc-200 text-zinc-800'
                     }`}
                   >
-                    <div className="px-2 py-1 text-[10px] font-bold uppercase opacity-50">Marcadores da Nota</div>
+                    <div className="px-2 py-1 text-[11px] font-semibold opacity-60">Marcadores da nota</div>
                     {keepLabels.map((lbl) => {
                       const hasLbl = (note.labels || []).includes(lbl);
                       return (

@@ -4,9 +4,10 @@ import {
   AlignLeft, Check, ArrowUpDown, Columns, List, Edit3,
   CornerDownRight, CornerUpLeft, Mail, FileText, FileSpreadsheet, Presentation,
   Printer, Copy, Download, ArrowLeft, ArrowRight, ChevronsLeft, GripVertical,
-  Search, ChevronDown, ChevronRight, ArrowUpToLine, Clock
+  Search, ChevronDown, ChevronRight, ArrowUpToLine, Clock, RefreshCw, Users, UserPlus
 } from 'lucide-react';
-import { AppOpenPayload, bridge, DashboardData, TaskItem, TaskList, TaskRecurrence } from '../../utils/GASBridge';
+import { AppOpenPayload, bridge, DashboardData, TaskItem, TaskList, TaskRecurrence, type ConnectedAccountRecord } from '../../utils/GASBridge';
+import { formatShortAccountTag, normalizeAccountId, pickAccountColor } from '../../utils/accountsStore';
 import {
   SortMode,
   TaskDueFilter,
@@ -68,6 +69,11 @@ export default function TasksApp({
   const [dueFilter, setDueFilter] = useState<TaskDueFilter>('all');
   const [collapsedCompleted, setCollapsedCompleted] = useState<Record<string, boolean>>({});
   const [tasks, setTasks] = useState<TaskItem[]>(data?.tasks || []);
+  const [taskAccounts, setTaskAccounts] = useState<ConnectedAccountRecord[]>(() =>
+    bridge.getConnectedAccounts({ capability: 'tasks' }),
+  );
+  const [selectedAccountId, setSelectedAccountId] = useState<'all' | string>('all');
+  const [isSyncingTasks, setIsSyncingTasks] = useState(false);
   const [activeTask, setActiveTask] = useState<TaskItem | null>(null);
   const [showPrintModal, setShowPrintModal] = useState(false);
 
@@ -113,7 +119,28 @@ export default function TasksApp({
     bridge.getTasks('all').then((all) => {
       if (all && all.length > 0) setTasks(all);
     });
+    const unsub = bridge.subscribeConnectedAccounts(
+      (nextAccounts) => setTaskAccounts(nextAccounts),
+      { capability: 'tasks' },
+    );
+    return unsub;
   }, []);
+
+  const handleSyncTasks = async () => {
+    if (isSyncingTasks) return;
+    setIsSyncingTasks(true);
+    try {
+      const res = await bridge.syncTasksNow();
+      setTaskLists(res.lists);
+      setTasks(res.tasks);
+      if (onUpdate) onUpdate(res.tasks);
+      toast(res.syncedRemote ? 'Tarefas sincronizadas com suas contas Google.' : 'Lista de tarefas atualizada.');
+    } catch {
+      toast('Não foi possível sincronizar o Google Tarefas.');
+    } finally {
+      setIsSyncingTasks(false);
+    }
+  };
 
   useEffect(() => {
     if (!data?.tasks || isEditingTasksRef.current) return;
@@ -413,7 +440,10 @@ export default function TasksApp({
 
   const handleCreateList = async () => {
     if (!newListTitle.trim()) return;
-    const created = await bridge.createTaskList(newListTitle.trim());
+    const created = await bridge.createTaskList(
+      newListTitle.trim(),
+      selectedAccountId !== 'all' ? selectedAccountId : undefined,
+    );
     if (!created) return;
     const refreshedLists = await bridge.getTaskLists();
     setTaskLists(refreshedLists);
@@ -780,6 +810,20 @@ export default function TasksApp({
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            {/* Sync Sphere */}
+            <button
+              type="button"
+              onClick={() => void handleSyncTasks()}
+              disabled={isSyncingTasks}
+              aria-label="Sincronizar tarefas"
+              title="Sincronizar Google Tarefas"
+              className={`w-9 h-9 rounded-full border flex items-center justify-center transition-colors disabled:opacity-50 ${
+                isDarkMode ? 'border-white/15 bg-white/5 hover:bg-white/10 text-white/85' : 'border-gray-200 bg-white hover:bg-gray-100 text-gray-700'
+              }`}
+            >
+              <RefreshCw size={14} className={isSyncingTasks ? 'animate-spin text-[#3B82F6]' : ''} />
+            </button>
+
             {/* Sort Selector */}
             <button
               type="button"
@@ -913,6 +957,63 @@ export default function TasksApp({
           )}
         </div>
 
+        {/* Multi-Account Filter Pills */}
+        {taskAccounts.length > 0 && (
+          <div data-testid="tasks-account-pills" className="flex items-center gap-1.5 flex-wrap">
+            <button
+              type="button"
+              data-testid="tasks-account-pill-all"
+              onClick={() => setSelectedAccountId('all')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-semibold border transition-colors ${
+                selectedAccountId === 'all'
+                  ? isDarkMode
+                    ? 'bg-blue-500/20 border-blue-400/50 text-blue-300'
+                    : 'bg-[#E8F0FE] border-[#1A73E8]/35 text-[#174EA6]'
+                  : isDarkMode
+                  ? 'border-white/10 text-white/70 hover:bg-white/5'
+                  : 'border-gray-200 text-gray-700 hover:bg-gray-100'
+              }`}
+            >
+              <Users size={11} />
+              <span>Todas as contas</span>
+            </button>
+            {taskAccounts.map((acc) => {
+              const normId = normalizeAccountId(acc.id || acc.email);
+              const active = selectedAccountId === normId;
+              return (
+                <button
+                  key={`tk_acc_${normId}`}
+                  type="button"
+                  onClick={() => setSelectedAccountId(active ? 'all' : normId)}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium border transition-colors ${
+                    active
+                      ? isDarkMode
+                        ? 'bg-white/15 border-white/35 text-white'
+                        : 'bg-gray-900 border-gray-900 text-white'
+                      : isDarkMode
+                      ? 'border-white/10 text-white/80 hover:bg-white/5'
+                      : 'border-gray-200 text-gray-700 hover:bg-gray-100'
+                  }`}
+                >
+                  <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: acc.color }} />
+                  <span className="truncate max-w-[140px]">{formatShortAccountTag(acc.email)}</span>
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              onClick={async () => {
+                await bridge.addGoogleAccount();
+                await handleSyncTasks();
+              }}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium border border-dashed border-blue-500/35 text-[#1A73E8] hover:bg-blue-500/10"
+            >
+              <UserPlus size={11} />
+              <span>Conta</span>
+            </button>
+          </div>
+        )}
+
         {/* Row 2: Scrollable View Tabs (Visible on Mobile, Tablet & Desktop) + Due Date Filters */}
         <div className="flex items-center justify-between gap-2 overflow-x-auto pb-0.5">
           <div
@@ -948,7 +1049,13 @@ export default function TasksApp({
               <Star size={13} className="fill-current" />
               <span>Com estrela ({tasks.filter((t) => t.starred).length})</span>
             </button>
-            {taskLists.map((list) => (
+            {taskLists
+              .filter(
+                (l) =>
+                  selectedAccountId === 'all' ||
+                  normalizeAccountId(l.accountId || l.accountEmail || '') === normalizeAccountId(selectedAccountId),
+              )
+              .map((list) => (
               <button
                 key={list.id}
                 type="button"
@@ -1004,7 +1111,13 @@ export default function TasksApp({
         {selectedView === 'board' ? (
           /* MULTI-LIST BOARD VIEW (All Lists Side-by-Side with Column Reordering) */
           <div className="flex-1 p-3 sm:p-5 overflow-x-auto custom-scrollbar flex gap-4 sm:gap-5 items-stretch">
-            {taskLists.map((list, idx) => {
+            {taskLists
+              .filter(
+                (l) =>
+                  selectedAccountId === 'all' ||
+                  normalizeAccountId(l.accountId || l.accountEmail || '') === normalizeAccountId(selectedAccountId),
+              )
+              .map((list, idx) => {
               const listTasks = sortItems(
                 filteredTasks.filter((t) => (t.listId || 'default') === list.id)
               );
@@ -1056,7 +1169,13 @@ export default function TasksApp({
                           {list.title} <span className="text-xs font-normal opacity-50">({pending.length})</span>
                         </h3>
                         {list.accountEmail && (
-                          <div className="text-[10px] opacity-60 truncate mt-0.5">{list.accountEmail}</div>
+                          <span className="inline-flex items-center gap-1.5 px-2 py-0.2 mt-0.5 rounded-full border border-current/15 text-[10px] font-medium max-w-[200px]">
+                            <span
+                              className="w-1.5 h-1.5 rounded-full shrink-0"
+                              style={{ backgroundColor: pickAccountColor(list.accountEmail, taskAccounts) }}
+                            />
+                            <span className="truncate">{formatShortAccountTag(list.accountEmail)}</span>
+                          </span>
                         )}
                       </div>
                     )}
@@ -1178,7 +1297,7 @@ export default function TasksApp({
                                     [list.id]: !prev[list.id],
                                   }))
                                 }
-                                className="flex items-center gap-1 text-xs font-bold uppercase tracking-wider opacity-60 hover:opacity-100"
+                                className="flex items-center gap-1 text-xs font-semibold opacity-65 hover:opacity-100"
                               >
                                 {isCompletedCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
                                 <span>Concluídas ({completed.length})</span>
@@ -1239,11 +1358,17 @@ export default function TasksApp({
 
               {(() => {
                 const viewTasks = sortItems(
-                  filteredTasks.filter((t) =>
-                    selectedView === 'starred'
+                  filteredTasks.filter((t) => {
+                    if (
+                      selectedAccountId !== 'all' &&
+                      normalizeAccountId(t.accountId || t.accountEmail || '') !== normalizeAccountId(selectedAccountId)
+                    ) {
+                      return false;
+                    }
+                    return selectedView === 'starred'
                       ? Boolean(t.starred)
-                      : (t.listId || 'default') === selectedView
-                  )
+                      : (t.listId || 'default') === selectedView;
+                  })
                 );
                 if (viewTasks.length === 0) {
                   return (
@@ -1273,8 +1398,8 @@ export default function TasksApp({
                 isDarkMode ? 'border-white/10' : 'border-gray-100'
               }`}
             >
-              <span className="text-xs font-bold uppercase tracking-wider opacity-60">
-                Detalhes da Tarefa
+              <span className="text-xs font-semibold opacity-65">
+                Detalhes da tarefa
               </span>
               <div className="flex items-center gap-1">
                 <button

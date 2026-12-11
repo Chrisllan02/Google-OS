@@ -20,11 +20,14 @@ import {
   Save,
   Search,
   Send,
+  Settings,
   Trash2,
+  Users,
   X,
 } from 'lucide-react';
 import { GoogleIcons } from '../GoogleIcons';
-import { bridge } from '../../utils/GASBridge';
+import { bridge, type ConnectedAccountRecord } from '../../utils/GASBridge';
+import { formatShortAccountTag, normalizeAccountId, pickAccountColor } from '../../utils/accountsStore';
 import {
   QUESTION_TYPE_LABELS,
   addQuestionToForm,
@@ -78,6 +81,13 @@ export default function FormsApp({
   const [individualIdx, setIndividualIdx] = useState(0);
 
   const [searchQuery, setSearchQuery] = useState('');
+  const [formAccounts, setFormAccounts] = useState<ConnectedAccountRecord[]>(() =>
+    bridge.getConnectedAccounts({ capability: 'drive' }),
+  );
+  const [selectedAccountId, setSelectedAccountId] = useState<'all' | string>('all');
+  const [showSettingsPopover, setShowSettingsPopover] = useState(false);
+  const [isAddingAccount, setIsAddingAccount] = useState(false);
+  const settingsPopoverRef = useRef<HTMLDivElement | null>(null);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
@@ -98,6 +108,10 @@ export default function FormsApp({
 
   useEffect(() => {
     let mounted = true;
+    const unsub = bridge.subscribeConnectedAccounts(
+      (nextAccounts) => setFormAccounts(nextAccounts),
+      { capability: 'drive' },
+    );
     bridge
       .getForms(false)
       .then((loaded) => {
@@ -112,10 +126,18 @@ export default function FormsApp({
       });
     return () => {
       mounted = false;
+      unsub();
     };
   }, []);
 
-  const filteredForms = useMemo(() => filterForms(forms, searchQuery), [forms, searchQuery]);
+  const filteredForms = useMemo(() => {
+    const queryFiltered = filterForms(forms, searchQuery);
+    if (selectedAccountId === 'all') return queryFiltered;
+    const normSel = normalizeAccountId(selectedAccountId);
+    return queryFiltered.filter(
+      (f) => normalizeAccountId(f.accountId || f.accountEmail || '') === normSel,
+    );
+  }, [forms, searchQuery, selectedAccountId]);
 
   const activeForm = useMemo(
     () => forms.find((f) => f.id === selectedFormId) ?? forms[0] ?? null,
@@ -166,6 +188,35 @@ export default function FormsApp({
     setDirtyFormIds((prev) => ({ ...prev, [activeForm.id]: true }));
   };
 
+  useEffect(() => {
+    if (!showSettingsPopover) return;
+    const handleClickOutside = (ev: MouseEvent) => {
+      if (settingsPopoverRef.current && !settingsPopoverRef.current.contains(ev.target as Node)) {
+        setShowSettingsPopover(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, [showSettingsPopover]);
+
+  const handleAddAccount = async () => {
+    if (isAddingAccount) return;
+    setIsAddingAccount(true);
+    try {
+      const res = await bridge.addGoogleAccount();
+      const fresh = await bridge.getForms(true);
+      setForms(fresh);
+      toast(res.account?.email ? `Conta ${res.account.email} conectada.` : 'Conta Google conectada.');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg && !msg.toLowerCase().includes('popup-closed')) {
+        toast(msg);
+      }
+    } finally {
+      setIsAddingAccount(false);
+    }
+  };
+
   const handleSyncRemote = async () => {
     setIsSyncing(true);
     try {
@@ -190,7 +241,11 @@ export default function FormsApp({
     if (isCreating) return;
     setIsCreating(true);
     try {
-      const created = await bridge.createForm('Novo formulário', '');
+      const created = await bridge.createForm(
+        'Novo formulário',
+        '',
+        selectedAccountId !== 'all' ? selectedAccountId : undefined,
+      );
       setForms((prev) => [created, ...prev.filter((f) => f.id !== created.id)]);
       setSelectedFormId(created.id);
       setActiveTab('questions');
@@ -330,11 +385,11 @@ export default function FormsApp({
       <div className={`px-3 py-3 border-b ${borderClass} space-y-2.5`}>
         <div className="flex items-center justify-between gap-2">
           <div>
-            <h2 className="text-xs font-semibold uppercase tracking-wider opacity-75">
+            <h2 className="text-xs font-semibold opacity-75">
               Meus formulários
             </h2>
             <p className={`text-xs tabular-nums ${mutedText}`}>
-              {forms.length} {forms.length === 1 ? 'formulário' : 'formulários'}
+              {filteredForms.length} {filteredForms.length === 1 ? 'formulário' : 'formulários'}
             </p>
           </div>
           {isDrawer && (
@@ -361,9 +416,32 @@ export default function FormsApp({
             placeholder="Buscar formulários..."
             aria-label="Buscar formulários"
             data-testid="forms-search-input"
-            className={`w-full pl-9 pr-3 py-2 min-h-[38px] text-xs sm:text-sm rounded-xl border outline-none transition-colors ${inputBg}`}
+            className={`w-full pl-9 pr-3 py-2 h-9 text-xs rounded-full border outline-none transition-colors ${inputBg}`}
           />
         </div>
+
+        {selectedAccountId !== 'all' && (() => {
+          const activeAcc = formAccounts.find((a) => normalizeAccountId(a.id || a.email) === selectedAccountId);
+          if (!activeAcc) return null;
+          return (
+            <div className="flex items-center pt-0.5">
+              <button
+                type="button"
+                onClick={() => setSelectedAccountId('all')}
+                title={`Filtrando por ${activeAcc.email} (clique para ver todas)`}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium border transition-colors ${
+                  isDarkMode
+                    ? 'bg-white/10 hover:bg-white/15 border-white/20 text-white'
+                    : 'bg-gray-100 hover:bg-gray-200 border-gray-200 text-gray-800'
+                }`}
+              >
+                <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: activeAcc.color }} />
+                <span className="truncate max-w-[140px]">{formatShortAccountTag(activeAcc.email)}</span>
+                <X className="w-3 h-3 opacity-70 shrink-0" />
+              </button>
+            </div>
+          );
+        })()}
       </div>
 
       <div className="flex-1 overflow-y-auto p-2.5 space-y-1.5">
@@ -402,9 +480,15 @@ export default function FormsApp({
                   <span>{item.responses.length} respostas</span>
                 </div>
                 {item.accountEmail && (
-                  <div className={`text-[10px] truncate mt-1 opacity-75 ${mutedText}`}>
-                    {item.accountEmail}
-                  </div>
+                  <span
+                    className={`inline-flex items-center gap-1 px-2 py-0.2 mt-1.5 rounded-full border text-[10px] font-medium ${borderClass} ${mutedText}`}
+                  >
+                    <span
+                      className="w-1.5 h-1.5 rounded-full shrink-0"
+                      style={{ backgroundColor: pickAccountColor(item.accountEmail, formAccounts) }}
+                    />
+                    <span className="truncate max-w-[170px]">{formatShortAccountTag(item.accountEmail)}</span>
+                  </span>
                 )}
               </button>
               <div className={`px-2.5 py-1 border-t flex items-center justify-between gap-2 text-[10px] ${borderClass}`}>
@@ -782,15 +866,103 @@ export default function FormsApp({
             </button>
           )}
 
+          <div ref={settingsPopoverRef} className="relative">
+            <button
+              type="button"
+              onClick={() => setShowSettingsPopover((v) => !v)}
+              aria-label="Configurações e contas do Forms"
+              title="Contas e configurações"
+              className={`w-9 h-9 rounded-full border flex items-center justify-center transition-colors cursor-pointer ${
+                showSettingsPopover
+                  ? isDarkMode
+                    ? 'bg-[#7248b9]/30 border-[#c084fc]/50 text-[#d8b4fe]'
+                    : 'bg-[#f3ebff] border-[#7248b9]/40 text-[#5e37a3]'
+                  : isDarkMode
+                  ? 'border-white/15 bg-white/[0.05] hover:bg-white/[0.1] text-white'
+                  : 'border-black/10 bg-white hover:bg-black/[0.04] text-[#1f1f1f]'
+              }`}
+            >
+              <Settings className="w-4 h-4" />
+            </button>
+
+            {showSettingsPopover && (
+              <div
+                data-testid="forms-account-pills"
+                className={`absolute right-0 top-full mt-2 w-72 rounded-2xl border shadow-2xl z-50 p-3 space-y-2.5 ${
+                  isDarkMode ? 'bg-[#191f2a] border-white/15 text-white' : 'bg-white border-black/10 text-[#1f1f1f]'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className={`text-xs font-semibold ${mutedText}`}>Contas conectadas</span>
+                  <button
+                    type="button"
+                    disabled={isAddingAccount}
+                    onClick={() => void handleAddAccount()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#7248b9] hover:bg-[#5e37a3] text-white text-[11px] font-semibold transition-colors disabled:opacity-50"
+                  >
+                    <Plus className="w-3 h-3" />
+                    <span>{isAddingAccount ? 'Conectando...' : 'Conta'}</span>
+                  </button>
+                </div>
+
+                {formAccounts.length > 0 ? (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedAccountId('all');
+                        setShowSettingsPopover(false);
+                      }}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium border transition-colors ${
+                        selectedAccountId === 'all'
+                          ? 'bg-[#7248b9] border-[#7248b9] text-white'
+                          : `${borderClass} ${mutedText}`
+                      }`}
+                    >
+                      <Users className="w-3 h-3" />
+                      <span>Todas as contas</span>
+                    </button>
+                    {formAccounts.map((acc) => {
+                      const normId = normalizeAccountId(acc.id || acc.email);
+                      const active = selectedAccountId === normId;
+                      return (
+                        <button
+                          key={`frm_acc_${normId}`}
+                          type="button"
+                          onClick={() => {
+                            setSelectedAccountId(active ? 'all' : normId);
+                            setShowSettingsPopover(false);
+                          }}
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium border transition-colors ${
+                            active
+                              ? isDarkMode
+                                ? 'bg-white/15 border-white/35 text-white'
+                                : 'bg-gray-900 border-gray-900 text-white'
+                              : `${borderClass} ${mutedText}`
+                          }`}
+                        >
+                          <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: acc.color }} />
+                          <span className="truncate max-w-[150px]">{acc.email}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <p className={`text-[11px] ${mutedText}`}>Nenhuma conta Google conectada.</p>
+                )}
+              </div>
+            )}
+          </div>
+
           <button
             type="button"
             onClick={onClose}
             aria-label="Fechar Google Forms"
-            className={`p-2 min-w-[38px] min-h-[38px] rounded-xl flex items-center justify-center cursor-pointer ${
+            className={`w-9 h-9 rounded-full flex items-center justify-center cursor-pointer ${
               isDarkMode ? 'hover:bg-white/10 text-white/80' : 'hover:bg-black/5 text-[#5f6368]'
             }`}
           >
-            <X className="w-5 h-5" />
+            <X className="w-4 h-4" />
           </button>
         </div>
       </header>

@@ -2954,103 +2954,8 @@ export default function MailApp({
             isDarkMode ? 'bg-[#1E1E1E] border-white/5' : 'bg-white border-gray-200'
           }`}
         >
-          {/* Minimalist Account & Unified Filter Header */}
+          {/* Minimalist Unified Filter Header */}
           <div className={`flex flex-col shrink-0 ${isDarkMode ? 'bg-[#1E1E1E]' : 'bg-white'}`}>
-
-            {/* Unified Multi-Account Inbox Pills */}
-            <div
-              data-testid="mail-account-pills"
-              className={`flex flex-wrap items-center gap-1.5 px-4 py-2 border-t ${
-                isDarkMode ? 'border-white/5 bg-white/[0.015]' : 'border-gray-100 bg-gray-50/70'
-              }`}
-            >
-              <button
-                type="button"
-                data-testid="mail-account-pill-all"
-                onClick={() => {
-                  setSelectedAccountId('all');
-                  setSelectedEmailIds(new Set());
-                }}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold whitespace-nowrap shrink-0 border transition-colors cursor-pointer ${
-                  selectedAccountId === 'all'
-                    ? isDarkMode
-                      ? 'bg-[#8AB4F8]/20 border-[#8AB4F8]/50 text-[#8AB4F8]'
-                      : 'bg-[#E8F0FE] border-[#1A73E8]/35 text-[#174EA6]'
-                    : isDarkMode
-                    ? 'bg-white/5 border-white/10 text-white/75 hover:bg-white/10'
-                    : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-100'
-                }`}
-              >
-                <Users size={12} className="shrink-0" />
-                <span>Todas as caixas</span>
-                {mailboxAccountPills.totalUnread > 0 && (
-                  <span className="px-1.5 py-0.5 rounded-full text-[10px] leading-none tabular-nums bg-blue-600 text-white">
-                    {mailboxAccountPills.totalUnread}
-                  </span>
-                )}
-              </button>
-
-              {mailboxAccountPills.items.map((acc) => {
-                const isActiveAcc = selectedAccountId === acc.id;
-                return (
-                  <button
-                    key={acc.id}
-                    type="button"
-                    data-testid={`mail-account-pill-${acc.id}`}
-                    title={`Filtrar caixa ${acc.email}`}
-                    onClick={() => {
-                      setSelectedAccountId(isActiveAcc ? 'all' : acc.id);
-                      setSelectedEmailIds(new Set());
-                    }}
-                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium whitespace-nowrap shrink-0 border transition-colors cursor-pointer ${
-                      isActiveAcc
-                        ? isDarkMode
-                          ? 'bg-white/15 border-white/35 text-white'
-                          : 'bg-gray-900 border-gray-900 text-white'
-                        : isDarkMode
-                        ? 'bg-white/[0.04] border-white/10 text-white/80 hover:bg-white/10'
-                        : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-100'
-                    }`}
-                  >
-                    <span
-                      className="w-2 h-2 rounded-full shrink-0"
-                      style={{ backgroundColor: acc.color }}
-                      aria-hidden="true"
-                    />
-                    <span className="max-w-[140px] truncate">{acc.email}</span>
-                    {acc.unreadCount > 0 && (
-                      <span
-                        className={`px-1.5 rounded-full text-[10px] font-semibold tabular-nums ${
-                          isActiveAcc
-                            ? 'bg-white/20 text-white'
-                            : isDarkMode
-                            ? 'bg-white/15 text-white'
-                            : 'bg-gray-200 text-gray-800'
-                        }`}
-                      >
-                        {acc.unreadCount}
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
-
-              <button
-                type="button"
-                disabled={isAddingAccount}
-                onClick={() => void handleAddOrReconnectAccount(undefined, 'google')}
-                title="Conectar mais uma caixa Google"
-                className={`inline-flex items-center gap-1 px-2 py-1 rounded-full text-[11px] font-semibold whitespace-nowrap shrink-0 border border-dashed transition-colors cursor-pointer disabled:opacity-50 ${
-                  isDarkMode
-                    ? 'border-white/20 text-blue-300 hover:bg-white/10'
-                    : 'border-gray-300 text-blue-700 hover:bg-blue-50'
-                }`}
-              >
-                <Plus size={11} />
-                <span>Caixa</span>
-              </button>
-            </div>
-
             {/* Unified Minimalist Filter & List Toolbar */}
             <div
               className={`flex items-center justify-between gap-2 px-4 py-2 border-t text-xs ${
@@ -3414,6 +3319,33 @@ export default function MailApp({
                         </div>
                       )}
                     </div>
+
+                    {selectedAccountId !== 'all' && (() => {
+                      const activeAcc =
+                        mailboxAccountPills.items.find((a) => a.id === selectedAccountId) ||
+                        accounts.find((a) => normalizeAccountId(a.id || a.email) === selectedAccountId);
+                      if (!activeAcc) return null;
+                      const color = activeAcc.color || pickAccountColor(activeAcc.email);
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedAccountId('all');
+                            setSelectedEmailIds(new Set());
+                          }}
+                          title={`Filtrando: ${activeAcc.email} (clique para ver todas)`}
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium border transition-colors ${
+                            isDarkMode
+                              ? 'bg-white/10 hover:bg-white/15 border-white/20 text-white'
+                              : 'bg-gray-100 hover:bg-gray-200 border-gray-200 text-gray-800'
+                          }`}
+                        >
+                          <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: color }} />
+                          <span className="truncate max-w-[125px]">{formatShortAccountTag(activeAcc.email)}</span>
+                          <X size={11} className="opacity-70 shrink-0" />
+                        </button>
+                      );
+                    })()}
 
                     <button
                       type="button"
@@ -5642,6 +5574,80 @@ export default function MailApp({
                     {isAddingAccount ? <Loader2 size={13} className="animate-spin" /> : <UserPlus size={13} />}
                     <span>{isAddingAccount ? 'Conectando...' : 'Adicionar conta'}</span>
                   </button>
+                </div>
+
+                {/* Mailbox Filter Pills inside Settings */}
+                <div data-testid="mail-account-pills" className="flex flex-wrap items-center gap-1.5 pt-1">
+                  <button
+                    type="button"
+                    data-testid="mail-account-pill-all"
+                    onClick={() => {
+                      setSelectedAccountId('all');
+                      setSelectedEmailIds(new Set());
+                    }}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold whitespace-nowrap shrink-0 border transition-colors cursor-pointer ${
+                      selectedAccountId === 'all'
+                        ? isDarkMode
+                          ? 'bg-[#8AB4F8]/20 border-[#8AB4F8]/50 text-[#8AB4F8]'
+                          : 'bg-[#E8F0FE] border-[#1A73E8]/35 text-[#174EA6]'
+                        : isDarkMode
+                        ? 'bg-white/5 border-white/10 text-white/75 hover:bg-white/10'
+                        : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-100'
+                    }`}
+                  >
+                    <Users size={12} className="shrink-0" />
+                    <span>Todas as caixas</span>
+                    {mailboxAccountPills.totalUnread > 0 && (
+                      <span className="px-1.5 py-0.5 rounded-full text-[10px] leading-none tabular-nums bg-blue-600 text-white">
+                        {mailboxAccountPills.totalUnread}
+                      </span>
+                    )}
+                  </button>
+
+                  {mailboxAccountPills.items.map((acc) => {
+                    const isActiveAcc = selectedAccountId === acc.id;
+                    return (
+                      <button
+                        key={acc.id}
+                        type="button"
+                        data-testid={`mail-account-pill-${acc.id}`}
+                        title={`Filtrar caixa ${acc.email}`}
+                        onClick={() => {
+                          setSelectedAccountId(isActiveAcc ? 'all' : acc.id);
+                          setSelectedEmailIds(new Set());
+                        }}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium whitespace-nowrap shrink-0 border transition-colors cursor-pointer ${
+                          isActiveAcc
+                            ? isDarkMode
+                              ? 'bg-white/15 border-white/35 text-white'
+                              : 'bg-gray-900 border-gray-900 text-white'
+                            : isDarkMode
+                            ? 'bg-white/[0.04] border-white/10 text-white/80 hover:bg-white/10'
+                            : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-100'
+                        }`}
+                      >
+                        <span
+                          className="w-2 h-2 rounded-full shrink-0"
+                          style={{ backgroundColor: acc.color }}
+                          aria-hidden="true"
+                        />
+                        <span className="max-w-[140px] truncate">{acc.email}</span>
+                        {acc.unreadCount > 0 && (
+                          <span
+                            className={`px-1.5 rounded-full text-[10px] font-semibold tabular-nums ${
+                              isActiveAcc
+                                ? 'bg-white/20 text-white'
+                                : isDarkMode
+                                ? 'bg-white/15 text-white'
+                                : 'bg-gray-200 text-gray-800'
+                            }`}
+                          >
+                            {acc.unreadCount}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
                 </div>
 
                 {accounts.length > 0 ? (

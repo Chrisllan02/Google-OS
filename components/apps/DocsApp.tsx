@@ -22,7 +22,6 @@ import {
   Table as TableIcon,
   MessageSquarePlus,
   MessageSquare,
-  Sparkles,
   Share2,
   Star,
   Clock,
@@ -63,6 +62,7 @@ import {
   Layers,
   ArrowUpDown,
 } from 'lucide-react';
+import { formatShortAccountTag, pickAccountColor } from '../../utils/accountsStore';
 import { GoogleIcons } from '../GoogleIcons';
 import { AppOpenPayload, bridge, DashboardData, Permission, TaskItem } from '../../utils/GASBridge';
 import type { EnrichedDriveItem } from '../../utils/driveLogic';
@@ -1461,6 +1461,27 @@ export default function DocsApp({
                 />
               </button>
 
+              {(() => {
+                const ownerEmail =
+                  driveDocs.find((d) => d.id === activeDocId)?.accountEmail ||
+                  (data as { accountEmail?: string })?.accountEmail;
+                if (!ownerEmail) return null;
+                return (
+                  <span
+                    title={`Conta do documento: ${ownerEmail}`}
+                    className={`hidden md:inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] font-medium shrink-0 ${
+                      isDarkMode ? 'bg-white/5 border-white/10 text-white/80' : 'bg-gray-100 border-gray-200 text-gray-700'
+                    }`}
+                  >
+                    <span
+                      className="w-2 h-2 rounded-full shrink-0"
+                      style={{ backgroundColor: pickAccountColor(ownerEmail) }}
+                    />
+                    <span className="truncate max-w-[125px]">{formatShortAccountTag(ownerEmail)}</span>
+                  </span>
+                );
+              })()}
+
               {/* Document Switcher Dropdown for Drive Docs (desktop/tablet) */}
               <select
                 data-testid="docs-switcher-select"
@@ -1660,7 +1681,7 @@ export default function DocsApp({
                             </span>
                           </button>
                           <div className="my-1 border-t border-white/10" />
-                          <div className="px-3.5 py-1 text-[10px] font-semibold uppercase tracking-wider opacity-60">
+                          <div className="px-3.5 py-1 text-[11px] font-semibold opacity-65">
                             Fazer download
                           </div>
                           <button
@@ -1837,7 +1858,7 @@ export default function DocsApp({
                             </span>
                           </button>
                           <div className="my-1 border-t border-white/10" />
-                          <div className="px-3.5 py-1 text-[10px] font-semibold uppercase tracking-wider opacity-60">
+                          <div className="px-3.5 py-1 text-[11px] font-semibold opacity-65">
                             Smart Chips (@)
                           </div>
                           <button
@@ -1932,7 +1953,7 @@ export default function DocsApp({
                             </span>
                           </button>
                           <div className="my-1 border-t border-white/10" />
-                          <div className="px-3.5 py-1 text-[10px] font-semibold uppercase tracking-wider opacity-60">
+                          <div className="px-3.5 py-1 text-[11px] font-semibold opacity-65">
                             Espaçamento entre linhas
                           </div>
                           {(['1.0', '1.15', '1.5', '2.0'] as const).map((sp) => (
@@ -2538,7 +2559,7 @@ export default function DocsApp({
 
         {showLineSpacingMenu && (
           <div className={`absolute top-full mt-1.5 right-4 sm:right-40 w-44 rounded-2xl border ${bgPanel} shadow-2xl p-1.5 z-40 text-xs`}>
-            <div className={`px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider ${textMuted}`}>
+            <div className={`px-2.5 py-1 text-[11px] font-semibold ${textMuted}`}>
               Espaçamento
             </div>
             {(['1.0', '1.15', '1.5', '2.0'] as const).map((sp) => (
@@ -2592,7 +2613,7 @@ export default function DocsApp({
                 {/* Document Tabs Section */}
                 <div>
                   <div className="flex items-center justify-between mb-2">
-                    <span className={`text-[11px] font-bold uppercase tracking-wider ${textMuted}`}>
+                    <span className={`text-[11px] font-semibold ${textMuted}`}>
                       Abas do documento
                     </span>
                     <div className="flex items-center gap-1">
@@ -2676,7 +2697,7 @@ export default function DocsApp({
                 {/* Automatic Document Outline (Headings H1, H2, H3) */}
                 <div>
                   <div className="flex items-center justify-between mb-2">
-                    <span className={`text-[11px] font-bold uppercase tracking-wider ${textMuted}`}>
+                    <span className={`text-[11px] font-semibold ${textMuted}`}>
                       Estrutura de tópicos
                     </span>
                     <ListTree size={13} className={textMuted} />
@@ -3047,7 +3068,7 @@ export default function DocsApp({
             </button>
 
             <div className="pt-3 border-t border-current/10 space-y-2">
-              <div className={`text-[11px] font-bold uppercase tracking-wider ${textMuted}`}>
+              <div className={`text-xs font-semibold ${textMuted}`}>
                 Seus documentos no Google Drive
               </div>
               {driveDocs.length === 0 ? (
