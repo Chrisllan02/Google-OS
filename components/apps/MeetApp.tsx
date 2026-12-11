@@ -27,7 +27,7 @@ import {
   Link2,
   UserPlus,
   Check,
-  Sparkles,
+  Wand2,
   Circle,
   Square,
   MoreVertical,
@@ -45,7 +45,14 @@ import {
   ExternalLink,
 } from 'lucide-react';
 import { GoogleIcons } from '../GoogleIcons';
-import { bridge, type AppOpenPayload, type CalendarEvent, type DashboardData } from '../../utils/GASBridge';
+import {
+  bridge,
+  type AppOpenPayload,
+  type CalendarEvent,
+  type ConnectedAccountRecord,
+  type DashboardData,
+} from '../../utils/GASBridge';
+import { formatShortAccountTag, normalizeAccountId, pickAccountColor } from '../../utils/accountsStore';
 import type { EnrichedDriveItem } from '../../utils/driveLogic';
 import Peer, { MediaConnection, DataConnection } from 'peerjs';
 import {
@@ -307,6 +314,23 @@ export default function MeetApp({
   const [showScheduleModal, setShowScheduleModal] = useState(false);
   const [laterLinkModalCode, setLaterLinkModalCode] = useState<string | null>(null);
   const [currentTime, setCurrentTime] = useState(new Date());
+  const [meetAccounts, setMeetAccounts] = useState<ConnectedAccountRecord[]>(() =>
+    bridge.getConnectedAccounts({ capability: 'calendar' }),
+  );
+  const [hostAccountId, setHostAccountId] = useState<string>(() => {
+    const accs = bridge.getConnectedAccounts({ capability: 'calendar' });
+    const defId = bridge.getDefaultAccountId();
+    if (defId && accs.some((a) => normalizeAccountId(a.id) === normalizeAccountId(defId))) {
+      return normalizeAccountId(defId);
+    }
+    return accs[0] ? normalizeAccountId(accs[0].id || accs[0].email) : '';
+  });
+  const [meetAccessType, setMeetAccessType] = useState<'OPEN' | 'TRUSTED' | 'RESTRICTED'>('TRUSTED');
+  const [activeMeetSpace, setActiveMeetSpace] = useState<{
+    spaceName: string;
+    accountId?: string;
+    accountEmail?: string;
+  } | null>(null);
 
   // Schedule Modal fields
   const [scheduleTitle, setScheduleTitle] = useState('Reunião de Alinhamento');
@@ -432,7 +456,20 @@ export default function MeetApp({
   lastRecordingUrlRef.current = lastRecording?.url || null;
 
   useEffect(() => {
+    const unsub = bridge.subscribeConnectedAccounts(
+      (nextAccounts) => {
+        setMeetAccounts(nextAccounts);
+        setHostAccountId((prev) => {
+          if (prev && nextAccounts.some((a) => normalizeAccountId(a.id || a.email) === prev)) {
+            return prev;
+          }
+          return nextAccounts[0] ? normalizeAccountId(nextAccounts[0].id || nextAccounts[0].email) : '';
+        });
+      },
+      { capability: 'calendar' },
+    );
     return () => {
+      unsub();
       if (lastRecordingUrlRef.current) {
         URL.revokeObjectURL(lastRecordingUrlRef.current);
         lastRecordingUrlRef.current = null;
@@ -1458,15 +1495,31 @@ export default function MeetApp({
 
   const createInstantMeeting = async () => {
     let code = generateMeetingCode();
+    let createdSpaceMeta: { spaceName: string; accountId?: string; accountEmail?: string } | null = null;
     try {
-      const realSpace = await bridge.createRealMeetSpace();
+      const realSpace = await bridge.createRealMeetSpace({
+        accountId: hostAccountId || undefined,
+        accessType: meetAccessType,
+      });
       if (realSpace?.meetingCode) {
         code = realSpace.meetingCode;
-        toast('Sala real criada na sua conta Google Meet');
+        if (realSpace.spaceName) {
+          createdSpaceMeta = {
+            spaceName: realSpace.spaceName,
+            accountId: realSpace.accountId,
+            accountEmail: realSpace.accountEmail,
+          };
+        }
+        toast(
+          realSpace.accountEmail
+            ? `Sala real criada na conta ${realSpace.accountEmail}`
+            : 'Sala real criada na sua conta Google Meet',
+        );
       }
     } catch {
       /* offline or unauthenticated: continue with local room code */
     }
+    setActiveMeetSpace(createdSpaceMeta);
     setMeetingId(code);
     setMeetingTitle('Reunião instantânea');
     setActiveCalendarEvent(null);
@@ -1480,10 +1533,24 @@ export default function MeetApp({
   const createLaterMeeting = async () => {
     let code = generateMeetingCode();
     try {
-      const realSpace = await bridge.createRealMeetSpace();
+      const realSpace = await bridge.createRealMeetSpace({
+        accountId: hostAccountId || undefined,
+        accessType: meetAccessType,
+      });
       if (realSpace?.meetingCode) {
         code = realSpace.meetingCode;
-        toast('Link real gerado via Google Meet');
+        if (realSpace.spaceName) {
+          setActiveMeetSpace({
+            spaceName: realSpace.spaceName,
+            accountId: realSpace.accountId,
+            accountEmail: realSpace.accountEmail,
+          });
+        }
+        toast(
+          realSpace.accountEmail
+            ? `Link real gerado pela conta ${realSpace.accountEmail}`
+            : 'Link real gerado via Google Meet',
+        );
       }
     } catch {
       /* offline or unauthenticated: continue with local room code */
@@ -1496,6 +1563,7 @@ export default function MeetApp({
   const joinMeetingByCode = async (rawInput: string, titleOverride?: string, calEvent?: CalendarEvent) => {
     const normalized = normalizeMeetingCode(rawInput);
     if (!normalized) return;
+    setActiveMeetSpace(null);
     setMeetingId(normalized);
     setMeetingTitle(titleOverride || `Sala ${normalized}`);
     setActiveCalendarEvent(calEvent || null);
@@ -1522,6 +1590,9 @@ export default function MeetApp({
         name: email.split('@')[0],
         responseStatus: 'needsAction' as const,
       }));
+    const selectedHostAcc = meetAccounts.find(
+      (a) => normalizeAccountId(a.id || a.email) === normalizeAccountId(hostAccountId),
+    );
 
     const res = await bridge.createCalendarEvent({
       title: scheduleTitle.trim(),
@@ -1530,6 +1601,8 @@ export default function MeetApp({
       calendarId: 'primary',
       location: 'Google Meet',
       meetLink,
+      accountId: selectedHostAcc?.id || hostAccountId || undefined,
+      accountEmail: selectedHostAcc?.email || undefined,
       description: `Videoconferência agendada via Google Meet (${code})`,
       guests,
     });
@@ -1538,7 +1611,11 @@ export default function MeetApp({
       const all = await bridge.getAllEvents();
       onUpdateEvents?.(all);
       setShowScheduleModal(false);
-      toast(`Reunião "${scheduleTitle.trim()}" agendada no Google Agenda`);
+      toast(
+        selectedHostAcc?.email
+          ? `Reunião "${scheduleTitle.trim()}" agendada em ${selectedHostAcc.email}`
+          : `Reunião "${scheduleTitle.trim()}" agendada no Google Agenda`,
+      );
     }
   };
 
@@ -2090,25 +2167,82 @@ export default function MeetApp({
                 Conecte-se, colabore e apresente documentos ou planilhas de qualquer lugar com o Google Meet integrado ao seu Agenda.
               </p>
 
+              {meetAccounts.length > 0 && (
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center gap-1.5" data-testid="meet-host-account-pills">
+                    {meetAccounts.map((acc) => {
+                      const normId = normalizeAccountId(acc.id || acc.email);
+                      const isSel = normalizeAccountId(hostAccountId) === normId;
+                      return (
+                        <button
+                          key={`meet_acc_${normId}`}
+                          type="button"
+                          onClick={() => setHostAccountId(normId)}
+                          title={`Hospedar reunião com ${acc.email}`}
+                          className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium border transition-colors ${
+                            isSel
+                              ? isDarkMode
+                                ? 'bg-white/15 border-white/35 text-white'
+                                : 'bg-gray-900 border-gray-900 text-white'
+                              : isDarkMode
+                              ? 'bg-white/5 border-white/10 text-white/75 hover:bg-white/10'
+                              : 'bg-gray-100 border-gray-200 text-gray-700 hover:bg-gray-200'
+                          }`}
+                        >
+                          <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: acc.color }} />
+                          <span className="truncate max-w-[140px]">{formatShortAccountTag(acc.email)}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {(
+                      [
+                        { id: 'TRUSTED', label: 'Organização' },
+                        { id: 'OPEN', label: 'Aberta' },
+                        { id: 'RESTRICTED', label: 'Restrita' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={`acc_type_${opt.id}`}
+                        type="button"
+                        onClick={() => setMeetAccessType(opt.id)}
+                        className={`px-2.5 py-1 rounded-full text-[11px] font-medium border transition-colors ${
+                          meetAccessType === opt.id
+                            ? isDarkMode
+                              ? 'bg-blue-500/20 border-blue-400/50 text-blue-300'
+                              : 'bg-[#E8F0FE] border-[#1A73E8]/40 text-[#174EA6]'
+                            : isDarkMode
+                            ? 'bg-white/[0.03] border-white/10 text-white/60 hover:text-white'
+                            : 'bg-white border-gray-200 text-gray-600 hover:bg-gray-100'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               <div className="flex flex-wrap items-center gap-2.5 sm:gap-3 pt-1">
                 <div className="relative w-full sm:w-auto" ref={menuRef}>
                   <button
                     type="button"
                     data-testid="meet-new-btn"
                     onClick={() => setShowNewMeetingMenu((v) => !v)}
-                    className={`w-full sm:w-auto flex items-center justify-center gap-2 px-5 py-3 rounded-lg font-medium text-sm whitespace-nowrap shrink-0 shadow-sm ${
+                    className={`w-full sm:w-auto flex items-center justify-center gap-2 px-5 py-2.5 rounded-full font-medium text-sm whitespace-nowrap shrink-0 shadow-sm ${
                       isDarkMode
                         ? 'bg-[#8AB4F8] hover:bg-[#AECBFA] text-[#202124]'
                         : 'bg-[#1A73E8] hover:bg-[#1557B0] text-white'
                     }`}
                   >
-                    <Video size={18} />
+                    <Video size={17} />
                     <span>Nova reunião</span>
                   </button>
 
                   {showNewMeetingMenu && (
                     <div
-                      className={`absolute top-14 left-0 w-72 max-w-[calc(100vw-48px)] rounded-xl shadow-2xl py-2 z-50 border ${
+                      className={`absolute top-13 left-0 w-72 max-w-[calc(100vw-48px)] rounded-2xl shadow-2xl p-1.5 z-50 border ${
                         isDarkMode ? 'bg-[#303134] border-white/10' : 'bg-white border-gray-200'
                       }`}
                     >
@@ -2116,21 +2250,21 @@ export default function MeetApp({
                         type="button"
                         data-testid="meet-later-btn"
                         onClick={createLaterMeeting}
-                        className={`w-full text-left flex items-center gap-3 px-4 py-2.5 text-sm ${
+                        className={`w-full text-left flex items-center gap-3 px-3.5 py-2 rounded-full text-sm ${
                           isDarkMode ? 'hover:bg-white/10 text-white/90' : 'hover:bg-gray-100 text-gray-800'
                         }`}
                       >
-                        <Link2 size={17} /> Criar uma reunião para depois
+                        <Link2 size={16} /> Criar uma reunião para depois
                       </button>
                       <button
                         type="button"
                         data-testid="meet-instant-btn"
                         onClick={createInstantMeeting}
-                        className={`w-full text-left flex items-center gap-3 px-4 py-2.5 text-sm ${
+                        className={`w-full text-left flex items-center gap-3 px-3.5 py-2 rounded-full text-sm ${
                           isDarkMode ? 'hover:bg-white/10 text-white/90' : 'hover:bg-gray-100 text-gray-800'
                         }`}
                       >
-                        <Plus size={17} /> Iniciar uma reunião instantânea
+                        <Plus size={16} /> Iniciar uma reunião instantânea
                       </button>
                       <button
                         type="button"
@@ -2139,11 +2273,11 @@ export default function MeetApp({
                           setShowNewMeetingMenu(false);
                           setShowScheduleModal(true);
                         }}
-                        className={`w-full text-left flex items-center gap-3 px-4 py-2.5 text-sm ${
+                        className={`w-full text-left flex items-center gap-3 px-3.5 py-2 rounded-full text-sm ${
                           isDarkMode ? 'hover:bg-white/10 text-white/90' : 'hover:bg-gray-100 text-gray-800'
                         }`}
                       >
-                        <Calendar size={17} /> Agendar no Google Agenda
+                        <Calendar size={16} /> Agendar no Google Agenda
                       </button>
                     </div>
                   )}
@@ -2151,16 +2285,16 @@ export default function MeetApp({
 
                 <div className="flex items-center gap-2 flex-1 min-w-0 w-full sm:w-auto">
                   <div
-                    className={`flex items-center gap-2.5 border rounded-lg px-3 py-2.5 focus-within:border-[#1A73E8] focus-within:ring-1 focus-within:ring-[#1A73E8] flex-1 min-w-0 ${
+                    className={`flex items-center gap-2.5 border rounded-full px-3.5 py-2 focus-within:border-[#1A73E8] focus-within:ring-1 focus-within:ring-[#1A73E8] flex-1 min-w-0 ${
                       isDarkMode ? 'border-white/25 bg-white/5' : 'border-gray-300 bg-white'
                     }`}
                   >
-                    <Keyboard size={18} className="opacity-55 shrink-0" />
+                    <Keyboard size={17} className="opacity-55 shrink-0" />
                     <input
                       type="text"
                       data-testid="meet-code-input"
                       aria-label="Digite um código ou link da reunião"
-                      placeholder="Digite um código ou link"
+                      placeholder="Código ou link"
                       className="bg-transparent border-none outline-none w-full min-w-0 text-sm"
                       value={meetingInput}
                       onChange={(e) => setMeetingInput(e.target.value)}
@@ -2173,7 +2307,7 @@ export default function MeetApp({
                     data-testid="meet-join-btn"
                     disabled={!meetingInput.trim()}
                     onClick={() => joinMeetingByCode(meetingInput)}
-                    className="px-3.5 sm:px-4 py-2.5 text-sm font-medium text-[#1A73E8] hover:bg-[#1A73E8]/10 rounded-lg disabled:opacity-40 whitespace-nowrap shrink-0"
+                    className="px-4 py-2 text-sm font-medium text-[#1A73E8] hover:bg-[#1A73E8]/10 rounded-full disabled:opacity-40 whitespace-nowrap shrink-0"
                   >
                     Participar
                   </button>
@@ -2247,7 +2381,31 @@ export default function MeetApp({
                               )}
                             </div>
                             <div className="font-medium text-sm truncate mt-0.5">{ev.title}</div>
-                            <div className="text-[11px] font-mono opacity-55 truncate">{ev.meetCode}</div>
+                            <div className="flex items-center gap-2 mt-0.5 flex-wrap">
+                              {(ev.accountEmail || ev.accountId) && (
+                                <span
+                                  className={`inline-flex items-center gap-1 px-2 py-0.2 rounded-full border text-[10px] font-medium ${
+                                    isDarkMode ? 'bg-white/5 border-white/10 text-white/80' : 'bg-gray-100 border-gray-200 text-gray-700'
+                                  }`}
+                                >
+                                  <span
+                                    className="w-1.5 h-1.5 rounded-full shrink-0"
+                                    style={{
+                                      backgroundColor:
+                                        meetAccounts.find(
+                                          (a) =>
+                                            normalizeAccountId(a.id || a.email) ===
+                                            normalizeAccountId(ev.accountId || ev.accountEmail || ''),
+                                        )?.color || pickAccountColor(ev.accountEmail || ev.accountId || '', meetAccounts),
+                                    }}
+                                  />
+                                  <span className="truncate max-w-[120px]">
+                                    {formatShortAccountTag(ev.accountEmail || ev.accountId || '')}
+                                  </span>
+                                </span>
+                              )}
+                              <span className="text-[11px] font-mono opacity-55 truncate">{ev.meetCode}</span>
+                            </div>
                           </div>
                           <div className="flex items-center gap-2 shrink-0 justify-end">
                             <button
@@ -2583,7 +2741,7 @@ export default function MeetApp({
                       blurEnabled ? 'bg-[#8AB4F8] text-[#202124]' : 'bg-[#3C4043] hover:bg-[#4D5155] text-white'
                     }`}
                   >
-                    <Sparkles size={20} />
+                    <Wand2 size={20} />
                   </button>
                 </div>
               </div>
@@ -3063,9 +3221,45 @@ export default function MeetApp({
                 )}
 
                 <div className="border-t border-gray-100 pt-4 space-y-3">
-                  <div className="text-xs font-semibold text-gray-500 flex items-center gap-1.5">
-                    <ShieldCheck size={14} className="text-emerald-600" /> Controles do organizador
+                  <div className="text-xs font-semibold text-gray-500 flex items-center justify-between gap-1.5">
+                    <span className="flex items-center gap-1.5">
+                      <ShieldCheck size={14} className="text-emerald-600" /> Controles do organizador
+                    </span>
+                    {activeMeetSpace?.accountEmail && (
+                      <span className="text-[10px] px-2 py-0.5 rounded-full bg-gray-100 text-gray-700 font-medium truncate max-w-[140px]">
+                        {formatShortAccountTag(activeMeetSpace.accountEmail)}
+                      </span>
+                    )}
                   </div>
+                  {activeMeetSpace?.spaceName && (
+                    <div className="flex items-center justify-between gap-2 text-xs text-gray-700">
+                      <span>Acesso à sala</span>
+                      <div className="flex items-center gap-1">
+                        {(['TRUSTED', 'OPEN', 'RESTRICTED'] as const).map((lvl) => (
+                          <button
+                            key={`live_lvl_${lvl}`}
+                            type="button"
+                            onClick={async () => {
+                              setMeetAccessType(lvl);
+                              await bridge.updateRealMeetSpaceConfig(
+                                activeMeetSpace.spaceName,
+                                { accessType: lvl },
+                                activeMeetSpace.accountId,
+                              );
+                              toast('Política de acesso atualizada no Google Meet');
+                            }}
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-medium ${
+                              meetAccessType === lvl
+                                ? 'bg-[#1A73E8] text-white'
+                                : 'bg-gray-100 text-gray-600 hover:bg-gray-200'
+                            }`}
+                          >
+                            {lvl === 'OPEN' ? 'Aberta' : lvl === 'TRUSTED' ? 'Org' : 'Restrita'}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                   <div className="flex items-center justify-between gap-2 text-xs text-gray-700">
                     <span>Permitir compartilhamento de tela</span>
                     <button
@@ -3093,15 +3287,24 @@ export default function MeetApp({
                   <button
                     type="button"
                     onClick={handleExportSummaryToDocs}
-                    className="w-full py-2 px-3 rounded-lg bg-[#E8F0FE] text-[#174EA6] hover:bg-[#D2E3FC] text-xs font-semibold flex items-center justify-center gap-1.5"
+                    className="w-full py-2 px-3 rounded-full bg-[#E8F0FE] text-[#174EA6] hover:bg-[#D2E3FC] text-xs font-semibold flex items-center justify-center gap-1.5"
                   >
                     <FileText size={14} /> Salvar ata no Google Docs
                   </button>
                   {isHost && (
                     <button
                       type="button"
-                      onClick={() => leaveCall(true)}
-                      className="w-full py-2 px-3 rounded-lg border border-red-200 text-red-700 hover:bg-red-50 text-xs font-semibold"
+                      onClick={async () => {
+                        if (activeMeetSpace?.spaceName) {
+                          const ended = await bridge.endRealMeetConference(
+                            activeMeetSpace.spaceName,
+                            activeMeetSpace.accountId,
+                          );
+                          if (!ended) return;
+                        }
+                        leaveCall(true);
+                      }}
+                      className="w-full py-2 px-3 rounded-full border border-red-200 text-red-700 hover:bg-red-50 text-xs font-semibold"
                     >
                       Encerrar reunião para todos
                     </button>
@@ -3728,7 +3931,7 @@ export default function MeetApp({
                   className="w-full px-4 py-2.5 flex items-center justify-between hover:bg-white/10 text-left"
                 >
                   <span className="flex items-center gap-2.5">
-                    <Sparkles size={15} /> Desfoque de fundo
+                    <Wand2 size={15} /> Desfoque de fundo
                   </span>
                   <span className="text-white/60">{blurEnabled ? 'Ativo' : 'Off'}</span>
                 </button>

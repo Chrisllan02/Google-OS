@@ -25,6 +25,26 @@ export interface ChatSpace {
   isDemo?: boolean;
 }
 
+export interface ChatAttachmentItem {
+  name: string;
+  contentType?: string;
+  driveFileId?: string;
+  thumbnailUri?: string;
+  downloadUri?: string;
+}
+
+export interface ChatReactionSummary {
+  emoji: string;
+  count: number;
+}
+
+export interface ChatSpaceMember {
+  id: string;
+  displayName: string;
+  type?: string;
+  role?: string;
+}
+
 export interface ChatMessage {
   id: string;
   spaceId: string; // matches ChatSpace.id
@@ -37,6 +57,9 @@ export interface ChatMessage {
   senderInit: string;
   isFromMe: boolean;
   text: string;
+  threadName?: string;
+  reactions?: ChatReactionSummary[];
+  attachments?: ChatAttachmentItem[];
   createTimeIso: string;
   timestampMs: number;
   isDemo?: boolean;
@@ -77,6 +100,21 @@ export interface RawGoogleChatMessage {
   text?: string;
   formattedText?: string;
   createTime?: string;
+  thread?: {
+    name?: string;
+  };
+  emojiReactionSummaries?: Array<{
+    emoji?: { unicode?: string };
+    reactionCount?: number;
+  }>;
+  attachment?: Array<{
+    name?: string;
+    contentName?: string;
+    contentType?: string;
+    thumbnailUri?: string;
+    downloadUri?: string;
+    driveDataRef?: { driveFileId?: string };
+  }>;
   sender?: {
     name?: string;
     displayName?: string;
@@ -179,6 +217,27 @@ export function normalizeGoogleChatMessage(
   const lowerSender = senderName.toLowerCase();
   const lowerMe = (account.currentUserName || '').trim().toLowerCase();
   const isFromMe = Boolean(lowerMe && lowerSender === lowerMe);
+  const threadName = raw.thread?.name?.trim() || undefined;
+  const reactions: ChatReactionSummary[] | undefined =
+    raw.emojiReactionSummaries && raw.emojiReactionSummaries.length > 0
+      ? raw.emojiReactionSummaries
+          .map((r) => ({
+            emoji: r.emoji?.unicode?.trim() || '',
+            count: Number(r.reactionCount) || 1,
+          }))
+          .filter((r) => Boolean(r.emoji))
+      : undefined;
+  const attachments: ChatAttachmentItem[] | undefined =
+    raw.attachment && raw.attachment.length > 0
+      ? raw.attachment
+          .map((att) => ({
+            name: att.contentName?.trim() || att.name?.trim() || 'Anexo',
+            contentType: att.contentType?.trim() || undefined,
+            driveFileId: att.driveDataRef?.driveFileId?.trim() || undefined,
+            thumbnailUri: att.thumbnailUri?.trim() || undefined,
+            downloadUri: att.downloadUri?.trim() || undefined,
+          }))
+      : undefined;
 
   return {
     id: raw.name?.trim() || `msg_${timestampMs}_${Math.random().toString(36).slice(2, 7)}`,
@@ -191,6 +250,9 @@ export function normalizeGoogleChatMessage(
     senderInit: computeInitials(senderName),
     isFromMe,
     text,
+    ...(threadName ? { threadName } : {}),
+    ...(reactions && reactions.length > 0 ? { reactions } : {}),
+    ...(attachments && attachments.length > 0 ? { attachments } : {}),
     createTimeIso,
     timestampMs,
     isDemo: false,

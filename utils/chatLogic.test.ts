@@ -78,3 +78,33 @@ test('isConsumerGmailAddress distinguishes @gmail.com from Google Workspace doma
   assert.equal(isConsumerGmailAddress('USER@GoogleMail.com'), true);
   assert.equal(isConsumerGmailAddress('ana@empresa.com.br'), false);
 });
+
+test('normalizeGoogleChatMessage preserves threadName, reactions, and attachments', () => {
+  const msg = normalizeGoogleChatMessage(
+    {
+      name: 'spaces/abc/messages/99',
+      text: 'Revisar documento anexo no tópico',
+      createTime: '2026-12-10T14:20:00Z',
+      thread: { name: 'spaces/abc/threads/t_123' },
+      emojiReactionSummaries: [{ emoji: { unicode: '👍' }, reactionCount: 3 }],
+      attachment: [
+        {
+          name: 'spaces/abc/messages/99/attachments/att_1',
+          contentName: 'Roadmap_Q4.pdf',
+          contentType: 'application/pdf',
+          driveDataRef: { driveFileId: 'drive_file_xyz' },
+        },
+      ],
+      sender: { displayName: 'Carla Dias' },
+    },
+    'carla@empresa.com::spaces/abc',
+    'spaces/abc',
+    { accountId: 'carla@empresa.com', accountEmail: 'carla@empresa.com', accountColor: '#2563EB' },
+  );
+
+  assert.equal(msg.threadName, 'spaces/abc/threads/t_123');
+  assert.deepEqual(msg.reactions, [{ emoji: '👍', count: 3 }]);
+  assert.equal(msg.attachments?.length, 1);
+  assert.equal(msg.attachments?.[0].name, 'Roadmap_Q4.pdf');
+  assert.equal(msg.attachments?.[0].driveFileId, 'drive_file_xyz');
+});

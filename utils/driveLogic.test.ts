@@ -11,6 +11,7 @@ import {
   isDriveItemOwnedByMe,
   deduplicateDriveItems,
   createDemoDriveBundle,
+  getGoogleWorkspaceExportTarget,
 } from './driveLogic';
 
 const NOW = Date.now();
@@ -432,6 +433,55 @@ test('filterAndSortDriveItems supports multiple type: tokens, word-boundary owne
     recentSorted.files.map((f) => f.id),
     ['ed_3', 'ed_2', 'ed_1']
   );
+});
+
+test('filterAndSortDriveItems isolates files by accountId and resolves Workspace export targets', () => {
+  const multiAccItems: EnrichedDriveItem[] = [
+    {
+      id: 'acc_doc_1',
+      name: 'Contrato Empresa A',
+      type: 'doc',
+      owner: 'eu',
+      date: 'Hoje',
+      accountId: 'a@empresa.com',
+      accountEmail: 'a@empresa.com',
+    },
+    {
+      id: 'acc_sheet_2',
+      name: 'Planilha Studio B',
+      type: 'sheet',
+      owner: 'eu',
+      date: 'Hoje',
+      accountId: 'b@studio.dev',
+      accountEmail: 'b@studio.dev',
+    },
+  ];
+
+  const all = filterAndSortDriveItems(multiAccItems, {
+    category: 'my-drive',
+    currentFolderId: null,
+    accountId: 'all',
+  });
+  assert.equal(all.files.length, 2);
+
+  const onlyB = filterAndSortDriveItems(multiAccItems, {
+    category: 'my-drive',
+    currentFolderId: null,
+    accountId: 'b@studio.dev',
+  });
+  assert.deepEqual(onlyB.files.map((f) => f.id), ['acc_sheet_2']);
+
+  assert.deepEqual(getGoogleWorkspaceExportTarget('doc'), {
+    mimeType: 'application/pdf',
+    extension: '.pdf',
+    label: 'PDF',
+  });
+  assert.deepEqual(getGoogleWorkspaceExportTarget('application/vnd.google-apps.spreadsheet'), {
+    mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    extension: '.xlsx',
+    label: 'Excel (.xlsx)',
+  });
+  assert.equal(getGoogleWorkspaceExportTarget('application/pdf'), null);
 });
 
 

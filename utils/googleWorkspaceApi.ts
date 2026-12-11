@@ -14,7 +14,7 @@ import {
   type MailAutoFilterRule,
   type MailLabel,
 } from './mailLogic';
-import type { EnrichedDriveItem } from './driveLogic';
+import type { DriveCommentItem, EnrichedDriveItem, SharedDriveItem } from './driveLogic';
 import { deduplicateDriveItems } from './driveLogic';
 import type { CalendarEvent, CalendarListEntry, ContactItem, FileVersion, Permission, Slide, TaskItem, TaskList } from './GASBridge';
 import {
@@ -3242,7 +3242,7 @@ export async function createDriveFileRemote(
   const fields = encodeURIComponent(DRIVE_FILE_FIELDS);
   const created = await googleFetch<RawDriveFile>(
     accessToken,
-    `https://www.googleapis.com/drive/v3/files?fields=${fields}`,
+    `https://www.googleapis.com/drive/v3/files?supportsAllDrives=true&fields=${fields}`,
     { method: 'POST', body: JSON.stringify(body) },
   );
   return parseDriveFileToItem(created);
@@ -3274,7 +3274,7 @@ export async function uploadDriveFileMultipartRemote(
   const fields = encodeURIComponent(DRIVE_FILE_FIELDS);
   const created = await googleFetch<RawDriveFile>(
     accessToken,
-    `https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=${fields}`,
+    `https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true&fields=${fields}`,
     {
       method: 'POST',
       headers: { 'Content-Type': `multipart/related; boundary=${boundary}` },
@@ -3292,7 +3292,7 @@ export async function copyDriveFileRemote(
   const fields = encodeURIComponent(DRIVE_FILE_FIELDS);
   const copied = await googleFetch<RawDriveFile>(
     accessToken,
-    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}/copy?fields=${fields}`,
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}/copy?supportsAllDrives=true&fields=${fields}`,
     { method: 'POST', body: JSON.stringify({ name }) },
   );
   return parseDriveFileToItem(copied);
@@ -3417,21 +3417,21 @@ export async function fetchDriveStorageQuotaRemote(accessToken: string): Promise
 }
 
 export async function renameDriveFileRemote(accessToken: string, fileId: string, name: string): Promise<void> {
-  await googleFetch(accessToken, `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}`, {
+  await googleFetch(accessToken, `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?supportsAllDrives=true`, {
     method: 'PATCH',
     body: JSON.stringify({ name }),
   });
 }
 
 export async function trashDriveFileRemote(accessToken: string, fileId: string, trashed = true): Promise<void> {
-  await googleFetch(accessToken, `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}`, {
+  await googleFetch(accessToken, `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?supportsAllDrives=true`, {
     method: 'PATCH',
     body: JSON.stringify({ trashed }),
   });
 }
 
 export async function deleteDriveFileRemote(accessToken: string, fileId: string): Promise<void> {
-  await googleFetch(accessToken, `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}`, {
+  await googleFetch(accessToken, `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?supportsAllDrives=true`, {
     method: 'DELETE',
   });
 }
@@ -3441,7 +3441,7 @@ export async function starDriveFileRemote(
   fileId: string,
   starred: boolean,
 ): Promise<void> {
-  await googleFetch(accessToken, `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}`, {
+  await googleFetch(accessToken, `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?supportsAllDrives=true`, {
     method: 'PATCH',
     body: JSON.stringify({ starred }),
   });
@@ -3453,7 +3453,7 @@ export async function moveDriveFileRemote(
   newParentId: string | null,
   previousParentId?: string | null,
 ): Promise<void> {
-  const params = new URLSearchParams();
+  const params = new URLSearchParams({ supportsAllDrives: 'true' });
   if (newParentId) params.set('addParents', newParentId);
   if (previousParentId && previousParentId !== newParentId) {
     params.set('removeParents', previousParentId);
@@ -3477,9 +3477,118 @@ export async function updateDriveFileMetadataRemote(
   if (Object.keys(body).length === 0) return;
   await googleFetch(
     accessToken,
-    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}`,
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?supportsAllDrives=true`,
     { method: 'PATCH', body: JSON.stringify(body) },
   );
+}
+
+export async function fetchSharedDrivesRemote(
+  accessToken: string,
+  accountMeta: { accountId: string; accountEmail: string; accountColor?: string },
+): Promise<SharedDriveItem[]> {
+  try {
+    const res = await googleFetch<{
+      drives?: Array<{ id?: string; name?: string; backgroundImageLink?: string }>;
+    }>(
+      accessToken,
+      'https://www.googleapis.com/drive/v3/drives?pageSize=50&fields=drives(id,name,backgroundImageLink)',
+    );
+    return (res.drives || [])
+      .filter((d) => Boolean(d.id && d.name))
+      .map((d) => ({
+        id: d.id as string,
+        name: d.name as string,
+        accountId: accountMeta.accountId,
+        accountEmail: accountMeta.accountEmail,
+        accountColor: accountMeta.accountColor,
+        backgroundImageLink: d.backgroundImageLink,
+      }));
+  } catch {
+    return [];
+  }
+}
+
+export async function fetchDriveCommentsRemote(
+  accessToken: string,
+  fileId: string,
+): Promise<DriveCommentItem[]> {
+  const res = await googleFetch<{
+    comments?: Array<{
+      id?: string;
+      content?: string;
+      createdTime?: string;
+      resolved?: boolean;
+      author?: { displayName?: string; photoLink?: string };
+    }>;
+  }>(
+    accessToken,
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}/comments?fields=comments(id,content,createdTime,resolved,author(displayName,photoLink))&pageSize=30`,
+  );
+  return (res.comments || [])
+    .filter((c) => Boolean(c.id && c.content))
+    .map((c) => ({
+      id: c.id as string,
+      authorName: c.author?.displayName || 'Colaborador',
+      authorPhoto: c.author?.photoLink,
+      content: c.content || '',
+      createdTime: c.createdTime || new Date().toISOString(),
+      resolved: Boolean(c.resolved),
+    }));
+}
+
+export async function createDriveCommentRemote(
+  accessToken: string,
+  fileId: string,
+  content: string,
+): Promise<DriveCommentItem> {
+  const created = await googleFetch<{
+    id?: string;
+    content?: string;
+    createdTime?: string;
+    resolved?: boolean;
+    author?: { displayName?: string; photoLink?: string };
+  }>(
+    accessToken,
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}/comments?fields=id,content,createdTime,resolved,author(displayName,photoLink)`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ content: content.trim() }),
+    },
+  );
+  return {
+    id: created.id || `cmt_${Date.now()}`,
+    authorName: created.author?.displayName || 'Você',
+    authorPhoto: created.author?.photoLink,
+    content: created.content || content.trim(),
+    createdTime: created.createdTime || new Date().toISOString(),
+    resolved: Boolean(created.resolved),
+  };
+}
+
+export async function downloadDriveFileBlobRemote(
+  accessToken: string,
+  fileId: string,
+  options?: { exportMimeType?: string },
+): Promise<Blob> {
+  const url = options?.exportMimeType
+    ? `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}/export?mimeType=${encodeURIComponent(options.exportMimeType)}`
+    : `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`;
+  const res = await fetchWithTimeout(
+    url,
+    {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    },
+    GOOGLE_API_TIMEOUT_MS,
+  );
+  if (res.status === 401) {
+    unauthorizedListener?.(accessToken);
+    throw new GoogleApiAuthError();
+  }
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Google Drive Download (${res.status}): ${errText.slice(0, 180)}`);
+  }
+  return await res.blob();
 }
 
 export async function setDriveAnyonePermissionRemote(
@@ -4338,12 +4447,48 @@ export async function fetchGoogleContactsRemote(
 }
 
 // --- GOOGLE MEET REST API ---
+export interface MeetSpaceConfigInput {
+  accessType?: 'OPEN' | 'TRUSTED' | 'RESTRICTED';
+  entryPointAccess?: 'ALL' | 'CREATOR_APP_ONLY';
+}
+
 export async function createGoogleMeetSpaceRemote(
   accessToken: string,
+  config?: MeetSpaceConfigInput,
 ): Promise<{ name: string; meetingUri: string; meetingCode: string }> {
+  const body = config && (config.accessType || config.entryPointAccess) ? { config } : {};
   return googleFetch<{ name: string; meetingUri: string; meetingCode: string }>(
     accessToken,
     'https://meet.googleapis.com/v2/spaces',
+    { method: 'POST', body: JSON.stringify(body) },
+  );
+}
+
+export async function updateGoogleMeetSpaceConfigRemote(
+  accessToken: string,
+  spaceName: string,
+  config: MeetSpaceConfigInput,
+): Promise<{ name: string; meetingUri?: string; meetingCode?: string }> {
+  const cleanSpace = spaceName.replace(/^\/+/, '');
+  const masks: string[] = [];
+  if (config.accessType) masks.push('config.accessType');
+  if (config.entryPointAccess) masks.push('config.entryPointAccess');
+  const updateMask = masks.join(',') || 'config.accessType';
+  return googleFetch<{ name: string; meetingUri?: string; meetingCode?: string }>(
+    accessToken,
+    `https://meet.googleapis.com/v2/${cleanSpace}?updateMask=${encodeURIComponent(updateMask)}`,
+    { method: 'PATCH', body: JSON.stringify({ config }) },
+  );
+}
+
+export async function endActiveMeetConferenceRemote(
+  accessToken: string,
+  spaceName: string,
+): Promise<void> {
+  const cleanSpace = spaceName.replace(/^\/+/, '');
+  await googleFetch<unknown>(
+    accessToken,
+    `https://meet.googleapis.com/v2/${cleanSpace}:endActiveConference`,
     { method: 'POST', body: JSON.stringify({}) },
   );
 }
@@ -4446,6 +4591,21 @@ export interface RemoteChatMessage {
   text?: string;
   formattedText?: string;
   createTime?: string;
+  thread?: {
+    name?: string;
+  };
+  emojiReactionSummaries?: Array<{
+    emoji?: { unicode?: string };
+    reactionCount?: number;
+  }>;
+  attachment?: Array<{
+    name?: string;
+    contentName?: string;
+    contentType?: string;
+    thumbnailUri?: string;
+    downloadUri?: string;
+    driveDataRef?: { driveFileId?: string };
+  }>;
   sender?: {
     name?: string;
     displayName?: string;
@@ -4455,6 +4615,7 @@ export interface RemoteChatMessage {
 
 export interface RemoteChatMember {
   name?: string;
+  role?: string;
   member?: {
     name?: string;
     displayName?: string;
@@ -4473,17 +4634,35 @@ export async function fetchChatSpacesRemote(
   return res.spaces || [];
 }
 
+export async function fetchChatSpaceMessagesPageRemote(
+  accessToken: string,
+  spaceName: string,
+  pageSize = 30,
+  pageToken?: string,
+): Promise<{ messages: RemoteChatMessage[]; nextPageToken?: string }> {
+  const cleanSpace = spaceName.replace(/^\/+/, '');
+  const params = new URLSearchParams({
+    pageSize: String(Math.min(100, Math.max(1, pageSize))),
+    orderBy: 'createTime desc',
+  });
+  if (pageToken) params.set('pageToken', pageToken);
+  const res = await googleChatFetch<{ messages?: RemoteChatMessage[]; nextPageToken?: string }>(
+    accessToken,
+    `https://chat.googleapis.com/v1/${cleanSpace}/messages?${params.toString()}`,
+  );
+  return {
+    messages: (res.messages || []).reverse(),
+    nextPageToken: res.nextPageToken,
+  };
+}
+
 export async function fetchChatSpaceMessagesRemote(
   accessToken: string,
   spaceName: string,
   pageSize = 30,
 ): Promise<RemoteChatMessage[]> {
-  const cleanSpace = spaceName.replace(/^\/+/, '');
-  const res = await googleChatFetch<{ messages?: RemoteChatMessage[] }>(
-    accessToken,
-    `https://chat.googleapis.com/v1/${cleanSpace}/messages?pageSize=${Math.min(100, Math.max(1, pageSize))}&orderBy=${encodeURIComponent('createTime desc')}`,
-  );
-  return (res.messages || []).reverse();
+  const page = await fetchChatSpaceMessagesPageRemote(accessToken, spaceName, pageSize);
+  return page.messages;
 }
 
 export async function fetchChatMembersRemote(
@@ -4503,14 +4682,23 @@ export async function sendChatMessageRemote(
   accessToken: string,
   spaceName: string,
   text: string,
+  options?: { threadName?: string },
 ): Promise<RemoteChatMessage> {
   const cleanSpace = spaceName.replace(/^\/+/, '');
+  const hasThread = Boolean(options?.threadName?.trim());
+  const url = hasThread
+    ? `https://chat.googleapis.com/v1/${cleanSpace}/messages?messageReplyOption=REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD`
+    : `https://chat.googleapis.com/v1/${cleanSpace}/messages`;
+  const payload: Record<string, unknown> = { text: text.trim() };
+  if (hasThread) {
+    payload.thread = { name: options!.threadName!.trim() };
+  }
   return googleChatFetch<RemoteChatMessage>(
     accessToken,
-    `https://chat.googleapis.com/v1/${cleanSpace}/messages`,
+    url,
     {
       method: 'POST',
-      body: JSON.stringify({ text: text.trim() }),
+      body: JSON.stringify(payload),
     },
   );
 }

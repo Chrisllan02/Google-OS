@@ -2,13 +2,20 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
+  ChevronUp,
+  CornerDownRight,
   ExternalLink,
+  HardDrive,
   Hash,
+  Loader2,
   MessageSquare,
+  Paperclip,
   Plus,
   RefreshCw,
   Search,
   Send,
+  Settings,
+  Smile,
   Users,
   X,
 } from 'lucide-react';
@@ -17,6 +24,7 @@ import AccountSwitcherBar from '../AccountSwitcherBar';
 import {
   bridge,
   type ChatSpace,
+  type ChatSpaceMember,
   type ChatSyncMeta,
   type DashboardData,
   type GoogleChatMessage,
@@ -70,7 +78,19 @@ export default function ChatApp({
   const [isSending, setIsSending] = useState(false);
   const [isAddingAccount, setIsAddingAccount] = useState(false);
   const [loadingMessages, setLoadingMessages] = useState(false);
+  const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
+  const [hasOlderMessages, setHasOlderMessages] = useState(false);
+  const [replyThread, setReplyThread] = useState<{ threadName: string; preview: string; senderName: string } | null>(null);
+  const [showMembersPopover, setShowMembersPopover] = useState(false);
+  const [spaceMembers, setSpaceMembers] = useState<ChatSpaceMember[]>([]);
+  const [loadingMembers, setLoadingMembers] = useState(false);
+  const [showSettingsPopover, setShowSettingsPopover] = useState(false);
+  const [showEmojiPicker, setShowEmojiPicker] = useState(false);
+  const [openingDrivePicker, setOpeningDrivePicker] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const settingsPopoverRef = useRef<HTMLDivElement>(null);
+  const membersPopoverRef = useRef<HTMLDivElement>(null);
+  const emojiPopoverRef = useRef<HTMLDivElement>(null);
   const initialSpacesFetchedRef = useRef(false);
   const pollInFlightRef = useRef(false);
   const activeSpaceIdRef = useRef<string | null>(activeSpaceId);
@@ -84,7 +104,23 @@ export default function ChatApp({
     const unsubscribe = bridge.subscribeConnectedAccounts((all) => {
       setAccounts(all.filter((a) => a.capabilities.includes('chat')));
     });
-    return unsubscribe;
+    const onOutside = (ev: MouseEvent) => {
+      const target = ev.target as Node;
+      if (settingsPopoverRef.current && !settingsPopoverRef.current.contains(target)) {
+        setShowSettingsPopover(false);
+      }
+      if (membersPopoverRef.current && !membersPopoverRef.current.contains(target)) {
+        setShowMembersPopover(false);
+      }
+      if (emojiPopoverRef.current && !emojiPopoverRef.current.contains(target)) {
+        setShowEmojiPicker(false);
+      }
+    };
+    document.addEventListener('mousedown', onOutside);
+    return () => {
+      unsubscribe();
+      document.removeEventListener('mousedown', onOutside);
+    };
   }, []);
 
   useEffect(() => {
@@ -160,11 +196,15 @@ export default function ChatApp({
     if (!activeSpaceId) return;
     let cancelled = false;
     setLoadingMessages(true);
+    setReplyThread(null);
+    setShowMembersPopover(false);
+    setSpaceMembers([]);
     bridge
       .getChatMessages(activeSpaceId)
       .then((msgs) => {
         if (cancelled) return;
         setMessagesBySpace((prev) => ({ ...prev, [activeSpaceId]: msgs }));
+        setHasOlderMessages(bridge.hasOlderChatMessages(activeSpaceId));
       })
       .finally(() => {
         if (!cancelled) setLoadingMessages(false);
@@ -324,20 +364,23 @@ export default function ChatApp({
     showToast?.('Conta removida da visão unificada.');
   };
 
-  const handleSendMessage = async (event: React.FormEvent) => {
-    event.preventDefault();
+  const submitChatMessage = async () => {
     if (!activeSpace || !activeDraftText.trim() || isSending) return;
     const targetSpaceId = activeSpace.id;
     const textToSend = activeDraftText;
+    const targetThreadName = replyThread?.threadName;
     setIsSending(true);
     try {
-      const result = await bridge.sendChatMessage(targetSpaceId, textToSend);
+      const result = await bridge.sendChatMessage(targetSpaceId, textToSend, {
+        threadName: targetThreadName,
+      });
       if (result.success) {
         setDraftBySpaceId((prev) => {
           const next = { ...prev };
           delete next[targetSpaceId];
           return next;
         });
+        setReplyThread(null);
         setSpaces(result.spaces);
         setMessagesBySpace((prev) => ({ ...prev, [targetSpaceId]: result.messages }));
         onUpdateChatSpaces?.(result.spaces);
@@ -346,6 +389,67 @@ export default function ChatApp({
       showToast?.(err instanceof Error ? err.message : 'Não foi possível enviar a mensagem.');
     } finally {
       setIsSending(false);
+    }
+  };
+
+  const handleSendMessage = async (event: React.FormEvent) => {
+    event.preventDefault();
+    await submitChatMessage();
+  };
+
+  const handleLoadOlderMessages = async () => {
+    if (!activeSpace || loadingOlderMessages) return;
+    setLoadingOlderMessages(true);
+    try {
+      const res = await bridge.loadOlderChatMessages(activeSpace.id);
+      setMessagesBySpace((prev) => ({ ...prev, [activeSpace.id]: res.messages }));
+      setHasOlderMessages(res.hasMore);
+    } finally {
+      setLoadingOlderMessages(false);
+    }
+  };
+
+  const handleToggleMembersPopover = async () => {
+    if (!activeSpace) return;
+    const nextOpen = !showMembersPopover;
+    setShowMembersPopover(nextOpen);
+    if (nextOpen && spaceMembers.length === 0 && !loadingMembers) {
+      setLoadingMembers(true);
+      try {
+        const list = await bridge.getChatSpaceMembers(activeSpace.id);
+        setSpaceMembers(list);
+      } finally {
+        setLoadingMembers(false);
+      }
+    }
+  };
+
+  const handleInsertDriveLink = async () => {
+    if (!activeSpace || openingDrivePicker) return;
+    setOpeningDrivePicker(true);
+    try {
+      const picked = await bridge.openDrivePicker({
+        accountId: activeSpace.accountId,
+        multiSelect: true,
+        title: 'Anexar link do Google Drive no Chat',
+      });
+      if (picked.requiresAuth) {
+        showToast?.('Conecte uma conta Google para abrir o Google Picker.');
+        return;
+      }
+      if (picked.cancelled || picked.pickedItems.length === 0) return;
+      const snippet = picked.pickedItems
+        .map((item) => {
+          const url = item.webViewLink || item.url || `https://drive.google.com/file/d/${encodeURIComponent(item.id)}/view`;
+          return `${item.name}: ${url}`;
+        })
+        .join('\n');
+      setDraftBySpaceId((prev) => {
+        const cur = prev[activeSpace.id] || '';
+        return { ...prev, [activeSpace.id]: cur ? `${cur}\n${snippet}` : snippet };
+      });
+    } finally {
+      setOpeningDrivePicker(false);
     }
   };
 
@@ -380,7 +484,7 @@ export default function ChatApp({
     <div className={`flex flex-col h-full w-full overflow-hidden ${surfaceBg}`}>
       {/* Header */}
       <header
-        className={`flex flex-wrap items-center justify-between gap-2 px-3 sm:px-5 py-3 border-b shrink-0 ${borderClass} ${
+        className={`flex items-center justify-between gap-2 px-3 sm:px-5 py-2.5 border-b shrink-0 relative z-40 ${borderClass} ${
           isDarkMode ? 'bg-[#161b24]' : 'bg-white/95'
         }`}
       >
@@ -390,79 +494,102 @@ export default function ChatApp({
               type="button"
               onClick={() => setMobileShowThread(false)}
               aria-label="Voltar para a lista de conversas"
-              className={`md:hidden p-2 min-w-[40px] min-h-[40px] rounded-xl flex items-center justify-center cursor-pointer ${
+              className={`md:hidden w-9 h-9 rounded-full flex items-center justify-center cursor-pointer ${
                 isDarkMode ? 'hover:bg-white/10' : 'hover:bg-black/5'
               }`}
             >
-              <ArrowLeft className="w-5 h-5" />
+              <ArrowLeft className="w-4 h-4" />
             </button>
           )}
           <GoogleIcons.Chat className="w-7 h-7 shrink-0" />
-          <div className="min-w-0">
-            <h1 className="text-base sm:text-lg font-semibold leading-tight truncate">
-              Google Chat Unificado
-            </h1>
-            <p className={`text-xs truncate ${mutedText}`}>
-              {syncMeta.isDemoMode
-                ? 'Modo demonstração multi-contas'
-                : `${syncMeta.connectedAccounts} conta(s) conectada(s)`}
-            </p>
-          </div>
+          <h1 className="text-base sm:text-lg font-semibold leading-tight truncate">
+            Google Chat
+          </h1>
         </div>
 
-        <div className="flex items-center gap-2 ml-auto">
-          <AccountSwitcherBar
-            accounts={effectiveAccounts}
-            selectedAccountId={selectedAccountId}
-            onSelectAccount={setSelectedAccountId}
-            onAddAccount={() => handleAddAccount()}
-            onReconnectAccount={(acc) => handleAddAccount(acc.email)}
-            onRemoveAccount={handleRemoveAccount}
-            countsByAccount={unreadByAccount}
-            isDarkMode={isDarkMode}
-            busy={isAddingAccount}
-            compact
-            alignRight
-          />
-
-          <button
-            type="button"
-            onClick={() => handleAddAccount()}
-            disabled={isAddingAccount}
-            data-testid="chat-add-workspace-account-btn"
-            className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[36px] rounded-xl bg-[#00ac47] hover:bg-[#00943d] text-white text-xs sm:text-sm font-medium transition-colors cursor-pointer disabled:opacity-50"
-          >
-            <Plus className="w-4 h-4 shrink-0" aria-hidden="true" />
-            <span className="hidden sm:inline">
-              {isAddingAccount ? 'Conectando…' : 'Conectar conta Workspace'}
-            </span>
-            <span className="sm:hidden">{isAddingAccount ? '…' : 'Conta'}</span>
-          </button>
-
+        <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
             onClick={handleSync}
             disabled={isSyncing}
+            title="Sincronizar conversas"
             aria-label="Sincronizar conversas do Google Chat"
-            className={`inline-flex items-center gap-1.5 px-3 py-2 min-h-[36px] rounded-xl border text-xs sm:text-sm font-medium transition-colors cursor-pointer disabled:opacity-50 ${
+            className={`w-9 h-9 rounded-full border flex items-center justify-center transition-colors cursor-pointer disabled:opacity-50 ${
               isDarkMode
                 ? 'border-white/15 bg-white/[0.06] hover:bg-white/[0.12] text-white'
-                : 'border-black/10 bg-white hover:bg-black/[0.04] text-[#1f1f1f]'
+                : 'border-black/10 bg-gray-100 hover:bg-gray-200 text-[#1f1f1f]'
             }`}
           >
             <RefreshCw className={`w-4 h-4 ${isSyncing ? 'animate-spin' : ''}`} aria-hidden="true" />
-            <span className="hidden sm:inline">Sincronizar</span>
           </button>
+
+          <div ref={settingsPopoverRef} className="relative">
+            <button
+              type="button"
+              onClick={() => setShowSettingsPopover((v) => !v)}
+              aria-label="Configurações e contas do Chat"
+              title="Contas e configurações"
+              className={`w-9 h-9 rounded-full border flex items-center justify-center transition-colors cursor-pointer ${
+                showSettingsPopover
+                  ? isDarkMode
+                    ? 'bg-[#00ac47]/20 border-[#00ac47]/50 text-[#6ee7a7]'
+                    : 'bg-[#e6f4ea] border-[#00ac47]/40 text-[#0d652d]'
+                  : isDarkMode
+                  ? 'border-white/15 bg-white/[0.06] hover:bg-white/[0.12] text-white'
+                  : 'border-black/10 bg-gray-100 hover:bg-gray-200 text-[#1f1f1f]'
+              }`}
+            >
+              <Settings className="w-4 h-4" />
+            </button>
+
+            {showSettingsPopover && (
+              <div
+                className={`absolute right-0 top-full mt-2 w-72 sm:w-80 rounded-2xl border shadow-2xl z-50 p-3 space-y-3 ${
+                  isDarkMode ? 'bg-[#191f2a] border-white/15 text-white' : 'bg-white border-black/10 text-[#1f1f1f]'
+                }`}
+              >
+                <div className="space-y-2">
+                  <div className={`text-xs font-semibold ${mutedText}`}>Contas corporativas</div>
+                  <AccountSwitcherBar
+                    accounts={effectiveAccounts}
+                    selectedAccountId={selectedAccountId}
+                    onSelectAccount={(accId) => {
+                      setSelectedAccountId(accId);
+                      setShowSettingsPopover(false);
+                    }}
+                    onAddAccount={() => handleAddAccount()}
+                    onReconnectAccount={(acc) => handleAddAccount(acc.email)}
+                    onRemoveAccount={handleRemoveAccount}
+                    countsByAccount={unreadByAccount}
+                    isDarkMode={isDarkMode}
+                    busy={isAddingAccount}
+                    compact
+                    alignRight={false}
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleAddAccount()}
+                  disabled={isAddingAccount}
+                  data-testid="chat-add-workspace-account-btn"
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-full bg-[#00ac47] hover:bg-[#00943d] text-white text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <Plus className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>{isAddingAccount ? 'Conectando...' : 'Conectar conta Workspace'}</span>
+                </button>
+              </div>
+            )}
+          </div>
 
           <button
             type="button"
             onClick={onClose}
             aria-label="Fechar Google Chat"
-            className={`p-2 min-w-[36px] min-h-[36px] rounded-xl flex items-center justify-center transition-colors cursor-pointer ${
+            className={`w-9 h-9 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
               isDarkMode ? 'hover:bg-white/10 text-white/80' : 'hover:bg-black/5 text-[#5f6368]'
             }`}
           >
-            <X className="w-5 h-5" />
+            <X className="w-4 h-4" />
           </button>
         </div>
       </header>
@@ -554,9 +681,9 @@ export default function ChatApp({
                 type="search"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Buscar conversas, espaços ou contas..."
+                placeholder="Buscar"
                 aria-label="Buscar conversas no Chat"
-                className={`w-full pl-9 pr-3 py-2 min-h-[40px] text-sm rounded-xl border outline-none transition-colors ${
+                className={`w-full pl-9 pr-3 h-9 text-xs rounded-full border outline-none transition-colors ${
                   isDarkMode
                     ? 'bg-white/[0.06] border-white/10 text-white placeholder:text-[#9aa0a6] focus:border-[#8ab4f8]'
                     : 'bg-[#f1f3f4] border-transparent text-[#1f1f1f] placeholder:text-[#5f6368] focus:bg-white focus:border-[#1a73e8]'
@@ -564,7 +691,7 @@ export default function ChatApp({
               />
             </div>
 
-            <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-black/[0.04] dark:bg-white/[0.05]">
+            <div className="grid grid-cols-3 gap-1 p-1 rounded-full bg-black/[0.04] dark:bg-white/[0.05]">
               {(
                 [
                   { id: 'all', label: 'Todos' },
@@ -578,7 +705,7 @@ export default function ChatApp({
                     key={tab.id}
                     type="button"
                     onClick={() => setSpaceTab(tab.id)}
-                    className={`py-1.5 min-h-[34px] rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                    className={`py-1.5 rounded-full text-xs font-medium transition-colors cursor-pointer ${
                       active
                         ? isDarkMode
                           ? 'bg-white/15 text-white'
@@ -777,37 +904,110 @@ export default function ChatApp({
                   <h2 className="text-sm sm:text-base font-semibold truncate">
                     {activeSpace.displayName}
                   </h2>
-                  <div className={`flex flex-wrap items-center gap-2 text-xs mt-1 ${mutedText}`}>
-                    {(() => {
-                      const corp = formatCorporateAccountLabel(activeSpace.accountEmail, activeSpace.accountColor);
-                      return (
-                        <span
-                          className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border text-[11px] font-semibold ${
+                    <div className="flex flex-wrap items-center gap-2 text-xs mt-1">
+                      {(() => {
+                        const corp = formatCorporateAccountLabel(activeSpace.accountEmail, activeSpace.accountColor);
+                        return (
+                          <span
+                            className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] font-semibold ${
+                              isDarkMode
+                                ? 'bg-white/[0.06] border-white/15 text-white/90'
+                                : 'bg-gray-100 border-gray-200 text-gray-800'
+                            }`}
+                          >
+                            <span
+                              className="w-2 h-2 rounded-full shrink-0"
+                              style={{ backgroundColor: corp.color }}
+                              aria-hidden="true"
+                            />
+                            <span>{corp.email}</span>
+                          </span>
+                        );
+                      })()}
+
+                      <div ref={membersPopoverRef} className="relative">
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleMembersPopover()}
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] font-medium transition-colors cursor-pointer ${
                             isDarkMode
-                              ? 'bg-white/[0.06] border-white/15 text-white/90'
-                              : 'bg-gray-100 border-gray-200 text-gray-800'
+                              ? 'bg-white/[0.05] hover:bg-white/10 border-white/10 text-white/80'
+                              : 'bg-gray-100 hover:bg-gray-200 border-gray-200 text-gray-700'
                           }`}
                         >
-                          <span
-                            className="w-2 h-2 rounded-full shrink-0"
-                            style={{ backgroundColor: corp.color }}
-                            aria-hidden="true"
-                          />
-                          <span>Conta corporativa: {corp.email}</span>
-                        </span>
-                      );
-                    })()}
-                    {typeof activeSpace.memberCount === 'number' && activeSpace.memberCount > 0 && (
-                      <span className="inline-flex items-center gap-1 tabular-nums">
-                        <Users className="w-3.5 h-3.5" aria-hidden="true" />
-                        {activeSpace.memberCount} participantes
-                      </span>
-                    )}
-                  </div>
+                          <Users className="w-3 h-3" aria-hidden="true" />
+                          <span>
+                            {typeof activeSpace.memberCount === 'number' && activeSpace.memberCount > 0
+                              ? `${activeSpace.memberCount} participantes`
+                              : 'Participantes'}
+                          </span>
+                        </button>
+
+                        {showMembersPopover && (
+                          <div
+                            className={`absolute left-0 top-full mt-1.5 w-64 rounded-2xl border shadow-2xl z-40 p-2.5 space-y-1.5 ${
+                              isDarkMode ? 'bg-[#191f2a] border-white/15 text-white' : 'bg-white border-black/10 text-[#1f1f1f]'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between px-1">
+                              <span className={`text-[11px] font-semibold ${mutedText}`}>Participantes</span>
+                              <button type="button" onClick={() => setShowMembersPopover(false)} className="opacity-60 hover:opacity-100">
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                            {loadingMembers ? (
+                              <div className="py-3 flex justify-center">
+                                <Loader2 className="w-4 h-4 animate-spin opacity-60" />
+                              </div>
+                            ) : spaceMembers.length > 0 ? (
+                              <div className="max-h-52 overflow-y-auto space-y-1">
+                                {spaceMembers.map((m) => (
+                                  <div
+                                    key={m.id}
+                                    className="flex items-center gap-2 px-2 py-1 rounded-full text-xs"
+                                  >
+                                    <span className="w-6 h-6 rounded-full bg-[#00ac47]/20 text-[#00ac47] font-semibold flex items-center justify-center shrink-0 text-[10px]">
+                                      {m.displayName.charAt(0).toUpperCase()}
+                                    </span>
+                                    <span className="truncate flex-1">{m.displayName}</span>
+                                  </div>
+                                ))}
+                              </div>
+                            ) : (
+                              <p className={`text-[11px] px-1 py-2 ${mutedText}`}>
+                                Nenhum detalhe extra disponível para este espaço.
+                              </p>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </div>
                 </div>
               </div>
 
               <div className="flex-1 overflow-y-auto px-4 py-4 space-y-3">
+                {hasOlderMessages && (
+                  <div className="flex justify-center">
+                    <button
+                      type="button"
+                      disabled={loadingOlderMessages}
+                      onClick={() => void handleLoadOlderMessages()}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-medium transition-colors cursor-pointer disabled:opacity-50 ${
+                        isDarkMode
+                          ? 'bg-white/5 hover:bg-white/10 border-white/10 text-white/80'
+                          : 'bg-white hover:bg-gray-100 border-gray-200 text-gray-700'
+                      }`}
+                    >
+                      {loadingOlderMessages ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <ChevronUp className="w-3.5 h-3.5" />
+                      )}
+                      <span>Carregar mensagens anteriores</span>
+                    </button>
+                  </div>
+                )}
+
                 {loadingMessages && activeMessages.length === 0 ? (
                   <p className={`text-sm text-center py-8 ${mutedText}`}>Carregando mensagens...</p>
                 ) : activeMessages.length === 0 ? (
@@ -818,7 +1018,7 @@ export default function ChatApp({
                   activeMessages.map((msg) => (
                     <div
                       key={msg.id}
-                      className={`flex items-start gap-2.5 ${msg.isFromMe ? 'justify-end' : 'justify-start'}`}
+                      className={`group flex items-start gap-2.5 ${msg.isFromMe ? 'justify-end' : 'justify-start'}`}
                     >
                       {!msg.isFromMe && (
                         <div
@@ -866,13 +1066,90 @@ export default function ChatApp({
                               );
                             })()}
                           </div>
-                          <span className={`text-[11px] tabular-nums ${mutedText} shrink-0`}>
-                            {formatChatTimeShort(msg.timestampMs)}
-                          </span>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {msg.threadName && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setReplyThread({
+                                    threadName: msg.threadName!,
+                                    senderName: msg.senderName,
+                                    preview: msg.text.slice(0, 60),
+                                  })
+                                }
+                                title="Responder neste tópico"
+                                className="opacity-0 group-hover:opacity-100 focus:opacity-100 inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-black/10 dark:bg-white/10 hover:bg-black/20 transition-opacity"
+                              >
+                                <CornerDownRight className="w-3 h-3" />
+                                <span>Responder no tópico</span>
+                              </button>
+                            )}
+                            <span className={`text-[11px] tabular-nums ${mutedText} shrink-0`}>
+                              {formatChatTimeShort(msg.timestampMs)}
+                            </span>
+                          </div>
                         </div>
-                        <p className="text-sm whitespace-pre-wrap break-words leading-relaxed">
-                          {msg.text}
-                        </p>
+
+                        {msg.text && (
+                          <p className="text-sm whitespace-pre-wrap break-words leading-relaxed">
+                            {msg.text}
+                          </p>
+                        )}
+
+                        {msg.attachments && msg.attachments.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5 mt-2">
+                            {msg.attachments.map((att, attIdx) => {
+                              const linkUrl =
+                                att.downloadUri ||
+                                (att.driveFileId
+                                  ? `https://drive.google.com/file/d/${encodeURIComponent(att.driveFileId)}/view`
+                                  : undefined);
+                              return linkUrl ? (
+                                <a
+                                  key={`${msg.id}_att_${attIdx}`}
+                                  href={linkUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-medium ${
+                                    isDarkMode
+                                      ? 'bg-white/10 border-white/15 text-blue-300 hover:bg-white/15'
+                                      : 'bg-white border-black/10 text-blue-700 hover:bg-gray-50'
+                                  }`}
+                                >
+                                  <Paperclip className="w-3 h-3 shrink-0" />
+                                  <span className="truncate max-w-[180px]">{att.name}</span>
+                                  <ExternalLink className="w-2.5 h-2.5 shrink-0" />
+                                </a>
+                              ) : (
+                                <span
+                                  key={`${msg.id}_att_${attIdx}`}
+                                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] ${
+                                    isDarkMode ? 'bg-white/5 border-white/10' : 'bg-white border-black/10'
+                                  }`}
+                                >
+                                  <Paperclip className="w-3 h-3 shrink-0" />
+                                  <span className="truncate max-w-[180px]">{att.name}</span>
+                                </span>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        {msg.reactions && msg.reactions.length > 0 && (
+                          <div className="flex flex-wrap gap-1 mt-2">
+                            {msg.reactions.map((rx, rxIdx) => (
+                              <span
+                                key={`${msg.id}_rx_${rxIdx}`}
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] border ${
+                                  isDarkMode ? 'bg-white/10 border-white/15' : 'bg-white border-black/10'
+                                }`}
+                              >
+                                <span>{rx.emoji}</span>
+                                <span className="tabular-nums opacity-75">{rx.count}</span>
+                              </span>
+                            ))}
+                          </div>
+                        )}
                       </div>
                     </div>
                   ))
@@ -882,47 +1159,142 @@ export default function ChatApp({
 
               <form
                 onSubmit={handleSendMessage}
-                className={`p-3 sm:p-4 border-t shrink-0 ${borderClass} ${
+                className={`p-3 sm:p-4 border-t shrink-0 space-y-2 ${borderClass} ${
                   isDarkMode ? 'bg-[#161b24]' : 'bg-white'
                 }`}
               >
-                <div className={`text-xs mb-2 flex items-center gap-1.5 ${mutedText}`}>
-                  <span
-                    className="w-2 h-2 rounded-full shrink-0"
-                    style={{ backgroundColor: activeSpace.accountColor || '#00ac47' }}
-                    aria-hidden="true"
-                  />
-                  <span>
-                    Enviando pela conta corporativa:{' '}
-                    <strong className={isDarkMode ? 'text-white' : 'text-[#1f1f1f]'}>{activeSpace.accountEmail}</strong>
+                {replyThread && (
+                  <div
+                    className={`flex items-center justify-between gap-2 px-3 py-1.5 rounded-full border text-xs ${
+                      isDarkMode ? 'bg-white/5 border-white/10 text-white/85' : 'bg-gray-100 border-gray-200 text-gray-700'
+                    }`}
+                  >
+                    <span className="flex items-center gap-1.5 truncate">
+                      <CornerDownRight className="w-3.5 h-3.5 text-[#00ac47] shrink-0" />
+                      <span className="font-semibold shrink-0">{replyThread.senderName}:</span>
+                      <span className="truncate opacity-75">{replyThread.preview}</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setReplyThread(null)}
+                      aria-label="Cancelar resposta no tópico"
+                      className="opacity-65 hover:opacity-100 shrink-0"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+
+                <div className="flex items-center justify-between gap-2">
+                  <span className={`inline-flex items-center gap-1.5 text-[11px] ${mutedText}`}>
+                    <span
+                      className="w-2 h-2 rounded-full shrink-0"
+                      style={{ backgroundColor: activeSpace.accountColor || '#00ac47' }}
+                      aria-hidden="true"
+                    />
+                    <span className="truncate">
+                      Enviando por{' '}
+                      <strong className={isDarkMode ? 'text-white' : 'text-[#1f1f1f]'}>{activeSpace.accountEmail}</strong>
+                    </span>
                   </span>
                 </div>
-                <div className="flex items-center gap-2">
-                  <input
-                    type="text"
-                    value={activeDraftText}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      const targetId = activeSpace.id;
-                      setDraftBySpaceId((prev) => ({ ...prev, [targetId]: val }));
-                    }}
-                    placeholder={`Responder em ${activeSpace.displayName}...`}
-                    aria-label="Escrever mensagem no Google Chat"
-                    data-testid="chat-message-input"
-                    className={`flex-1 px-3.5 py-2.5 min-h-[44px] text-sm rounded-xl border outline-none transition-colors ${
+
+                <div className="flex items-end gap-2">
+                  <div
+                    className={`flex-1 flex items-end gap-1.5 px-3 py-1.5 rounded-2xl border transition-colors ${
                       isDarkMode
-                        ? 'bg-white/[0.06] border-white/15 text-white placeholder:text-[#9aa0a6] focus:border-[#8ab4f8]'
-                        : 'bg-[#f8fafd] border-black/15 text-[#1f1f1f] placeholder:text-[#5f6368] focus:bg-white focus:border-[#1a73e8]'
+                        ? 'bg-white/[0.06] border-white/15 focus-within:border-[#8ab4f8]'
+                        : 'bg-[#f8fafd] border-black/15 focus-within:bg-white focus-within:border-[#1a73e8]'
                     }`}
-                  />
+                  >
+                    <div ref={emojiPopoverRef} className="relative pb-1">
+                      <button
+                        type="button"
+                        onClick={() => setShowEmojiPicker((v) => !v)}
+                        title="Inserir emoji"
+                        aria-label="Inserir emoji"
+                        className={`p-1.5 rounded-full transition-colors ${
+                          isDarkMode ? 'hover:bg-white/10 text-white/70' : 'hover:bg-black/5 text-gray-600'
+                        }`}
+                      >
+                        <Smile className="w-4 h-4" />
+                      </button>
+                      {showEmojiPicker && (
+                        <div
+                          className={`absolute left-0 bottom-full mb-2 p-1.5 rounded-2xl border shadow-xl z-40 flex items-center gap-1 ${
+                            isDarkMode ? 'bg-[#191f2a] border-white/15' : 'bg-white border-black/10'
+                          }`}
+                        >
+                          {['👍', '✅', '🙏', '🚀', '👏', '🎉'].map((emo) => (
+                            <button
+                              key={emo}
+                              type="button"
+                              onClick={() => {
+                                const targetId = activeSpace.id;
+                                setDraftBySpaceId((prev) => ({
+                                  ...prev,
+                                  [targetId]: `${prev[targetId] || ''}${emo} `,
+                                }));
+                                setShowEmojiPicker(false);
+                              }}
+                              className="p-1.5 rounded-full hover:bg-blue-500/15 text-sm"
+                            >
+                              {emo}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={openingDrivePicker}
+                      onClick={() => void handleInsertDriveLink()}
+                      title="Inserir do Google Drive"
+                      aria-label="Inserir do Google Drive"
+                      className={`p-1.5 rounded-full transition-colors pb-1.5 disabled:opacity-50 ${
+                        isDarkMode ? 'hover:bg-white/10 text-white/70' : 'hover:bg-black/5 text-gray-600'
+                      }`}
+                    >
+                      <HardDrive className="w-4 h-4" />
+                    </button>
+
+                    <textarea
+                      rows={1}
+                      value={activeDraftText}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        const targetId = activeSpace.id;
+                        setDraftBySpaceId((prev) => ({ ...prev, [targetId]: val }));
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && !e.shiftKey) {
+                          e.preventDefault();
+                          void submitChatMessage();
+                        }
+                      }}
+                      placeholder={`Responder em ${activeSpace.displayName}...`}
+                      aria-label="Escrever mensagem no Google Chat"
+                      data-testid="chat-message-input"
+                      className={`flex-1 py-1.5 min-h-[34px] max-h-[120px] text-sm bg-transparent outline-none resize-none leading-snug ${
+                        isDarkMode ? 'text-white placeholder:text-[#9aa0a6]' : 'text-[#1f1f1f] placeholder:text-[#5f6368]'
+                      }`}
+                    />
+                  </div>
+
                   <button
                     type="submit"
                     disabled={!activeDraftText.trim() || isSending}
+                    aria-label="Enviar mensagem"
+                    title="Enviar mensagem"
                     data-testid="chat-send-button"
-                    className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 min-h-[44px] rounded-xl bg-[#00ac47] hover:bg-[#00943d] text-white text-sm font-medium transition-colors cursor-pointer disabled:opacity-45 shrink-0"
+                    className="w-10 h-10 rounded-full bg-[#00ac47] hover:bg-[#00943d] text-white flex items-center justify-center transition-colors cursor-pointer disabled:opacity-45 shrink-0 shadow-sm"
                   >
-                    <Send className="w-4 h-4" aria-hidden="true" />
-                    <span className="hidden sm:inline">Enviar</span>
+                    {isSending ? (
+                      <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <Send className="w-4 h-4" aria-hidden="true" />
+                    )}
                   </button>
                 </div>
               </form>

@@ -1,4 +1,5 @@
 import type { DriveItem, FileVersion, Permission } from './GASBridge';
+import { normalizeAccountId } from './accountsStore';
 
 export type DriveCategory =
   | 'home'
@@ -28,6 +29,46 @@ export interface DriveRemoteQuotaInfo {
   usageBytes: number;
   usageInDriveBytes?: number;
   usageInDriveTrashBytes?: number;
+}
+
+export interface SharedDriveItem {
+  id: string;
+  name: string;
+  accountId: string;
+  accountEmail: string;
+  accountColor?: string;
+  backgroundImageLink?: string;
+}
+
+export interface DriveCommentItem {
+  id: string;
+  authorName: string;
+  authorPhoto?: string;
+  content: string;
+  createdTime: string;
+  resolved?: boolean;
+}
+
+export function getGoogleWorkspaceExportTarget(mimeOrType?: string): {
+  mimeType: string;
+  extension: string;
+  label: string;
+} | null {
+  const val = (mimeOrType || '').toLowerCase();
+  if (val === 'doc' || val === 'application/vnd.google-apps.document') {
+    return { mimeType: 'application/pdf', extension: '.pdf', label: 'PDF' };
+  }
+  if (val === 'sheet' || val === 'application/vnd.google-apps.spreadsheet') {
+    return {
+      mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      extension: '.xlsx',
+      label: 'Excel (.xlsx)',
+    };
+  }
+  if (val === 'slide' || val === 'application/vnd.google-apps.presentation') {
+    return { mimeType: 'application/pdf', extension: '.pdf', label: 'PDF' };
+  }
+  return null;
 }
 
 export interface EnrichedDriveItem extends DriveItem {
@@ -196,6 +237,7 @@ export function filterAndSortDriveItems(
   options: {
     category: DriveCategory;
     currentFolderId: string | null;
+    accountId?: 'all' | string;
     searchQuery?: string;
     typeFilter?: DriveFileTypeFilter;
     ownerFilter?: DriveOwnerFilter;
@@ -207,6 +249,7 @@ export function filterAndSortDriveItems(
   const {
     category,
     currentFolderId,
+    accountId = 'all',
     searchQuery = '',
     typeFilter = 'all',
     ownerFilter = 'all',
@@ -214,6 +257,7 @@ export function filterAndSortDriveItems(
     sortField = 'name',
     sortOrder = 'asc',
   } = options;
+  const normAccount = accountId && accountId !== 'all' ? normalizeAccountId(accountId) : '';
 
   let q = searchQuery.trim().toLowerCase();
   const forcedTypes = new Set<DriveFileTypeFilter>();
@@ -266,6 +310,11 @@ export function filterAndSortDriveItems(
   );
 
   const filtered = items.filter((item) => {
+    if (normAccount) {
+      const itemAcc = normalizeAccountId(item.accountId || item.accountEmail || '');
+      if (itemAcc !== normAccount) return false;
+    }
+
     // Trash & Spam isolation
     if (category === 'trash') {
       if (!item.trashed) return false;

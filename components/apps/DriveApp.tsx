@@ -49,10 +49,24 @@ import {
   ShieldCheck,
   RefreshCw,
   Film,
+  MessageSquare,
+  Send,
+  UserPlus,
 } from 'lucide-react';
 import { GoogleIcons } from '../GoogleIcons';
-import { AppOpenPayload, bridge, ContactItem, DashboardData, FileVersion, TaskItem } from '../../utils/GASBridge';
+import {
+  AppOpenPayload,
+  bridge,
+  ContactItem,
+  DashboardData,
+  FileVersion,
+  TaskItem,
+  type ConnectedAccountRecord,
+  type DriveCommentItem,
+  type SharedDriveItem,
+} from '../../utils/GASBridge';
 import type { DriveStorageQuota } from '../../utils/googleWorkspaceApi';
+import { formatShortAccountTag, normalizeAccountId, pickAccountColor } from '../../utils/accountsStore';
 import { escapeHtml } from '../../utils/sanitize';
 import ContextMenu, { ContextMenuItem } from '../ContextMenu';
 import {
@@ -70,6 +84,7 @@ import {
   buildFolderTreeNodes,
   filterAndSortDriveItems,
   calculateStorageBreakdown,
+  getGoogleWorkspaceExportTarget,
   isDescendantFolder,
   isDriveItemOwnedByMe,
 } from '../../utils/driveLogic';
@@ -149,7 +164,19 @@ export default function DriveApp({
   const [showDetailsDrawer, setShowDetailsDrawer] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1280 : true
   );
-  const [detailsTab, setDetailsTab] = useState<'details' | 'activity'>('details');
+  const [detailsTab, setDetailsTab] = useState<'details' | 'activity' | 'comments'>('details');
+  const [driveAccounts, setDriveAccounts] = useState<ConnectedAccountRecord[]>(() =>
+    bridge.getConnectedAccounts({ capability: 'drive' }),
+  );
+  const [selectedAccountId, setSelectedAccountId] = useState<'all' | string>('all');
+  const [sharedDrives, setSharedDrives] = useState<SharedDriveItem[]>(() => bridge.getSharedDrives());
+  const [quotaByAccount, setQuotaByAccount] = useState<
+    Record<string, DriveStorageQuota & { accountId: string; email: string; color?: string }>
+  >(() => bridge.getDriveStorageQuotaByAccount());
+  const [itemComments, setItemComments] = useState<DriveCommentItem[]>([]);
+  const [loadingComments, setLoadingComments] = useState(false);
+  const [commentDraft, setCommentDraft] = useState('');
+  const [submittingComment, setSubmittingComment] = useState(false);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; items: ContextMenuItem[] } | null>(null);
   const [descriptionDraft, setDescriptionDraft] = useState('');
 
@@ -209,6 +236,8 @@ export default function DriveApp({
       ]);
       setAllItems(items);
       if (quota) setRemoteQuota(quota);
+      setSharedDrives(bridge.getSharedDrives());
+      setQuotaByAccount(bridge.getDriveStorageQuotaByAccount());
     } finally {
       setLoading(false);
     }
@@ -221,6 +250,8 @@ export default function DriveApp({
       const res = await bridge.syncDriveNow();
       setAllItems(res.items);
       if (res.quota) setRemoteQuota(res.quota);
+      setSharedDrives(bridge.getSharedDrives());
+      setQuotaByAccount(bridge.getDriveStorageQuotaByAccount());
       toast(
         res.syncedRemote
           ? `Google Drive atualizado (${res.items.length} itens).`
@@ -288,6 +319,10 @@ export default function DriveApp({
 
   useEffect(() => {
     loadDriveItems();
+    const unsubscribe = bridge.subscribeConnectedAccounts(
+      (nextAccounts) => setDriveAccounts(nextAccounts),
+      { capability: 'drive' },
+    );
     const handleResize = () => {
       if (window.innerWidth < 1280) {
         setShowDetailsDrawer(false);
@@ -298,6 +333,7 @@ export default function DriveApp({
     };
     window.addEventListener('resize', handleResize);
     return () => {
+      unsubscribe();
       window.removeEventListener('resize', handleResize);
       if (undoTimerRef.current) clearTimeout(undoTimerRef.current);
     };
@@ -473,6 +509,41 @@ export default function DriveApp({
     showPickerAuthModal,
   ]);
 
+  const driveAccountPills = useMemo(() => {
+    const byId = new Map<string, { id: string; email: string; color: string; count: number }>();
+    for (const acc of driveAccounts) {
+      const id = normalizeAccountId(acc.id || acc.email);
+      if (!id) continue;
+      byId.set(id, { id, email: acc.email, color: acc.color, count: 0 });
+    }
+    for (const item of allItems) {
+      if (item.trashed || item.spam) continue;
+      const email = (item.accountEmail || item.accountId || '').trim();
+      const id = normalizeAccountId(item.accountId || email);
+      if (!id) continue;
+      const existing = byId.get(id);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        byId.set(id, {
+          id,
+          email: email || id,
+          color: pickAccountColor(email || id, driveAccounts),
+          count: 1,
+        });
+      }
+    }
+    return Array.from(byId.values());
+  }, [driveAccounts, allItems]);
+
+  const resolveDriveAccountColor = (item: Pick<EnrichedDriveItem, 'accountId' | 'accountEmail'>) => {
+    const id = normalizeAccountId(item.accountId || item.accountEmail || '');
+    return (
+      driveAccountPills.find((p) => p.id === id)?.color ||
+      pickAccountColor(item.accountEmail || item.accountId || '', driveAccounts)
+    );
+  };
+
   const breadcrumbs = useMemo(
     () => buildFolderBreadcrumbs(allItems, currentFolderId),
     [allItems, currentFolderId]
@@ -483,6 +554,7 @@ export default function DriveApp({
       filterAndSortDriveItems(allItems, {
         category,
         currentFolderId,
+        accountId: selectedAccountId,
         searchQuery,
         typeFilter,
         ownerFilter,
@@ -490,7 +562,7 @@ export default function DriveApp({
         sortField,
         sortOrder,
       }),
-    [allItems, category, currentFolderId, searchQuery, typeFilter, ownerFilter, modifiedFilter, sortField, sortOrder]
+    [allItems, category, currentFolderId, selectedAccountId, searchQuery, typeFilter, ownerFilter, modifiedFilter, sortField, sortOrder]
   );
 
   const visibleItemsOrdered = useMemo(() => [...folders, ...files], [folders, files]);
@@ -574,7 +646,12 @@ export default function DriveApp({
   const handleCreateFolder = async () => {
     const name = modalInput.trim();
     if (!name) return;
-    await bridge.createDriveFolder(name, currentFolderId, modalFolderColor);
+    await bridge.createDriveFolder(
+      name,
+      currentFolderId,
+      modalFolderColor,
+      selectedAccountId !== 'all' ? selectedAccountId : undefined,
+    );
     setModalMode(null);
     setModalInput('');
     toast(`Pasta "${name}" criada.`);
@@ -589,7 +666,12 @@ export default function DriveApp({
         ? 'Planilha sem título'
         : 'Apresentação sem título';
     const name = modalInput.trim() || defaultTitle;
-    const created = await bridge.createDriveDocument(pendingDocType, name, currentFolderId);
+    const created = await bridge.createDriveDocument(
+      pendingDocType,
+      name,
+      currentFolderId,
+      selectedAccountId !== 'all' ? selectedAccountId : undefined,
+    );
     setModalMode(null);
     setModalInput('');
     await loadDriveItems();
@@ -759,11 +841,32 @@ export default function DriveApp({
       return;
     }
 
+    try {
+      const dl = await bridge.downloadDriveFile(item);
+      if (dl.success && dl.blob) {
+        const url = URL.createObjectURL(dl.blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = dl.filename;
+        a.click();
+        URL.revokeObjectURL(url);
+        const expTarget = getGoogleWorkspaceExportTarget(item.mimeType || item.type);
+        toast(
+          expTarget
+            ? `Exportação (${expTarget.label}) de "${dl.filename}" iniciada.`
+            : `Download de "${dl.filename}" iniciado.`,
+        );
+        return;
+      }
+    } catch {
+      // fallback to local metadata snapshot below
+    }
+
     const stored = await bridge.getFileContent(item.id);
     const hasRealContent = stored.success && Boolean(stored.data);
     const content = hasRealContent
       ? stored.data
-      : `Google Drive — ${item.name}\nTipo: ${TYPE_LABEL_MAP[item.type] || item.type}\nProprietário: ${item.owner}\nDescrição: ${item.description || 'Sem descrição'}\nExportado em: ${new Date().toISOString()}`;
+      : `Google Drive: ${item.name}\nTipo: ${TYPE_LABEL_MAP[item.type] || item.type}\nProprietário: ${item.owner}\nDescrição: ${item.description || 'Sem descrição'}\nExportado em: ${new Date().toISOString()}`;
     const isHtml = hasRealContent && /<[a-z][\s\S]*>/i.test(content);
     const mime = isHtml ? 'text/html;charset=utf-8' : 'text/plain;charset=utf-8';
     const ext = isHtml ? '.html' : '.txt';
@@ -775,6 +878,42 @@ export default function DriveApp({
     a.click();
     URL.revokeObjectURL(url);
     toast(`Download de "${item.name}" iniciado.`);
+  };
+
+  const handleLoadCommentsForItem = async (item: EnrichedDriveItem | null) => {
+    if (!item || item.type === 'folder') {
+      setItemComments([]);
+      return;
+    }
+    setLoadingComments(true);
+    try {
+      const list = await bridge.getDriveComments(item.id, item.accountId);
+      setItemComments(list);
+    } finally {
+      setLoadingComments(false);
+    }
+  };
+
+  const handleAddCommentForSelected = async (targetItem: EnrichedDriveItem) => {
+    const clean = commentDraft.trim();
+    if (!clean || submittingComment) return;
+    setSubmittingComment(true);
+    try {
+      const created = await bridge.addDriveComment(targetItem.id, clean, targetItem.accountId);
+      const commentRecord: DriveCommentItem = created || {
+        id: `local_cmt_${Date.now()}`,
+        authorName: data?.user?.name || 'Você',
+        content: clean,
+        createdTime: new Date().toISOString(),
+      };
+      setItemComments((prev) => [...prev, commentRecord]);
+      setCommentDraft('');
+      toast('Comentário adicionado.');
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Não foi possível enviar o comentário.');
+    } finally {
+      setSubmittingComment(false);
+    }
   };
 
   const MAX_DRIVE_UPLOAD_BYTES = 10 * 1024 * 1024;
@@ -798,7 +937,13 @@ export default function DriveApp({
         try {
           const resultStr = (ev.target?.result as string) || '';
           const base64 = resultStr.includes(',') ? resultStr.split(',')[1] : '';
-          await bridge.uploadFileToDrive(base64, safeFileName, file.type, currentFolderId);
+          await bridge.uploadFileToDrive(
+            base64,
+            safeFileName,
+            file.type,
+            currentFolderId,
+            selectedAccountId !== 'all' ? selectedAccountId : undefined,
+          );
           setUploadStatus({ state: 'success', fileName: safeFileName, progress: 100 });
           toast(`Upload concluído: "${safeFileName}"`);
           await loadDriveItems();
@@ -1122,9 +1267,9 @@ export default function DriveApp({
           <button
             data-testid="drive-new-btn"
             onClick={() => setShowNewMenu((v) => !v)}
-            className="w-full flex items-center justify-center gap-2.5 py-2.5 px-4 rounded-2xl bg-[#1A73E8] hover:bg-[#1557B0] text-white font-medium text-sm shadow-md transition-all min-h-[40px]"
+            className="w-full flex items-center justify-center gap-2 py-2.5 px-4 rounded-full bg-[#1A73E8] hover:bg-[#1557B0] text-white font-semibold text-xs shadow-sm transition-all min-h-[38px]"
           >
-            <Plus size={18} />
+            <Plus size={16} />
             <span>Novo</span>
           </button>
 
@@ -1300,6 +1445,41 @@ export default function DriveApp({
             );
           })}
         </nav>
+
+        {sharedDrives.length > 0 && (
+          <div className={`pt-3 border-t ${borderSubtle} space-y-1.5`}>
+            <div className={`px-2 text-[11px] font-semibold ${textMuted}`}>Drives compartilhados</div>
+            {sharedDrives
+              .filter(
+                (sd) =>
+                  selectedAccountId === 'all' ||
+                  normalizeAccountId(sd.accountId) === normalizeAccountId(selectedAccountId),
+              )
+              .map((sd) => (
+                <button
+                  key={sd.id}
+                  type="button"
+                  onClick={() => {
+                    setCategory('my-drive');
+                    setCurrentFolderId(sd.id);
+                    setSelectedAccountId(normalizeAccountId(sd.accountId) || 'all');
+                    setSelectedIds([]);
+                    setShowMobileSidebar(false);
+                  }}
+                  className={`w-full flex items-center justify-between gap-2 px-3 py-1.5 rounded-full text-xs transition-colors ${
+                    currentFolderId === sd.id
+                      ? 'bg-[#1A73E8]/15 text-[#1A73E8] font-semibold'
+                      : `${textMuted} ${hoverItem}`
+                  }`}
+                >
+                  <span className="flex items-center gap-2 min-w-0 truncate">
+                    <HardDrive size={13} className="shrink-0" style={{ color: sd.accountColor || '#1A73E8' }} />
+                    <span className="truncate">{sd.name}</span>
+                  </span>
+                </button>
+              ))}
+          </div>
+        )}
       </div>
 
       {/* Storage Meter Widget */}
@@ -1408,17 +1588,17 @@ export default function DriveApp({
 
         {/* Search Input with Operator Support */}
         <div
-          className={`order-3 sm:order-none w-full sm:w-auto sm:flex-1 sm:max-w-xl flex items-center gap-2 px-3 py-2 rounded-2xl border ${borderSubtle} ${
+          className={`order-3 sm:order-none w-full sm:w-auto sm:flex-1 sm:max-w-xl flex items-center gap-2 px-3.5 h-9 rounded-full border ${borderSubtle} ${
             isDarkMode ? 'bg-white/5' : 'bg-white shadow-xs'
           }`}
         >
-          <Search size={15} className={`${textMuted} shrink-0`} />
+          <Search size={14} className={`${textMuted} shrink-0`} />
           <input
             data-testid="drive-search-input"
             type="text"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Pesquisar no Drive (type:pdf, is:starred, is:shared, is:offline)..."
+            placeholder="Buscar no Drive (type:pdf, is:starred, is:shared, is:offline)..."
             className="bg-transparent text-xs outline-none w-full placeholder:text-gray-400 min-w-0"
           />
           {searchQuery && (
@@ -1427,7 +1607,7 @@ export default function DriveApp({
               className="opacity-60 hover:opacity-100 p-0.5"
               aria-label="Limpar pesquisa"
             >
-              <X size={14} />
+              <X size={13} />
             </button>
           )}
         </div>
@@ -1439,7 +1619,7 @@ export default function DriveApp({
             data-testid="drive-google-picker-btn"
             onClick={handleOpenGooglePicker}
             disabled={openingPicker}
-            className={`px-2.5 sm:px-3 py-1.5 rounded-xl border ${borderSubtle} ${hoverItem} transition-colors min-h-[34px] flex items-center gap-1.5 text-xs font-medium disabled:opacity-60`}
+            className={`px-3 h-9 rounded-full border ${borderSubtle} ${hoverItem} transition-colors flex items-center gap-1.5 text-xs font-medium disabled:opacity-60`}
             aria-label="Selecionar arquivos com Google Picker"
             title="Abrir seletor oficial do Google Drive (Google Picker)"
           >
@@ -1455,35 +1635,35 @@ export default function DriveApp({
             data-testid="drive-refresh-btn"
             onClick={handleRefreshDrive}
             disabled={syncing}
-            className={`p-2 rounded-xl border ${borderSubtle} ${hoverItem} transition-colors min-h-[34px] min-w-[34px] flex items-center justify-center disabled:opacity-60`}
+            className={`w-9 h-9 rounded-full border ${borderSubtle} ${hoverItem} transition-colors flex items-center justify-center disabled:opacity-60`}
             aria-label="Atualizar Google Drive"
             title="Atualizar Google Drive"
           >
             <RefreshCw size={15} className={syncing ? 'animate-spin text-[#1A73E8]' : ''} />
           </button>
 
-          <div className={`flex items-center p-0.5 sm:p-1 rounded-xl border ${borderSubtle}`}>
+          <div className={`flex items-center p-1 rounded-full border ${borderSubtle}`}>
             <button
               data-testid="drive-layout-list"
               onClick={() => setViewLayout('list')}
-              className={`p-1.5 rounded-lg transition-colors min-h-[28px] min-w-[28px] flex items-center justify-center ${
+              className={`w-7 h-7 rounded-full transition-colors flex items-center justify-center ${
                 viewLayout === 'list' ? 'bg-[#1A73E8] text-white' : textMuted
               }`}
               aria-label="Layout de lista"
               title="Layout de lista (Atalho: V)"
             >
-              <List size={15} />
+              <List size={14} />
             </button>
             <button
               data-testid="drive-layout-grid"
               onClick={() => setViewLayout('grid')}
-              className={`p-1.5 rounded-lg transition-colors min-h-[28px] min-w-[28px] flex items-center justify-center ${
+              className={`w-7 h-7 rounded-full transition-colors flex items-center justify-center ${
                 viewLayout === 'grid' ? 'bg-[#1A73E8] text-white' : textMuted
               }`}
               aria-label="Layout de grade"
               title="Layout de grade (Atalho: V)"
             >
-              <LayoutGrid size={15} />
+              <LayoutGrid size={14} />
             </button>
           </div>
 
@@ -1496,32 +1676,32 @@ export default function DriveApp({
                 return next;
               })
             }
-            className={`p-2 rounded-xl border ${borderSubtle} transition-colors min-h-[34px] min-w-[34px] flex items-center justify-center ${
+            className={`w-9 h-9 rounded-full border ${borderSubtle} transition-colors flex items-center justify-center ${
               showDetailsDrawer ? 'bg-blue-500/15 text-blue-400 border-blue-500/40' : hoverItem
             }`}
             aria-label="Ver detalhes e atividade"
             title="Ver detalhes e atividade (Atalho: I)"
           >
-            <Info size={16} />
+            <Info size={15} />
           </button>
 
           <button
             data-testid="drive-shortcuts-btn"
             onClick={() => setShowShortcutsModal(true)}
-            className={`hidden sm:flex p-2 rounded-xl border ${borderSubtle} ${hoverItem} transition-colors min-h-[34px] min-w-[34px] items-center justify-center`}
+            className={`hidden sm:flex w-9 h-9 rounded-full border ${borderSubtle} ${hoverItem} transition-colors items-center justify-center`}
             aria-label="Atalhos de teclado"
             title="Atalhos de teclado (?)"
           >
-            <HelpCircle size={16} />
+            <HelpCircle size={15} />
           </button>
 
           <button
             onClick={onClose}
-            className={`p-2 rounded-xl border ${borderSubtle} hover:bg-red-500/20 hover:text-red-400 transition-colors min-h-[34px] min-w-[34px] flex items-center justify-center`}
+            className={`w-9 h-9 rounded-full border ${borderSubtle} hover:bg-red-500/20 hover:text-red-400 transition-colors flex items-center justify-center`}
             aria-label="Fechar Google Drive"
             title="Fechar Google Drive"
           >
-            <X size={16} />
+            <X size={15} />
           </button>
         </div>
       </header>
@@ -1578,6 +1758,72 @@ export default function DriveApp({
             }
           }}
         >
+          {/* Multi-Account Unification Bar */}
+          <div
+            data-testid="drive-account-pills"
+            className={`px-3 sm:px-5 py-2 border-b ${borderSubtle} flex items-center gap-1.5 flex-wrap text-xs shrink-0`}
+          >
+            <button
+              type="button"
+              data-testid="drive-account-pill-all"
+              onClick={() => {
+                setSelectedAccountId('all');
+                setSelectedIds([]);
+              }}
+              className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-semibold border transition-colors ${
+                selectedAccountId === 'all'
+                  ? isDarkMode
+                    ? 'bg-blue-500/20 border-blue-400/50 text-blue-300'
+                    : 'bg-[#E8F0FE] border-[#1A73E8]/35 text-[#174EA6]'
+                  : `${borderSubtle} ${textMuted} ${hoverItem}`
+              }`}
+            >
+              <Users size={12} />
+              <span>Todas as contas</span>
+            </button>
+
+            {driveAccountPills.map((acc) => {
+              const active = selectedAccountId === acc.id;
+              return (
+                <button
+                  key={acc.id}
+                  type="button"
+                  data-testid={`drive-account-pill-${acc.id}`}
+                  onClick={() => {
+                    setSelectedAccountId(active ? 'all' : acc.id);
+                    setSelectedIds([]);
+                  }}
+                  title={`Filtrar Drive de ${acc.email}`}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-medium border transition-colors ${
+                    active
+                      ? isDarkMode
+                        ? 'bg-white/15 border-white/35 text-white'
+                        : 'bg-gray-900 border-gray-900 text-white'
+                      : `${borderSubtle} ${hoverItem}`
+                  }`}
+                >
+                  <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: acc.color }} />
+                  <span className="truncate max-w-[140px]">{formatShortAccountTag(acc.email)}</span>
+                  {acc.count > 0 && (
+                    <span className="text-[10px] opacity-70 tabular-nums">{acc.count}</span>
+                  )}
+                </button>
+              );
+            })}
+
+            <button
+              type="button"
+              onClick={async () => {
+                await bridge.addGoogleAccount();
+                await handleRefreshDrive();
+              }}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium border border-dashed ${borderSubtle} text-[#1A73E8] hover:bg-blue-500/10 transition-colors`}
+            >
+              <UserPlus size={11} />
+              <span>Conta</span>
+            </button>
+          </div>
+
           {/* SUB-HEADER: Breadcrumbs + Filter Chips + Contextual Action Bar */}
           <div className={`px-3 sm:px-5 py-3 border-b ${borderSubtle} flex flex-wrap items-center justify-between gap-2.5 shrink-0`}>
             {/* Breadcrumb Trail or Category Title */}
@@ -1971,6 +2217,39 @@ export default function DriveApp({
                   </span>
                 </div>
               </div>
+              {Object.keys(quotaByAccount).length > 1 && (
+                <div className={`pt-3 border-t ${borderSubtle} grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2`}>
+                  {Object.values(quotaByAccount).map((qItem) => {
+                    const pct = formatStoragePercent(qItem.usageBytes, qItem.limitBytes);
+                    return (
+                      <div
+                        key={qItem.accountId}
+                        className={`p-2.5 rounded-xl border ${borderSubtle} space-y-1.5 text-xs`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-1.5 font-medium truncate">
+                            <span
+                              className="w-2 h-2 rounded-full shrink-0"
+                              style={{ backgroundColor: qItem.color || '#1A73E8' }}
+                            />
+                            <span className="truncate">{qItem.email}</span>
+                          </span>
+                          <span className={`text-[11px] font-mono ${textMuted}`}>{pct.label}</span>
+                        </div>
+                        <div className={`w-full h-1.5 rounded-full overflow-hidden ${isDarkMode ? 'bg-white/10' : 'bg-black/10'}`}>
+                          <div
+                            className="h-full rounded-full"
+                            style={{ width: `${pct.barWidthPercent}%`, backgroundColor: qItem.color || '#1A73E8' }}
+                          />
+                        </div>
+                        <div className={`text-[10px] ${textMuted}`}>
+                          {formatBytes(qItem.usageBytes)} de {formatBytes(qItem.limitBytes)}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
 
@@ -2000,7 +2279,7 @@ export default function DriveApp({
               <div className="space-y-6">
                 {folders.length > 0 && (
                   <section>
-                    <h4 className={`text-xs font-semibold uppercase tracking-wider mb-3 ${textMuted}`}>
+                    <h4 className={`text-xs font-semibold mb-3 ${textMuted}`}>
                       Pastas ({folders.length})
                     </h4>
                     <div className={`grid grid-cols-1 sm:grid-cols-2 ${showDetailsDrawer ? 'xl:grid-cols-3' : 'lg:grid-cols-3 xl:grid-cols-4'} gap-3`}>
@@ -2051,7 +2330,22 @@ export default function DriveApp({
                               </div>
                               <div className="min-w-0">
                                 <div className="text-xs font-semibold truncate">{fld.name}</div>
-                                <div className={`text-[10px] ${textMuted} truncate`}>{fld.date}</div>
+                                <div className="flex items-center gap-1.5 mt-0.5">
+                                  {(fld.accountEmail || fld.accountId) && (
+                                    <span
+                                      className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded-full text-[9px] font-medium border ${borderSubtle}`}
+                                    >
+                                      <span
+                                        className="w-1.5 h-1.5 rounded-full shrink-0"
+                                        style={{ backgroundColor: resolveDriveAccountColor(fld) }}
+                                      />
+                                      <span className="truncate max-w-[90px]">
+                                        {formatShortAccountTag(fld.accountEmail || fld.accountId || '')}
+                                      </span>
+                                    </span>
+                                  )}
+                                  <span className={`text-[10px] ${textMuted} truncate`}>{fld.date}</span>
+                                </div>
                               </div>
                             </div>
                             <div className="flex items-center gap-1 shrink-0">
@@ -2075,7 +2369,7 @@ export default function DriveApp({
 
                 {files.length > 0 && (
                   <section>
-                    <h4 className={`text-xs font-semibold uppercase tracking-wider mb-3 ${textMuted}`}>
+                    <h4 className={`text-xs font-semibold mb-3 ${textMuted}`}>
                       Arquivos ({files.length})
                     </h4>
                     <div className={`grid grid-cols-1 sm:grid-cols-2 ${showDetailsDrawer ? 'xl:grid-cols-3' : 'lg:grid-cols-3 xl:grid-cols-4'} gap-4`}>
@@ -2169,8 +2463,24 @@ export default function DriveApp({
                                 {renderItemIcon(file, 'w-4 h-4 shrink-0')}
                                 <div className="min-w-0">
                                   <div className="text-xs font-semibold truncate">{file.name}</div>
-                                  <div className={`text-[10px] ${textMuted} truncate`}>
-                                    {file.accountEmail || (file.owner === 'eu' ? 'Meu Drive' : file.owner)} · {file.size || file.date}
+                                  <div className="flex items-center gap-1.5 mt-0.5 min-w-0">
+                                    {(file.accountEmail || file.accountId) && (
+                                      <span
+                                        title={file.accountEmail || file.accountId}
+                                        className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded-full text-[9px] font-medium border shrink-0 ${borderSubtle}`}
+                                      >
+                                        <span
+                                          className="w-1.5 h-1.5 rounded-full shrink-0"
+                                          style={{ backgroundColor: resolveDriveAccountColor(file) }}
+                                        />
+                                        <span className="truncate max-w-[90px]">
+                                          {formatShortAccountTag(file.accountEmail || file.accountId || '')}
+                                        </span>
+                                      </span>
+                                    )}
+                                    <span className={`text-[10px] ${textMuted} truncate`}>
+                                      {file.size || file.date}
+                                    </span>
                                   </div>
                                 </div>
                               </div>
@@ -2202,7 +2512,7 @@ export default function DriveApp({
               <div className={`rounded-2xl border ${cardSurface} overflow-x-auto`}>
                 <table className="w-full text-left text-xs border-collapse">
                   <thead>
-                    <tr className={`border-b ${borderSubtle} ${textMuted} text-[11px] uppercase`}>
+                    <tr className={`border-b ${borderSubtle} ${textMuted} text-[11px]`}>
                       <th className="py-3 pl-3 pr-1 w-8">
                         <input
                           type="checkbox"
@@ -2224,19 +2534,19 @@ export default function DriveApp({
                         <button
                           type="button"
                           onClick={() => handleHeaderSortClick('name')}
-                          className="inline-flex items-center gap-1 hover:text-[#1A73E8] uppercase"
+                          className="inline-flex items-center gap-1 hover:text-[#1A73E8]"
                         >
                           Nome
                           {sortField === 'name' &&
                             (sortOrder === 'asc' ? <ArrowUp size={11} /> : <ArrowDown size={11} />)}
                         </button>
                       </th>
-                      <th className="hidden md:table-cell py-3 px-3 font-semibold">Proprietário</th>
+                      <th className="hidden md:table-cell py-3 px-3 font-semibold">Conta / Proprietário</th>
                       <th className="hidden sm:table-cell py-3 px-3 font-semibold">
                         <button
                           type="button"
                           onClick={() => handleHeaderSortClick('date')}
-                          className="inline-flex items-center gap-1 hover:text-[#1A73E8] uppercase"
+                          className="inline-flex items-center gap-1 hover:text-[#1A73E8]"
                         >
                           Última modificação
                           {sortField === 'date' &&
@@ -2247,7 +2557,7 @@ export default function DriveApp({
                         <button
                           type="button"
                           onClick={() => handleHeaderSortClick('size')}
-                          className="inline-flex items-center gap-1 hover:text-[#1A73E8] uppercase"
+                          className="inline-flex items-center gap-1 hover:text-[#1A73E8]"
                         >
                           Tamanho
                           {sortField === 'size' &&
@@ -2297,7 +2607,21 @@ export default function DriveApp({
                             </div>
                           </td>
                           <td className={`hidden md:table-cell py-2.5 px-3 ${textMuted}`}>
-                            {item.accountEmail || (isDriveItemOwnedByMe(item) ? 'eu' : item.owner)}
+                            {item.accountEmail || item.accountId ? (
+                              <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border border-current/15 text-[11px]">
+                                <span
+                                  className="w-2 h-2 rounded-full shrink-0"
+                                  style={{ backgroundColor: resolveDriveAccountColor(item) }}
+                                />
+                                <span className="truncate max-w-[140px]">
+                                  {formatShortAccountTag(item.accountEmail || item.accountId || '')}
+                                </span>
+                              </span>
+                            ) : isDriveItemOwnedByMe(item) ? (
+                              'eu'
+                            ) : (
+                              item.owner
+                            )}
                           </td>
                           <td className={`hidden sm:table-cell py-2.5 px-3 ${textMuted}`}>{item.date}</td>
                           <td className={`hidden lg:table-cell py-2.5 px-3 font-mono ${textMuted}`}>
@@ -2382,6 +2706,20 @@ export default function DriveApp({
                   >
                     Atividade
                   </button>
+                  <button
+                    data-testid="drive-drawer-comments-tab"
+                    onClick={() => {
+                      setDetailsTab('comments');
+                      void handleLoadCommentsForItem(selectedItem);
+                    }}
+                    className={`pb-2.5 border-b-2 transition-colors ${
+                      detailsTab === 'comments'
+                        ? 'border-[#1A73E8] text-[#1A73E8]'
+                        : `border-transparent ${textMuted}`
+                    }`}
+                  >
+                    Comentários
+                  </button>
                 </div>
                 <button
                   onClick={() => setShowDetailsDrawer(false)}
@@ -2435,7 +2773,7 @@ export default function DriveApp({
                     {/* Who has access */}
                     <div className="space-y-2">
                       <div className="flex items-center justify-between">
-                        <span className={`font-semibold uppercase tracking-wider text-[10px] ${textMuted}`}>
+                        <span className={`font-semibold text-[11px] ${textMuted}`}>
                           Quem tem acesso
                         </span>
                         <button
@@ -2504,7 +2842,7 @@ export default function DriveApp({
                       <div className="flex items-center justify-between">
                         <label
                           htmlFor="drive-description-input"
-                          className={`block text-[10px] font-semibold uppercase tracking-wider ${textMuted}`}
+                          className={`block text-[11px] font-semibold ${textMuted}`}
                         >
                           Descrição
                         </label>
@@ -2530,6 +2868,80 @@ export default function DriveApp({
                       />
                     </div>
                   </>
+                ) : detailsTab === 'comments' ? (
+                  /* COMMENTS TAB */
+                  <div className="space-y-3">
+                    {selectedItem.type === 'folder' ? (
+                      <p className={textMuted}>Comentários estão disponíveis para documentos e arquivos.</p>
+                    ) : (
+                      <>
+                        <div className="flex items-center justify-between">
+                          <span className={`font-semibold text-[11px] ${textMuted}`}>
+                            Comentários do arquivo
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void handleLoadCommentsForItem(selectedItem)}
+                            className="text-[11px] text-[#1A73E8] hover:underline"
+                          >
+                            Atualizar
+                          </button>
+                        </div>
+
+                        {loadingComments ? (
+                          <div className="py-4 flex justify-center">
+                            <Loader2 size={16} className="animate-spin text-[#1A73E8]" />
+                          </div>
+                        ) : itemComments.length === 0 ? (
+                          <p className={`${textMuted} py-2`}>Nenhum comentário registrado neste arquivo.</p>
+                        ) : (
+                          <div className="space-y-2 max-h-64 overflow-y-auto custom-scrollbar">
+                            {itemComments.map((cmt) => (
+                              <div key={cmt.id} className={`p-2.5 rounded-xl border ${borderSubtle} space-y-1`}>
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-semibold truncate flex items-center gap-1.5">
+                                    <MessageSquare size={11} className="text-[#1A73E8] shrink-0" />
+                                    {cmt.authorName}
+                                  </span>
+                                  {cmt.resolved && (
+                                    <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-emerald-500/15 text-emerald-500">
+                                      Resolvido
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="leading-relaxed">{cmt.content}</p>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        <div className="flex items-center gap-1.5 pt-2">
+                          <input
+                            type="text"
+                            value={commentDraft}
+                            onChange={(e) => setCommentDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                void handleAddCommentForSelected(selectedItem);
+                              }
+                            }}
+                            placeholder="Adicionar comentário..."
+                            className={`flex-1 px-3 py-1.5 rounded-full border ${borderSubtle} bg-transparent text-xs outline-none focus:border-[#1A73E8]`}
+                          />
+                          <button
+                            type="button"
+                            disabled={!commentDraft.trim() || submittingComment}
+                            onClick={() => void handleAddCommentForSelected(selectedItem)}
+                            aria-label="Enviar comentário"
+                            className="w-8 h-8 rounded-full bg-[#1A73E8] hover:bg-[#1557B0] text-white flex items-center justify-center shrink-0 disabled:opacity-45"
+                          >
+                            {submittingComment ? <Loader2 size={12} className="animate-spin" /> : <Send size={12} />}
+                          </button>
+                        </div>
+                      </>
+                    )}
+                  </div>
                 ) : (
                   /* ACTIVITY TAB */
                   <div className="space-y-3">
@@ -2771,7 +3183,7 @@ export default function DriveApp({
             {/* People with access */}
             <div className="space-y-2">
               <div className="flex items-center justify-between">
-                <span className={`font-semibold uppercase tracking-wider text-[10px] ${textMuted}`}>
+                <span className={`font-semibold text-[11px] ${textMuted}`}>
                   Pessoas com acesso
                 </span>
                 {loadingPermissions && <Loader2 size={12} className="animate-spin text-[#1A73E8]" />}
@@ -3220,7 +3632,7 @@ export default function DriveApp({
 
             {allItems.filter((i) => !i.trashed && i.type !== 'folder').length > 0 && (
               <div className={`rounded-2xl border ${borderSubtle} p-3 space-y-2`}>
-                <p className={`text-[11px] font-semibold uppercase tracking-wide ${textMuted}`}>
+                <p className={`text-[11px] font-semibold ${textMuted}`}>
                   Ou selecionar um arquivo já disponível aqui
                 </p>
                 <div className="max-h-44 overflow-y-auto space-y-1 pr-1 custom-scrollbar">

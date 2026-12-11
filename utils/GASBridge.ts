@@ -42,6 +42,7 @@ import {
   batchModifyGmailMessagesRemote,
   copyDriveFileRemote,
   createCalendarEventRemote,
+  createDriveCommentRemote,
   createDriveFileRemote,
   createDrivePermissionRemote,
   createGmailFilterRemote,
@@ -57,17 +58,22 @@ import {
   deleteGmailLabelRemote,
   deleteTaskListRemote,
   deleteTaskRemote,
+  downloadDriveFileBlobRemote,
   emptyDriveTrashRemote,
+  endActiveMeetConferenceRemote,
   extractMatrixFromSheetCells,
   fetchCalendarEventsRemote,
   fetchCalendarListRemote,
   fetchChatMembersRemote,
+  fetchChatSpaceMessagesPageRemote,
   fetchChatSpaceMessagesRemote,
   fetchChatSpacesRemote,
+  fetchDriveCommentsRemote,
   fetchDriveFilesRemote,
   fetchDrivePermissionsRemote,
   fetchDriveRevisionsRemote,
   fetchDriveStorageQuotaRemote,
+  fetchSharedDrivesRemote,
   fetchGmailAttachmentRemote,
   fetchGmailFiltersRemote,
   fetchGmailFolderMessagesPagedRemote,
@@ -121,6 +127,7 @@ import {
   updateGmailSendAsSignatureRemote,
   updateGmailVacationRemote,
   updateGoogleDocRichRemote,
+  updateGoogleMeetSpaceConfigRemote,
   updateGoogleSheetValuesRemote,
   updateGoogleSlidesRemote,
   updateGoogleSpreadsheetMultiTabRemote,
@@ -133,6 +140,7 @@ import {
   type DriveStorageQuota,
   type GmailInboxFetchDiagnostics,
   type GmailVacationSettings,
+  type MeetSpaceConfigInput,
   type SheetTabSyncPayload,
 } from './googleWorkspaceApi';
 import {
@@ -172,8 +180,11 @@ import {
 import {
   createDemoDriveBundle,
   deduplicateDriveItems,
+  getGoogleWorkspaceExportTarget,
   isDescendantFolder,
+  type DriveCommentItem,
   type EnrichedDriveItem,
+  type SharedDriveItem,
 } from './driveLogic';
 import {
   buildCrossAccountHoldEvents,
@@ -197,6 +208,7 @@ import {
   type ChatAccountDiagnostics,
   type ChatMessage as GoogleChatMessage,
   type ChatSpace,
+  type ChatSpaceMember,
   type ChatSyncMeta,
 } from './chatLogic';
 import {
@@ -211,14 +223,17 @@ export type {
   AccountProviderId,
   ChatAccountDiagnostics,
   ChatSpace,
+  ChatSpaceMember,
   ChatSyncMeta,
   ConnectedAccountRecord,
+  DriveCommentItem,
   EmailItem,
   EmailThreadMessage,
   GmailRemoteFolderCounts,
   GoogleAccountRecord,
   GoogleChatMessage,
   MailLabel,
+  SharedDriveItem,
 };
 
 export interface GmailSyncMeta {
@@ -788,6 +803,7 @@ class GASBridge {
   private gmailSyncInFlight: Promise<GmailSyncResult> | null = null;
   private gmailSyncInFlightForceFull = false;
   private chatAccountDiagnostics = new Map<string, ChatAccountDiagnostics>();
+  private chatNextPageTokens = new Map<string, string | undefined>();
   private hydrateInFlight: Promise<DashboardData> | null = null;
   private lastHydratedAt = 0;
   private lastHydratedUid = '';
@@ -1369,6 +1385,7 @@ class GASBridge {
     this.mfaSecretInMemory = '';
     this.gmailAccountStates.clear();
     this.chatAccountDiagnostics.clear();
+    this.chatNextPageTokens.clear();
     this.gmailSyncInFlight = null;
     this.hydrateInFlight = null;
     this.lastHydratedAt = 0;
@@ -1548,17 +1565,72 @@ class GASBridge {
     }
   }
 
-  async createRealMeetSpace(): Promise<{ meetingUri: string; meetingCode: string } | null> {
-    const token = getWorkspaceAccessToken();
-    if (!token) return null;
+  async createRealMeetSpace(options?: {
+    accountId?: string;
+    accessType?: 'OPEN' | 'TRUSTED' | 'RESTRICTED';
+    entryPointAccess?: 'ALL' | 'CREATOR_APP_ONLY';
+  }): Promise<{
+    spaceName: string;
+    meetingUri: string;
+    meetingCode: string;
+    accountId?: string;
+    accountEmail?: string;
+  } | null> {
+    const requestedAcc = options?.accountId ? normalizeAccountId(options.accountId) : '';
+    const resolved = requestedAcc
+      ? this.resolveDriveTokenForItem(null, requestedAcc)
+      : (() => {
+          const fallbackToken = getWorkspaceAccessToken();
+          return { token: fallbackToken, accountId: getDefaultGoogleAccountId() || '', accountEmail: '' };
+        })();
+    if (!resolved.token) return null;
+    const hostLabel = resolved.accountEmail ? ` pela conta ${resolved.accountEmail}` : '';
     const ok = await confirmWorkspaceAction({
       title: 'Criar sala real no Google Meet?',
-      description: 'Uma nova sala de videoconferência será criada diretamente na sua conta Google Meet.',
+      description: `Uma nova sala de videoconferência será criada diretamente no Google Meet${hostLabel}.`,
       confirmLabel: 'Criar sala no Meet',
     });
     if (!ok) return null;
-    const space = await createGoogleMeetSpaceRemote(token);
-    return { meetingUri: space.meetingUri, meetingCode: space.meetingCode };
+    const config: MeetSpaceConfigInput | undefined =
+      options?.accessType || options?.entryPointAccess
+        ? {
+            ...(options?.accessType ? { accessType: options.accessType } : {}),
+            ...(options?.entryPointAccess ? { entryPointAccess: options.entryPointAccess } : {}),
+          }
+        : undefined;
+    const space = await createGoogleMeetSpaceRemote(resolved.token, config);
+    return {
+      spaceName: space.name,
+      meetingUri: space.meetingUri,
+      meetingCode: space.meetingCode,
+      accountId: resolved.accountId || undefined,
+      accountEmail: resolved.accountEmail || undefined,
+    };
+  }
+
+  async updateRealMeetSpaceConfig(
+    spaceName: string,
+    config: MeetSpaceConfigInput,
+    accountId?: string,
+  ): Promise<boolean> {
+    const resolved = this.resolveDriveTokenForItem(null, accountId);
+    if (!resolved.token || !spaceName) return false;
+    await updateGoogleMeetSpaceConfigRemote(resolved.token, spaceName, config);
+    return true;
+  }
+
+  async endRealMeetConference(spaceName: string, accountId?: string): Promise<boolean> {
+    const resolved = this.resolveDriveTokenForItem(null, accountId);
+    if (!resolved.token || !spaceName) return false;
+    const ok = await confirmWorkspaceAction({
+      title: 'Encerrar videoconferência ativa para todos?',
+      description: 'Todos os participantes conectados nesta sala do Google Meet serão desconectados.',
+      confirmLabel: 'Encerrar sala',
+      danger: true,
+    });
+    if (!ok) return false;
+    await endActiveMeetConferenceRemote(resolved.token, spaceName);
+    return true;
   }
 
   private getGasRunner(): GasScriptRunner | null {
@@ -2278,8 +2350,9 @@ class GASBridge {
     const accounts = this.getConnectedAccounts({ capability: 'chat' });
     const rec = accounts.find((a) => a.id === parsed.accountId);
     try {
-      const remoteMsgs = await fetchChatSpaceMessagesRemote(token, parsed.spaceName, 30);
-      const normalized = remoteMsgs.map((m) =>
+      const page = await fetchChatSpaceMessagesPageRemote(token, parsed.spaceName, 30);
+      this.chatNextPageTokens.set(spaceId, page.nextPageToken);
+      const normalized = page.messages.map((m) =>
         normalizeGoogleChatMessage(m, spaceId, parsed.spaceName, {
           accountId: parsed.accountId,
           accountEmail: rec?.email || parsed.accountId,
@@ -2293,6 +2366,58 @@ class GASBridge {
       return merged;
     } catch {
       return local;
+    }
+  }
+
+  hasOlderChatMessages(spaceId: string): boolean {
+    return Boolean(this.chatNextPageTokens.get(spaceId));
+  }
+
+  async loadOlderChatMessages(
+    spaceId: string,
+  ): Promise<{ messages: GoogleChatMessage[]; hasMore: boolean }> {
+    const map = this.getStoredChatMessagesMap();
+    const local = map[spaceId] || [];
+    const pageToken = this.chatNextPageTokens.get(spaceId);
+    const parsed = parseNamespacedChatSpaceId(spaceId);
+    const token = parsed.accountId ? getWorkspaceAccessToken(parsed.accountId) : null;
+    if (!pageToken || !token || !parsed.spaceName) {
+      return { messages: local, hasMore: false };
+    }
+    const accounts = this.getConnectedAccounts({ capability: 'chat' });
+    const rec = accounts.find((a) => a.id === parsed.accountId);
+    const page = await fetchChatSpaceMessagesPageRemote(token, parsed.spaceName, 30, pageToken);
+    this.chatNextPageTokens.set(spaceId, page.nextPageToken);
+    const normalized = page.messages.map((m) =>
+      normalizeGoogleChatMessage(m, spaceId, parsed.spaceName, {
+        accountId: parsed.accountId,
+        accountEmail: rec?.email || parsed.accountId,
+        accountColor: rec?.color || '#2563EB',
+        currentUserName: rec?.name,
+      }),
+    );
+    const merged = mergeChatMessages(local, normalized);
+    map[spaceId] = merged;
+    this.writeStoreLocalOnly('workspace_chat_messages_v1', map);
+    return { messages: merged, hasMore: Boolean(page.nextPageToken) };
+  }
+
+  async getChatSpaceMembers(spaceId: string): Promise<ChatSpaceMember[]> {
+    const parsed = parseNamespacedChatSpaceId(spaceId);
+    const token = parsed.accountId ? getWorkspaceAccessToken(parsed.accountId) : null;
+    if (!token || !parsed.spaceName || parsed.spaceName.includes('demo_')) {
+      return [];
+    }
+    try {
+      const remote = await fetchChatMembersRemote(token, parsed.spaceName, 50);
+      return remote.map((m, idx) => ({
+        id: m.member?.name || m.name || `member_${idx}`,
+        displayName: m.member?.displayName?.trim() || 'Participante Workspace',
+        type: m.member?.type,
+        role: m.role,
+      }));
+    } catch {
+      return [];
     }
   }
 
@@ -2440,6 +2565,7 @@ class GASBridge {
   async sendChatMessage(
     spaceId: string,
     text: string,
+    options?: { threadName?: string },
   ): Promise<{ success: boolean; message?: GoogleChatMessage; spaces: ChatSpace[]; messages: GoogleChatMessage[] }> {
     const cleanText = (text || '').trim();
     const spaces = await this.getChatSpaces();
@@ -2464,7 +2590,9 @@ class GASBridge {
       if (!ok) {
         return { success: false, spaces, messages: existingList };
       }
-      const remote = await sendChatMessageRemote(token, targetSpace.spaceName, cleanText);
+      const remote = await sendChatMessageRemote(token, targetSpace.spaceName, cleanText, {
+        threadName: options?.threadName,
+      });
       createdMessage = normalizeGoogleChatMessage(remote, spaceId, targetSpace.spaceName, {
         accountId: targetSpace.accountId,
         accountEmail: targetSpace.accountEmail,
@@ -2486,6 +2614,7 @@ class GASBridge {
         senderInit: 'VC',
         isFromMe: true,
         text: cleanText,
+        ...(options?.threadName ? { threadName: options.threadName } : {}),
         createTimeIso: new Date(now).toISOString(),
         timestampMs: now,
         isDemo: targetSpace.isDemo,
@@ -5072,17 +5201,27 @@ class GASBridge {
         ? connectedTokens
         : [{ accountId: normalizeAccountId(this.cloudUser?.email || 'primary'), email: this.cloudUser?.email || '', token: fallbackToken }];
 
+    const connectedAccountsMeta = this.getConnectedAccounts({ capability: 'drive' });
     const [offlineIds, perAccount] = await Promise.all([
       listOfflineFileIds().then((ids) => new Set(ids)).catch(() => new Set<string>()),
       Promise.allSettled(
         entries.map(async (entry) => {
-          const [filesRes, quotaRes] = await Promise.allSettled([
+          const accColor =
+            connectedAccountsMeta.find((a) => normalizeAccountId(a.id) === entry.accountId)?.color ||
+            pickAccountColor(entry.email || entry.accountId, connectedAccountsMeta);
+          const [filesRes, quotaRes, sharedDrivesRes] = await Promise.allSettled([
             fetchDriveFilesRemote(entry.token, 100, 2),
             fetchDriveStorageQuotaRemote(entry.token),
+            fetchSharedDrivesRemote(entry.token, {
+              accountId: entry.accountId,
+              accountEmail: entry.email || entry.accountId,
+              accountColor: accColor,
+            }),
           ]);
           return {
             accountId: entry.accountId,
             email: entry.email,
+            color: accColor,
             files:
               filesRes.status === 'fulfilled'
                 ? filesRes.value.map((f) => ({
@@ -5093,12 +5232,15 @@ class GASBridge {
                   }))
                 : null,
             quota: quotaRes.status === 'fulfilled' ? quotaRes.value : null,
+            sharedDrives: sharedDrivesRes.status === 'fulfilled' ? sharedDrivesRes.value : [],
           };
         }),
       ),
     ]);
 
     const mergedItems: EnrichedDriveItem[] = [];
+    const mergedSharedDrives: SharedDriveItem[] = [];
+    const quotaByAccount: Record<string, DriveStorageQuota & { accountId: string; email: string; color?: string }> = {};
     let anyFilesSynced = false;
     let totalUsageBytes = 0;
     let totalLimitBytes = 0;
@@ -5112,12 +5254,21 @@ class GASBridge {
         anyFilesSynced = true;
         mergedItems.push(...settled.value.files);
       }
+      if (settled.value.sharedDrives?.length) {
+        mergedSharedDrives.push(...settled.value.sharedDrives);
+      }
       if (settled.value.quota) {
         quotaCount += 1;
         totalUsageBytes += settled.value.quota.usageBytes || 0;
         totalLimitBytes += settled.value.quota.limitBytes || 0;
         totalUsageInDrive += settled.value.quota.usageInDriveBytes || 0;
         totalUsageInTrash += settled.value.quota.usageInDriveTrashBytes || 0;
+        quotaByAccount[settled.value.accountId] = {
+          ...settled.value.quota,
+          accountId: settled.value.accountId,
+          email: settled.value.email || settled.value.accountId,
+          color: settled.value.color,
+        };
       }
     }
 
@@ -5125,6 +5276,7 @@ class GASBridge {
     if (anyFilesSynced) {
       items = deduplicateDriveItems(mergedItems);
       this.writeStoreLocalOnly('workspace_drive_items_v2', items);
+      this.writeStoreLocalOnly('workspace_shared_drives_v1', mergedSharedDrives);
       this.writeStoreLocalOnly('workspace_drive_last_sync_v1', Date.now());
     } else {
       items = await this.getAllDriveItems();
@@ -5139,11 +5291,23 @@ class GASBridge {
         usageInDriveTrashBytes: totalUsageInTrash,
       };
       this.writeStoreLocalOnly('workspace_storage_quota_v1', quota);
+      this.writeStoreLocalOnly('workspace_storage_quota_by_account_v1', quotaByAccount);
     } else {
       quota = this.readStore<DriveStorageQuota | null>('workspace_storage_quota_v1', null);
     }
 
     return { items, quota, syncedRemote: anyFilesSynced };
+  }
+
+  getSharedDrives(): SharedDriveItem[] {
+    return this.readStore<SharedDriveItem[]>('workspace_shared_drives_v1', []);
+  }
+
+  getDriveStorageQuotaByAccount(): Record<string, DriveStorageQuota & { accountId: string; email: string; color?: string }> {
+    return this.readStore<Record<string, DriveStorageQuota & { accountId: string; email: string; color?: string }>>(
+      'workspace_storage_quota_by_account_v1',
+      {},
+    );
   }
 
   async getAllDriveItems(): Promise<EnrichedDriveItem[]> {
@@ -5592,6 +5756,7 @@ class GASBridge {
     name: string,
     mimeType: string,
     parentId: string | null,
+    accountId?: string,
   ): Promise<EnrichedDriveItem> {
     const all = await this.getAllDriveItems();
     const actor = this.cloudUser?.name || 'Você';
@@ -5631,7 +5796,7 @@ class GASBridge {
     };
 
     const parentItem = parentId ? all.find((i) => i.id === parentId) : null;
-    const resolvedUpload = this.resolveDriveTokenForItem(parentItem);
+    const resolvedUpload = this.resolveDriveTokenForItem(parentItem, accountId);
     uploaded.accountId = resolvedUpload.accountId || undefined;
     uploaded.accountEmail = resolvedUpload.accountEmail || undefined;
 
@@ -5675,6 +5840,58 @@ class GASBridge {
       }
     }
     return Promise.resolve(uploaded);
+  }
+
+  async getDriveComments(fileId: string, accountId?: string): Promise<DriveCommentItem[]> {
+    const all = await this.getAllDriveItems();
+    const target = all.find((i) => i.id === fileId);
+    const { token } = this.resolveDriveTokenForItem(target, accountId);
+    if (!token || !this.isRemoteGoogleId(fileId)) {
+      return [];
+    }
+    try {
+      return await fetchDriveCommentsRemote(token, fileId);
+    } catch {
+      return [];
+    }
+  }
+
+  async addDriveComment(fileId: string, content: string, accountId?: string): Promise<DriveCommentItem | null> {
+    const clean = (content || '').trim();
+    if (!clean) return null;
+    const all = await this.getAllDriveItems();
+    const target = all.find((i) => i.id === fileId);
+    const { token } = this.resolveDriveTokenForItem(target, accountId);
+    if (!token || !this.isRemoteGoogleId(fileId)) {
+      return null;
+    }
+    return await createDriveCommentRemote(token, fileId, clean);
+  }
+
+  async downloadDriveFile(
+    item: EnrichedDriveItem,
+  ): Promise<{ success: boolean; blob?: Blob; filename: string; message?: string }> {
+    const exportTarget = getGoogleWorkspaceExportTarget(item.mimeType || item.type);
+    const baseName = item.name || 'arquivo';
+    const filename =
+      exportTarget && !baseName.toLowerCase().endsWith(exportTarget.extension)
+        ? `${baseName}${exportTarget.extension}`
+        : baseName;
+
+    const { token } = this.resolveDriveTokenForItem(item);
+    if (token && this.isRemoteGoogleId(item.id)) {
+      const blob = await downloadDriveFileBlobRemote(token, item.id, {
+        exportMimeType: exportTarget?.mimeType,
+      });
+      return { success: true, blob, filename };
+    }
+
+    const content = await this.getFileContent(item.id);
+    if (content.success && content.data !== undefined) {
+      const blob = new Blob([content.data], { type: content.mimeType || 'text/plain;charset=utf-8' });
+      return { success: true, blob, filename };
+    }
+    return { success: false, filename, message: 'Conteúdo indisponível offline.' };
   }
   async getFileContent(id: string): Promise<FileContentResponse> {
     const runner = this.getGasRunner();
