@@ -4,7 +4,7 @@ import {
   AlignLeft, Check, ArrowUpDown, Columns, List, Edit3,
   CornerDownRight, CornerUpLeft, Mail, FileText, FileSpreadsheet, Presentation,
   Printer, Copy, Download, ArrowLeft, ArrowRight, ChevronsLeft, GripVertical,
-  Search, ChevronDown, ChevronRight, ArrowUpToLine, Clock, RefreshCw, Users, UserPlus
+  Search, ChevronDown, ChevronRight, ArrowUpToLine, Clock, RefreshCw, Settings, Users, UserPlus
 } from 'lucide-react';
 import { AppOpenPayload, bridge, DashboardData, TaskItem, TaskList, TaskRecurrence, type ConnectedAccountRecord } from '../../utils/GASBridge';
 import { formatShortAccountTag, normalizeAccountId, pickAccountColor } from '../../utils/accountsStore';
@@ -73,6 +73,8 @@ export default function TasksApp({
     bridge.getConnectedAccounts({ capability: 'tasks' }),
   );
   const [selectedAccountId, setSelectedAccountId] = useState<'all' | string>('all');
+  const [showSettingsPopover, setShowSettingsPopover] = useState(false);
+  const settingsPopoverRef = useRef<HTMLDivElement | null>(null);
   const [isSyncingTasks, setIsSyncingTasks] = useState(false);
   const [activeTask, setActiveTask] = useState<TaskItem | null>(null);
   const [showPrintModal, setShowPrintModal] = useState(false);
@@ -214,6 +216,17 @@ export default function TasksApp({
       window.removeEventListener('pointerup', handlePointerUp);
     };
   }, [draggedTaskId, tasks]);
+
+  useEffect(() => {
+    if (!showSettingsPopover) return;
+    const handleClickOutside = (ev: MouseEvent) => {
+      if (settingsPopoverRef.current && !settingsPopoverRef.current.contains(ev.target as Node)) {
+        setShowSettingsPopover(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, [showSettingsPopover]);
 
   const handleToggleTask = async (id: string) => {
     const target = tasks.find((t) => t.id === id);
@@ -783,7 +796,7 @@ export default function TasksApp({
 
             {/* Search Input (md+ inline) */}
             <div
-              className={`hidden md:flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs w-56 lg:w-64 ${
+              className={`hidden md:flex items-center gap-1.5 px-3.5 h-9 rounded-full border text-xs w-56 lg:w-64 ${
                 isDarkMode ? 'bg-white/5 border-white/10 text-white' : 'bg-gray-50 border-gray-200 text-gray-800'
               }`}
             >
@@ -793,7 +806,7 @@ export default function TasksApp({
                 aria-label="Buscar tarefas"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Buscar tarefas..."
+                placeholder="Buscar"
                 className="flex-1 min-w-0 bg-transparent outline-none text-xs"
               />
               {searchQuery && (
@@ -824,45 +837,150 @@ export default function TasksApp({
               <RefreshCw size={14} className={isSyncingTasks ? 'animate-spin text-[#3B82F6]' : ''} />
             </button>
 
-            {/* Sort Selector */}
-            <button
-              type="button"
-              aria-label="Alterar ordenação das tarefas"
-              onClick={() => {
-                const order: SortMode[] = ['manual', 'date', 'starred', 'title', 'completedAt'];
-                setSortMode(order[(order.indexOf(sortMode) + 1) % order.length]);
-              }}
-              className={`px-2.5 sm:px-3 py-1.5 rounded-xl border text-xs font-medium flex items-center gap-1.5 whitespace-nowrap ${
-                isDarkMode ? 'border-white/15 bg-white/5 text-white/85' : 'border-gray-200 bg-white text-gray-700'
-              }`}
-            >
-              <ArrowUpDown size={13} />
-              <span className="hidden sm:inline">
-                {sortMode === 'manual'
-                  ? 'Minha ordem'
-                  : sortMode === 'date'
-                  ? 'Data'
-                  : sortMode === 'starred'
-                  ? 'Com estrela'
-                  : sortMode === 'title'
-                  ? 'Título (A-Z)'
-                  : 'Conclusão'}
-              </span>
-            </button>
+            {/* Settings Gear Sphere (Contas, Ordenação e Imprimir) */}
+            <div ref={settingsPopoverRef} className="relative">
+              <button
+                type="button"
+                aria-label="Configurações e contas do Tarefas"
+                title="Contas, ordenação e exportar"
+                onClick={() => setShowSettingsPopover((v) => !v)}
+                className={`w-9 h-9 rounded-full border flex items-center justify-center transition-colors ${
+                  showSettingsPopover
+                    ? isDarkMode
+                      ? 'bg-[#3B82F6]/20 border-[#3B82F6]/50 text-[#93C5FD]'
+                      : 'bg-[#E8F0FE] border-[#1A73E8]/40 text-[#174EA6]'
+                    : isDarkMode
+                    ? 'border-white/15 bg-white/5 hover:bg-white/10 text-white/85'
+                    : 'border-gray-200 bg-white hover:bg-gray-100 text-gray-700'
+                }`}
+              >
+                <Settings size={15} />
+              </button>
 
-            {/* Print / Export Button */}
-            <button
-              type="button"
-              aria-label="Imprimir ou exportar listas"
-              onClick={() => setShowPrintModal(true)}
-              className={`px-2.5 sm:px-3 py-1.5 rounded-xl border text-xs font-medium flex items-center gap-1.5 ${
-                isDarkMode ? 'border-white/15 bg-white/5 text-white/85' : 'border-gray-200 bg-white text-gray-700'
-              }`}
-              title="Imprimir ou exportar todas as listas"
-            >
-              <Printer size={13} />
-              <span className="hidden lg:inline">Imprimir</span>
-            </button>
+              {showSettingsPopover && (
+                <div
+                  className={`absolute right-0 top-full mt-2 w-72 sm:w-80 rounded-2xl border shadow-2xl z-50 p-3.5 space-y-3 ${
+                    isDarkMode ? 'bg-[#1E2025] border-white/15 text-white' : 'bg-white border-gray-200 text-gray-900'
+                  }`}
+                >
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold opacity-70">Contas conectadas</span>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          setShowSettingsPopover(false);
+                          await bridge.addGoogleAccount();
+                          await handleSyncTasks();
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-[#3B82F6] text-white hover:bg-[#2563EB]"
+                      >
+                        <UserPlus size={11} />
+                        <span>Conta</span>
+                      </button>
+                    </div>
+                    <div data-testid="tasks-account-pills" className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        data-testid="tasks-account-pill-all"
+                        onClick={() => {
+                          setSelectedAccountId('all');
+                          setShowSettingsPopover(false);
+                        }}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold border transition-colors ${
+                          selectedAccountId === 'all'
+                            ? isDarkMode
+                              ? 'bg-blue-500/20 border-blue-400/50 text-blue-300'
+                              : 'bg-[#E8F0FE] border-[#1A73E8]/35 text-[#174EA6]'
+                            : isDarkMode
+                            ? 'border-white/10 text-white/70 hover:bg-white/5'
+                            : 'border-gray-200 text-gray-700 hover:bg-gray-100'
+                        }`}
+                      >
+                        <Users size={11} />
+                        <span>Todas as contas</span>
+                      </button>
+                      {taskAccounts.map((acc) => {
+                        const normId = normalizeAccountId(acc.id || acc.email);
+                        const active = selectedAccountId === normId;
+                        return (
+                          <button
+                            key={`tk_acc_${normId}`}
+                            type="button"
+                            onClick={() => {
+                              setSelectedAccountId(active ? 'all' : normId);
+                              setShowSettingsPopover(false);
+                            }}
+                            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium border transition-colors ${
+                              active
+                                ? isDarkMode
+                                  ? 'bg-white/15 border-white/35 text-white'
+                                  : 'bg-gray-900 border-gray-900 text-white'
+                                : isDarkMode
+                                ? 'border-white/10 text-white/80 hover:bg-white/5'
+                                : 'border-gray-200 text-gray-700 hover:bg-gray-100'
+                            }`}
+                          >
+                            <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: acc.color }} />
+                            <span className="truncate max-w-[140px]">{formatShortAccountTag(acc.email)}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className={`pt-2.5 border-t space-y-1.5 ${isDarkMode ? 'border-white/10' : 'border-gray-100'}`}>
+                    <span className="text-xs font-semibold opacity-70 block">Ordenação</span>
+                    <div className="flex flex-wrap gap-1">
+                      {(
+                        [
+                          { id: 'manual', label: 'Minha ordem' },
+                          { id: 'date', label: 'Data' },
+                          { id: 'starred', label: 'Com estrela' },
+                          { id: 'title', label: 'Título' },
+                          { id: 'completedAt', label: 'Conclusão' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setSortMode(opt.id)}
+                          className={`px-2.5 py-1 rounded-full text-[11px] font-medium border transition-colors ${
+                            sortMode === opt.id
+                              ? 'bg-[#3B82F6] border-[#3B82F6] text-white'
+                              : isDarkMode
+                              ? 'border-white/10 text-white/75 hover:bg-white/5'
+                              : 'border-gray-200 text-gray-700 hover:bg-gray-100'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className={`pt-2.5 border-t ${isDarkMode ? 'border-white/10' : 'border-gray-100'}`}>
+                    <button
+                      type="button"
+                      aria-label="Imprimir ou exportar listas"
+                      onClick={() => {
+                        setShowSettingsPopover(false);
+                        setShowPrintModal(true);
+                      }}
+                      className={`w-full px-3 py-2 rounded-full text-xs font-medium flex items-center justify-between transition-colors ${
+                        isDarkMode ? 'hover:bg-white/10 text-white/85' : 'hover:bg-gray-100 text-gray-800'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2">
+                        <Printer size={14} className="opacity-70" />
+                        <span>Imprimir ou exportar</span>
+                      </span>
+                      <ChevronRight size={13} className="opacity-50" />
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
 
             {/* Create New List Button */}
             {isCreatingList ? (
@@ -880,7 +998,7 @@ export default function TasksApp({
                     }
                   }}
                   placeholder="Nome da lista..."
-                  className={`w-28 sm:w-36 px-2.5 py-1 rounded-xl border text-xs outline-none ${
+                  className={`w-28 sm:w-36 px-3 py-1 rounded-full border text-xs outline-none ${
                     isDarkMode ? 'bg-black/40 border-white/20 text-white' : 'bg-white border-gray-300 text-gray-900'
                   }`}
                   autoFocus
@@ -889,7 +1007,7 @@ export default function TasksApp({
                   type="button"
                   aria-label="Confirmar nova lista"
                   onClick={handleCreateList}
-                  className="p-1.5 rounded-xl bg-[#3B82F6] text-white"
+                  className="p-1.5 rounded-full bg-[#3B82F6] text-white"
                 >
                   <Check size={14} />
                 </button>
@@ -900,7 +1018,7 @@ export default function TasksApp({
                     setIsCreatingList(false);
                     setNewListTitle('');
                   }}
-                  className="p-1.5 rounded-xl opacity-60 hover:opacity-100"
+                  className="p-1.5 rounded-full opacity-60 hover:opacity-100"
                 >
                   <X size={14} />
                 </button>
@@ -910,7 +1028,7 @@ export default function TasksApp({
                 type="button"
                 aria-label="Nova Lista"
                 onClick={() => setIsCreatingList(true)}
-                className="px-2.5 sm:px-3 py-1.5 rounded-xl bg-[#3B82F6] hover:bg-[#2563EB] text-white text-xs font-semibold flex items-center gap-1 shadow-sm whitespace-nowrap"
+                className="px-3.5 py-2 rounded-full bg-[#3B82F6] hover:bg-[#2563EB] text-white text-xs font-semibold flex items-center gap-1.5 shadow-xs whitespace-nowrap"
               >
                 <Plus size={14} />
                 <span className="hidden sm:inline">Nova Lista</span>
@@ -932,7 +1050,7 @@ export default function TasksApp({
 
         {/* Mobile Search Bar (< md) */}
         <div
-          className={`flex md:hidden items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs ${
+          className={`flex md:hidden items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs ${
             isDarkMode ? 'bg-white/5 border-white/10 text-white' : 'bg-gray-50 border-gray-200 text-gray-800'
           }`}
         >
@@ -942,7 +1060,7 @@ export default function TasksApp({
             aria-label="Buscar tarefas no celular"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Buscar tarefas, notas ou subtarefas..."
+            placeholder="Buscar"
             className="flex-1 min-w-0 bg-transparent outline-none text-xs"
           />
           {searchQuery && (
@@ -957,123 +1075,89 @@ export default function TasksApp({
           )}
         </div>
 
-        {/* Multi-Account Filter Pills */}
-        {taskAccounts.length > 0 && (
-          <div data-testid="tasks-account-pills" className="flex items-center gap-1.5 flex-wrap">
-            <button
-              type="button"
-              data-testid="tasks-account-pill-all"
-              onClick={() => setSelectedAccountId('all')}
-              className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-semibold border transition-colors ${
-                selectedAccountId === 'all'
-                  ? isDarkMode
-                    ? 'bg-blue-500/20 border-blue-400/50 text-blue-300'
-                    : 'bg-[#E8F0FE] border-[#1A73E8]/35 text-[#174EA6]'
-                  : isDarkMode
-                  ? 'border-white/10 text-white/70 hover:bg-white/5'
-                  : 'border-gray-200 text-gray-700 hover:bg-gray-100'
-              }`}
-            >
-              <Users size={11} />
-              <span>Todas as contas</span>
-            </button>
-            {taskAccounts.map((acc) => {
-              const normId = normalizeAccountId(acc.id || acc.email);
-              const active = selectedAccountId === normId;
-              return (
-                <button
-                  key={`tk_acc_${normId}`}
-                  type="button"
-                  onClick={() => setSelectedAccountId(active ? 'all' : normId)}
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium border transition-colors ${
-                    active
-                      ? isDarkMode
-                        ? 'bg-white/15 border-white/35 text-white'
-                        : 'bg-gray-900 border-gray-900 text-white'
-                      : isDarkMode
-                      ? 'border-white/10 text-white/80 hover:bg-white/5'
-                      : 'border-gray-200 text-gray-700 hover:bg-gray-100'
-                  }`}
-                >
-                  <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: acc.color }} />
-                  <span className="truncate max-w-[140px]">{formatShortAccountTag(acc.email)}</span>
-                </button>
-              );
-            })}
-            <button
-              type="button"
-              onClick={async () => {
-                await bridge.addGoogleAccount();
-                await handleSyncTasks();
-              }}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium border border-dashed border-blue-500/35 text-[#1A73E8] hover:bg-blue-500/10"
-            >
-              <UserPlus size={11} />
-              <span>Conta</span>
-            </button>
-          </div>
-        )}
-
-        {/* Row 2: Scrollable View Tabs (Visible on Mobile, Tablet & Desktop) + Due Date Filters */}
+        {/* Row 2: Scrollable View Tabs + Active Account Dismissible Pill + Due Date Filters */}
         <div className="flex items-center justify-between gap-2 overflow-x-auto pb-0.5">
-          <div
-            className={`flex items-center p-1 rounded-xl border text-xs font-semibold shrink-0 ${
-              isDarkMode ? 'bg-white/5 border-white/10' : 'bg-gray-100 border-gray-200'
-            }`}
-          >
-            <button
-              type="button"
-              onClick={() => setSelectedView('board')}
-              className={`flex items-center gap-1.5 px-2.5 sm:px-3 py-1 rounded-lg transition-all whitespace-nowrap ${
-                selectedView === 'board'
-                  ? 'bg-[#3B82F6] text-white shadow'
-                  : isDarkMode
-                  ? 'text-white/70 hover:text-white'
-                  : 'text-gray-600 hover:text-gray-900'
+          <div className="flex items-center gap-2 shrink-0">
+            <div
+              className={`flex items-center p-1 rounded-full border text-xs font-semibold shrink-0 ${
+                isDarkMode ? 'bg-white/5 border-white/10' : 'bg-gray-100 border-gray-200'
               }`}
             >
-              <Columns size={13} />
-              <span>Quadro</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setSelectedView('starred')}
-              className={`flex items-center gap-1.5 px-2.5 sm:px-3 py-1 rounded-lg transition-all whitespace-nowrap ${
-                selectedView === 'starred'
-                  ? 'bg-[#FBBC04] text-black shadow'
-                  : isDarkMode
-                  ? 'text-white/70 hover:text-white'
-                  : 'text-gray-600 hover:text-gray-900'
-              }`}
-            >
-              <Star size={13} className="fill-current" />
-              <span>Com estrela ({tasks.filter((t) => t.starred).length})</span>
-            </button>
-            {taskLists
-              .filter(
-                (l) =>
-                  selectedAccountId === 'all' ||
-                  normalizeAccountId(l.accountId || l.accountEmail || '') === normalizeAccountId(selectedAccountId),
-              )
-              .map((list) => (
               <button
-                key={list.id}
                 type="button"
-                onClick={() => setSelectedView(list.id)}
-                className={`flex items-center gap-1.5 px-2.5 sm:px-3 py-1 rounded-lg transition-all whitespace-nowrap ${
-                  selectedView === list.id
-                    ? isDarkMode
-                      ? 'bg-white/15 text-white'
-                      : 'bg-white text-gray-900 shadow-sm'
+                onClick={() => setSelectedView('board')}
+                className={`flex items-center gap-1.5 px-3 py-1 rounded-full transition-all whitespace-nowrap ${
+                  selectedView === 'board'
+                    ? 'bg-[#3B82F6] text-white shadow'
                     : isDarkMode
                     ? 'text-white/70 hover:text-white'
                     : 'text-gray-600 hover:text-gray-900'
                 }`}
               >
-                <List size={13} />
-                <span>{list.title}</span>
+                <Columns size={13} />
+                <span>Quadro</span>
               </button>
-            ))}
+              <button
+                type="button"
+                onClick={() => setSelectedView('starred')}
+                className={`flex items-center gap-1.5 px-3 py-1 rounded-full transition-all whitespace-nowrap ${
+                  selectedView === 'starred'
+                    ? 'bg-[#FBBC04] text-black shadow'
+                    : isDarkMode
+                    ? 'text-white/70 hover:text-white'
+                    : 'text-gray-600 hover:text-gray-900'
+                }`}
+              >
+                <Star size={13} className="fill-current" />
+                <span>Com estrela ({tasks.filter((t) => t.starred).length})</span>
+              </button>
+              {taskLists
+                .filter(
+                  (l) =>
+                    selectedAccountId === 'all' ||
+                    normalizeAccountId(l.accountId || l.accountEmail || '') === normalizeAccountId(selectedAccountId),
+                )
+                .map((list) => (
+                <button
+                  key={list.id}
+                  type="button"
+                  onClick={() => setSelectedView(list.id)}
+                  className={`flex items-center gap-1.5 px-3 py-1 rounded-full transition-all whitespace-nowrap ${
+                    selectedView === list.id
+                      ? isDarkMode
+                        ? 'bg-white/15 text-white'
+                        : 'bg-white text-gray-900 shadow-sm'
+                      : isDarkMode
+                      ? 'text-white/70 hover:text-white'
+                      : 'text-gray-600 hover:text-gray-900'
+                  }`}
+                >
+                  <List size={13} />
+                  <span>{list.title}</span>
+                </button>
+              ))}
+            </div>
+
+            {selectedAccountId !== 'all' && (() => {
+              const activeAcc = taskAccounts.find((a) => normalizeAccountId(a.id || a.email) === normalizeAccountId(selectedAccountId));
+              if (!activeAcc) return null;
+              return (
+                <button
+                  type="button"
+                  onClick={() => setSelectedAccountId('all')}
+                  title={`Filtrando: ${activeAcc.email} (clique para ver todas)`}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium border transition-colors shrink-0 ${
+                    isDarkMode
+                      ? 'bg-white/10 hover:bg-white/15 border-white/20 text-white'
+                      : 'bg-gray-100 hover:bg-gray-200 border-gray-200 text-gray-800'
+                  }`}
+                >
+                  <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: activeAcc.color }} />
+                  <span className="truncate max-w-[130px]">{formatShortAccountTag(activeAcc.email)}</span>
+                  <X size={11} className="opacity-70 shrink-0" />
+                </button>
+              );
+            })()}
           </div>
 
           {/* Due Filter Group */}
@@ -1089,7 +1173,7 @@ export default function TasksApp({
                 key={f.id}
                 type="button"
                 onClick={() => setDueFilter(f.id)}
-                className={`px-2.5 py-1 rounded-lg font-medium whitespace-nowrap transition-colors ${
+                className={`px-3 py-1 rounded-full font-medium whitespace-nowrap transition-colors ${
                   dueFilter === f.id
                     ? f.id === 'overdue'
                       ? 'bg-red-500/15 text-red-600 border border-red-500/30'
@@ -1319,6 +1403,22 @@ export default function TasksApp({
                 </div>
               );
             })}
+
+            {/* Dashed Quick Create New List Card */}
+            <button
+              type="button"
+              onClick={() => setIsCreatingList(true)}
+              className={`w-[250px] shrink-0 rounded-[20px] border-2 border-dashed p-5 flex flex-col items-center justify-center gap-2 transition-colors ${
+                isDarkMode
+                  ? 'border-white/10 hover:border-[#3B82F6]/50 hover:bg-white/[0.02] text-white/55 hover:text-white'
+                  : 'border-gray-200 hover:border-[#3B82F6]/50 hover:bg-white/60 text-gray-500 hover:text-[#1A73E8]'
+              }`}
+            >
+              <div className="w-10 h-10 rounded-full bg-[#3B82F6]/10 text-[#3B82F6] flex items-center justify-center">
+                <Plus size={18} />
+              </div>
+              <span className="text-xs font-semibold">Nova lista</span>
+            </button>
           </div>
         ) : (
           /* SINGLE LIST OR STARRED VIEW */
@@ -1384,6 +1484,122 @@ export default function TasksApp({
             </div>
           </div>
         )}
+
+        {/* Right Foco de Hoje Summary Panel when few lists exist on Desktop */}
+        {!activeTask &&
+          selectedView === 'board' &&
+          taskLists.filter(
+            (l) =>
+              selectedAccountId === 'all' ||
+              normalizeAccountId(l.accountId || l.accountEmail || '') === normalizeAccountId(selectedAccountId),
+          ).length <= 2 && (() => {
+            const totalCnt = tasks.length;
+            const doneCnt = tasks.filter((t) => t.completed).length;
+            const pendingCnt = totalCnt - doneCnt;
+            const pct = totalCnt > 0 ? Math.round((doneCnt / totalCnt) * 100) : 0;
+            const r = 26;
+            const c = 2 * Math.PI * r;
+            const offset = c * (1 - pct / 100);
+            return (
+              <aside
+                aria-label="Foco de hoje"
+                className={`hidden lg:flex w-80 xl:w-96 shrink-0 border-l p-5 flex-col gap-5 ${
+                  isDarkMode ? 'bg-[#18191D] border-white/10' : 'bg-white border-gray-200'
+                }`}
+              >
+                <div className="space-y-1">
+                  <h3 className="text-sm font-semibold">Foco de hoje</h3>
+                  <p className="text-xs opacity-60">Panorama consolidado de todas as listas</p>
+                </div>
+
+                <div
+                  className={`p-4 rounded-2xl border flex items-center gap-4 ${
+                    isDarkMode ? 'bg-white/[0.03] border-white/10' : 'bg-[#F8FAFC] border-gray-200'
+                  }`}
+                >
+                  <div className="relative w-16 h-16 flex items-center justify-center shrink-0">
+                    <svg className="w-16 h-16 -rotate-90" viewBox="0 0 64 64">
+                      <circle
+                        cx="32"
+                        cy="32"
+                        r={r}
+                        fill="none"
+                        strokeWidth="5"
+                        className={isDarkMode ? 'stroke-white/10' : 'stroke-gray-200'}
+                      />
+                      <circle
+                        cx="32"
+                        cy="32"
+                        r={r}
+                        fill="none"
+                        strokeWidth="5"
+                        strokeLinecap="round"
+                        strokeDasharray={c}
+                        strokeDashoffset={offset}
+                        className="stroke-[#3B82F6] transition-all duration-500"
+                      />
+                    </svg>
+                    <span className="absolute text-xs font-bold tabular-nums">{pct}%</span>
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-2xl font-bold tabular-nums leading-none">{pendingCnt}</div>
+                    <div className="text-xs opacity-65 mt-1">
+                      {pendingCnt === 1 ? 'tarefa pendente' : 'tarefas pendentes'}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setDueFilter('today')}
+                    className={`p-3 rounded-2xl border text-left transition-colors ${
+                      isDarkMode ? 'bg-white/[0.03] border-white/10 hover:bg-white/[0.06]' : 'bg-[#F8FAFC] border-gray-200 hover:bg-gray-100'
+                    }`}
+                  >
+                    <div className="text-lg font-bold tabular-nums text-[#1A73E8]">{todayCount}</div>
+                    <div className="text-[11px] opacity-70">Para hoje</div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDueFilter('overdue')}
+                    className={`p-3 rounded-2xl border text-left transition-colors ${
+                      isDarkMode ? 'bg-white/[0.03] border-white/10 hover:bg-white/[0.06]' : 'bg-[#F8FAFC] border-gray-200 hover:bg-gray-100'
+                    }`}
+                  >
+                    <div className={`text-lg font-bold tabular-nums ${overdueCount > 0 ? 'text-rose-500' : 'opacity-70'}`}>
+                      {overdueCount}
+                    </div>
+                    <div className="text-[11px] opacity-70">Atrasadas</div>
+                  </button>
+                  <div
+                    className={`p-3 rounded-2xl border ${
+                      isDarkMode ? 'bg-white/[0.03] border-white/10' : 'bg-[#F8FAFC] border-gray-200'
+                    }`}
+                  >
+                    <div className="text-lg font-bold tabular-nums text-emerald-500">{doneCnt}</div>
+                    <div className="text-[11px] opacity-70">Concluídas</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedView('starred')}
+                    className={`p-3 rounded-2xl border text-left transition-colors ${
+                      isDarkMode ? 'bg-white/[0.03] border-white/10 hover:bg-white/[0.06]' : 'bg-[#F8FAFC] border-gray-200 hover:bg-gray-100'
+                    }`}
+                  >
+                    <div className="text-lg font-bold tabular-nums text-amber-500">
+                      {tasks.filter((t) => t.starred && !t.completed).length}
+                    </div>
+                    <div className="text-[11px] opacity-70">Com estrela</div>
+                  </button>
+                </div>
+
+                <p className="text-[11px] opacity-55 mt-auto leading-relaxed">
+                  Clique em qualquer tarefa para editar detalhes, definir data, subtarefas ou enviar para o Google Agenda.
+                </p>
+              </aside>
+            );
+          })()}
 
         {/* Right Task Inspector Drawer (Overlay on < lg, docked on lg+) */}
         {activeTask && (

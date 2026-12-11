@@ -71,6 +71,7 @@ export default function KeepApp({
   const [viewMode, setViewMode] = useState<'grid' | 'list' | 'canvas'>('grid');
   const [searchQuery, setSearchQuery] = useState('');
   const [colorFilter, setColorFilter] = useState<string | null>(null);
+  const [showColorFilterPopover, setShowColorFilterPopover] = useState(false);
   const [showSidebar, setShowSidebar] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 768 : true
   );
@@ -170,6 +171,7 @@ export default function KeepApp({
         setOpenCollabNoteId(null);
         setOpenLabelNoteId(null);
         setShowQuickLabelPicker(false);
+        setShowColorFilterPopover(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -887,6 +889,7 @@ export default function KeepApp({
         setOpenCollabNoteId(null);
         setOpenLabelNoteId(null);
         setShowQuickLabelPicker(false);
+        setShowColorFilterPopover(false);
       }}
     >
       {/* Hidden Image Input */}
@@ -924,28 +927,25 @@ export default function KeepApp({
               <h1 className="text-[17px] sm:text-lg font-semibold tracking-tight leading-snug truncate">
                 Google Keep
               </h1>
-              <span className={`hidden sm:inline text-xs font-normal shrink-0 ${isDarkMode ? 'text-white/45' : 'text-black/45'}`}>
-                · {folderCounts.notes} {folderCounts.notes === 1 ? 'ativa' : 'ativas'}
-              </span>
             </div>
           </div>
 
-          {/* Search + Color Filter Bar (Desktop/Tablet) */}
+          {/* Search + Color Filter Popover Sphere (Desktop/Tablet) */}
           <div className="hidden md:flex items-center gap-2 flex-1 max-w-xl min-w-0">
             <div
-              className={`flex items-center px-3 py-2 rounded-2xl flex-1 min-w-0 border transition-all ${
+              className={`flex items-center px-3.5 h-9 rounded-full flex-1 min-w-0 border transition-all ${
                 isDarkMode
                   ? 'bg-white/[0.06] border-white/10 focus-within:bg-white/[0.10]'
                   : 'bg-zinc-100 border-zinc-200 focus-within:bg-white focus-within:shadow-xs'
               }`}
             >
-              <Search size={15} className={`shrink-0 ${isDarkMode ? 'text-white/50' : 'text-zinc-500'}`} />
+              <Search size={14} className={`shrink-0 ${isDarkMode ? 'text-white/50' : 'text-zinc-500'}`} />
               <input
                 type="text"
                 aria-label="Pesquisar notas"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Pesquisar notas, checklists, marcadores..."
+                placeholder="Buscar"
                 className="bg-transparent border-none outline-none text-xs ml-2 w-full min-w-0"
               />
               {searchQuery && (
@@ -955,28 +955,66 @@ export default function KeepApp({
               )}
             </div>
 
-            {/* Color Filter Dots */}
-            <div className="hidden xl:flex items-center gap-1 px-2 py-1.5 rounded-2xl border border-black/5 dark:border-white/10 shrink-0">
-              {KEEP_COLORS.slice(0, 7).map((col) => (
-                <button
-                  type="button"
-                  key={col.id}
-                  aria-label={`Filtrar por cor ${col.label}`}
-                  onClick={() => setColorFilter(colorFilter === col.id ? null : col.id)}
-                  title={`Filtrar por cor: ${col.label}`}
-                  className={`w-4 h-4 rounded-full border transition-transform ${
-                    isDarkMode ? col.darkBg : col.lightBg
-                  } ${colorFilter === col.id ? 'scale-125 ring-2 ring-blue-500' : 'opacity-75 hover:opacity-100'}`}
-                />
-              ))}
-              {colorFilter && (
-                <button
-                  type="button"
-                  onClick={() => setColorFilter(null)}
-                  className="text-[10px] text-blue-500 font-bold px-1"
+            <div className="relative shrink-0">
+              <button
+                type="button"
+                aria-label="Filtrar por cor"
+                title="Filtrar notas por cor"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setShowColorFilterPopover((v) => !v);
+                }}
+                className={`w-9 h-9 rounded-full border flex items-center justify-center transition-colors ${
+                  colorFilter
+                    ? 'bg-amber-500/20 border-amber-500/40 text-amber-600 dark:text-amber-300'
+                    : isDarkMode
+                    ? 'border-white/10 bg-white/[0.05] hover:bg-white/10 text-white/80'
+                    : 'border-zinc-200 bg-zinc-100 hover:bg-zinc-200 text-zinc-700'
+                }`}
+              >
+                <Palette size={15} />
+              </button>
+
+              {showColorFilterPopover && (
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className={`absolute right-0 top-full mt-2 p-3 rounded-2xl border shadow-2xl z-50 w-52 space-y-2.5 ${
+                    isDarkMode ? 'bg-[#20232B] border-white/15 text-white' : 'bg-white border-zinc-200 text-zinc-800'
+                  }`}
                 >
-                  Limpar
-                </button>
+                  <div className="flex items-center justify-between text-xs font-semibold">
+                    <span>Filtrar por cor</span>
+                    {colorFilter && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setColorFilter(null);
+                          setShowColorFilterPopover(false);
+                        }}
+                        className="text-[11px] text-[#1A73E8] hover:underline"
+                      >
+                        Todas
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {KEEP_COLORS.slice(0, 7).map((col) => (
+                      <button
+                        type="button"
+                        key={col.id}
+                        aria-label={`Filtrar por cor ${col.label}`}
+                        onClick={() => {
+                          setColorFilter(colorFilter === col.id ? null : col.id);
+                          setShowColorFilterPopover(false);
+                        }}
+                        title={col.label}
+                        className={`w-6 h-6 rounded-full border transition-transform ${
+                          isDarkMode ? col.darkBg : col.lightBg
+                        } ${colorFilter === col.id ? 'scale-110 ring-2 ring-blue-500' : 'opacity-80 hover:opacity-100'}`}
+                      />
+                    ))}
+                  </div>
+                </div>
               )}
             </div>
           </div>
@@ -984,7 +1022,7 @@ export default function KeepApp({
           {/* Right Controls: View Mode Switcher + New Note + Close */}
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <div
-              className={`flex items-center p-0.5 sm:p-1 rounded-xl border ${
+              className={`flex items-center p-1 rounded-full border ${
                 isDarkMode ? 'bg-white/5 border-white/10' : 'bg-zinc-100 border-zinc-200'
               }`}
             >
@@ -992,7 +1030,7 @@ export default function KeepApp({
                 type="button"
                 aria-label="Visualização em Grade"
                 onClick={() => setViewMode('grid')}
-                className={`px-2 sm:px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1 transition-all ${
+                className={`px-2.5 sm:px-3 py-1 rounded-full text-xs font-semibold flex items-center gap-1 transition-all ${
                   viewMode === 'grid'
                     ? isDarkMode
                       ? 'bg-white/15 text-white shadow-xs'
@@ -1007,7 +1045,7 @@ export default function KeepApp({
                 type="button"
                 aria-label="Visualização em Lista"
                 onClick={() => setViewMode('list')}
-                className={`px-2 sm:px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1 transition-all ${
+                className={`px-2.5 sm:px-3 py-1 rounded-full text-xs font-semibold flex items-center gap-1 transition-all ${
                   viewMode === 'list'
                     ? isDarkMode
                       ? 'bg-white/15 text-white shadow-xs'
@@ -1022,7 +1060,7 @@ export default function KeepApp({
                 type="button"
                 aria-label="Visualização Canvas"
                 onClick={() => setViewMode('canvas')}
-                className={`px-2 sm:px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1 transition-all ${
+                className={`px-2.5 sm:px-3 py-1 rounded-full text-xs font-semibold flex items-center gap-1 transition-all ${
                   viewMode === 'canvas'
                     ? 'bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30'
                     : 'opacity-60 hover:opacity-100'
@@ -1045,7 +1083,7 @@ export default function KeepApp({
                 setFormChecklistDraft('');
                 setIsModalOpen(true);
               }}
-              className={`px-2.5 sm:px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all shadow-xs shrink-0 ${
+              className={`px-3 sm:px-4 py-2 rounded-full text-xs font-bold flex items-center gap-1.5 transition-all shadow-xs shrink-0 ${
                 isDarkMode ? 'bg-amber-400 text-black hover:bg-amber-300' : 'bg-[#18181B] text-white hover:bg-zinc-800'
               }`}
             >
@@ -1260,17 +1298,6 @@ export default function KeepApp({
                   </button>
                 );
               })}
-            </div>
-
-            <div
-              className={`mx-2 p-3 rounded-2xl border text-[11px] space-y-1 ${
-                isDarkMode ? 'bg-white/[0.03] border-white/10 text-white/60' : 'bg-amber-50/70 border-amber-200/70 text-zinc-700'
-              }`}
-            >
-              <div className="font-bold text-amber-600 dark:text-amber-400 flex items-center gap-1">
-                <Check size={12} /> Sincronia ativa
-              </div>
-              <p>Suas notas fixadas também aparecem em tempo real no Mural de Post-its da Home.</p>
             </div>
           </aside>
         )}
@@ -2364,7 +2391,7 @@ export default function KeepApp({
                 <Plus size={12} className="opacity-50" />
                 <input
                   type="text"
-                  placeholder="+ Item da lista..."
+                  placeholder="Item da lista..."
                   value={inlineDraft}
                   onChange={(e) =>
                     setInlineChecklistDraftMap((prev) => ({ ...prev, [note.id]: e.target.value }))
@@ -2387,7 +2414,9 @@ export default function KeepApp({
             {completedChecklist.length > 0 && (
               <div className="pt-2 mt-2 border-t border-black/10 dark:border-white/10 space-y-1">
                 <span className="text-[10px] font-semibold opacity-60 block">
-                  {completedChecklist.length} item(ns) concluído(s)
+                  {completedChecklist.length === 1
+                    ? '1 item concluído'
+                    : `${completedChecklist.length} itens concluídos`}
                 </span>
                 {completedChecklist.map((item) => (
                   <div key={item.id} className="flex items-center gap-2 text-xs opacity-60">
@@ -2469,53 +2498,47 @@ export default function KeepApp({
           )}
         </div>
 
-        {/* Ecosystem Sync Pills (Tasks, Chat, Calendar) */}
-        {!note.trashed && (
-          <div className="flex flex-wrap items-center gap-1.5 mt-3 pt-2.5 border-t border-black/[0.06] dark:border-white/[0.08]">
-            <button
-              type="button"
-              onClick={(e) => handleConvertNoteToTask(note, e)}
-              className={`px-2 py-0.5 rounded-lg text-[10px] font-bold flex items-center gap-1 ${
-                note.linkedTaskId
-                  ? 'bg-blue-500/20 text-blue-700 dark:text-blue-300'
-                  : 'bg-black/[0.05] dark:bg-white/[0.07] hover:opacity-80'
-              }`}
-            >
-              <CheckSquare size={10} />
-              <span>{note.linkedTaskId ? 'No Tasks ✓' : '+ Task'}</span>
-            </button>
+        {/* Quiet Ecosystem Status Badges (shown only when actively linked) */}
+        {!note.trashed && (note.linkedTaskId || note.linkedEventId || chatCount > 0 || viewMode === 'canvas') && (
+          <div className="flex flex-wrap items-center gap-1.5 mt-2.5">
+            {note.linkedTaskId && (
+              <button
+                type="button"
+                onClick={(e) => handleConvertNoteToTask(note, e)}
+                className="px-2 py-0.5 rounded-full text-[10px] font-semibold flex items-center gap-1 bg-blue-500/15 text-blue-700 dark:text-blue-300"
+              >
+                <CheckSquare size={10} />
+                <span>No Tasks</span>
+              </button>
+            )}
 
-            <button
-              type="button"
-              onClick={(e) => handleOpenChatThread(note, e)}
-              className={`px-2 py-0.5 rounded-lg text-[10px] font-bold flex items-center gap-1 ${
-                chatCount > 0
-                  ? 'bg-emerald-500/20 text-emerald-800 dark:text-emerald-300'
-                  : 'bg-black/[0.05] dark:bg-white/[0.07] hover:opacity-80'
-              }`}
-            >
-              <MessageSquare size={10} />
-              <span>Chat ({chatCount})</span>
-            </button>
+            {chatCount > 0 && (
+              <button
+                type="button"
+                onClick={(e) => handleOpenChatThread(note, e)}
+                className="px-2 py-0.5 rounded-full text-[10px] font-semibold flex items-center gap-1 bg-emerald-500/15 text-emerald-800 dark:text-emerald-300"
+              >
+                <MessageSquare size={10} />
+                <span>{chatCount} comentários</span>
+              </button>
+            )}
 
-            <button
-              type="button"
-              onClick={(e) => handleScheduleNoteInCalendar(note, e)}
-              className={`px-2 py-0.5 rounded-lg text-[10px] font-bold flex items-center gap-1 ${
-                note.linkedEventId
-                  ? 'bg-purple-500/20 text-purple-800 dark:text-purple-300'
-                  : 'bg-black/[0.05] dark:bg-white/[0.07] hover:opacity-80'
-              }`}
-            >
-              <Calendar size={10} />
-              <span>{note.linkedEventId ? 'Na Agenda ✓' : '+ Agendar'}</span>
-            </button>
+            {note.linkedEventId && (
+              <button
+                type="button"
+                onClick={(e) => handleScheduleNoteInCalendar(note, e)}
+                className="px-2 py-0.5 rounded-full text-[10px] font-semibold flex items-center gap-1 bg-purple-500/15 text-purple-800 dark:text-purple-300"
+              >
+                <Calendar size={10} />
+                <span>Na Agenda</span>
+              </button>
+            )}
 
             {viewMode === 'canvas' && (
               <button
                 type="button"
                 onClick={(e) => handleNodeConnectionClick(note.id, e)}
-                className="px-2 py-0.5 rounded-lg text-[10px] font-bold bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 flex items-center gap-1"
+                className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 flex items-center gap-1"
                 title="Conectar nota no Canvas"
               >
                 <GitBranch size={10} /> Fluxo
@@ -2524,8 +2547,19 @@ export default function KeepApp({
           </div>
         )}
 
-        {/* NATIVE GOOGLE KEEP ACTION TOOLBAR */}
-        <div className="flex flex-wrap items-center justify-between gap-2 mt-3 pt-2 border-t border-black/[0.06] dark:border-white/[0.08] relative">
+        {/* NATIVE GOOGLE KEEP HOVER ACTION TOOLBAR */}
+        <div
+          className={`flex flex-wrap items-center justify-between gap-2 mt-3 pt-1.5 relative transition-opacity ${
+            openReminderNoteId === note.id ||
+            openCollabNoteId === note.id ||
+            openColorNoteId === note.id ||
+            openMenuNoteId === note.id ||
+            openLabelNoteId === note.id ||
+            note.trashed
+              ? 'opacity-100'
+              : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100'
+          }`}
+        >
           {note.trashed ? (
             <div className="flex items-center gap-2 w-full justify-end">
               <button
@@ -2797,6 +2831,54 @@ export default function KeepApp({
 
                       <button
                         type="button"
+                        onClick={(e) => {
+                          setOpenMenuNoteId(null);
+                          handleSetNoteCompleted(note, !isCompleted, e);
+                        }}
+                        className="w-full px-3 py-1.5 rounded-xl text-left flex items-center gap-2 hover:bg-black/5 dark:hover:bg-white/10"
+                      >
+                        <Check size={13} className={isCompleted ? 'text-emerald-500' : ''} />
+                        <span>{isCompleted ? 'Reabrir nota' : 'Concluir nota'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          setOpenMenuNoteId(null);
+                          handleConvertNoteToTask(note, e);
+                        }}
+                        className="w-full px-3 py-1.5 rounded-xl text-left flex items-center gap-2 hover:bg-black/5 dark:hover:bg-white/10"
+                      >
+                        <CheckSquare size={13} />
+                        <span>{note.linkedTaskId ? 'Abrir no Google Tarefas' : 'Enviar para Tarefas'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          setOpenMenuNoteId(null);
+                          handleOpenChatThread(note, e);
+                        }}
+                        className="w-full px-3 py-1.5 rounded-xl text-left flex items-center gap-2 hover:bg-black/5 dark:hover:bg-white/10"
+                      >
+                        <MessageSquare size={13} />
+                        <span>Comentários ({chatCount})</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          setOpenMenuNoteId(null);
+                          handleScheduleNoteInCalendar(note, e);
+                        }}
+                        className="w-full px-3 py-1.5 rounded-xl text-left flex items-center gap-2 hover:bg-black/5 dark:hover:bg-white/10"
+                      >
+                        <Calendar size={13} />
+                        <span>{note.linkedEventId ? 'Ver no Google Agenda' : 'Agendar no Calendário'}</span>
+                      </button>
+
+                      <button
+                        type="button"
                         onClick={() => {
                           setOpenLabelNoteId(openLabelNoteId === note.id ? null : note.id);
                           setOpenMenuNoteId(null);
@@ -2875,38 +2957,6 @@ export default function KeepApp({
                     })}
                   </div>
                 )}
-              </div>
-
-              {/* Tactile [ × | ✓ ] Completion Switch */}
-              <div
-                className={`inline-flex items-center rounded-full p-0.5 ${
-                  isDarkMode ? 'bg-white/10' : 'bg-black/[0.06]'
-                }`}
-              >
-                <button
-                  type="button"
-                  onClick={(e) => handleSetNoteCompleted(note, false, e)}
-                  className={`w-6 h-6 rounded-full flex items-center justify-center transition-all ${
-                    !isCompleted
-                      ? 'bg-zinc-900 text-white dark:bg-white dark:text-black shadow-xs'
-                      : 'opacity-50 hover:opacity-100'
-                  }`}
-                  title="Marcar como em andamento"
-                >
-                  <X size={11} strokeWidth={2.5} />
-                </button>
-                <button
-                  type="button"
-                  onClick={(e) => handleSetNoteCompleted(note, true, e)}
-                  className={`w-6 h-6 rounded-full flex items-center justify-center transition-all ${
-                    isCompleted
-                      ? 'bg-emerald-600 text-white shadow-xs'
-                      : 'opacity-50 hover:opacity-100'
-                  }`}
-                  title="Concluir nota e tarefa vinculada"
-                >
-                  <Check size={11} strokeWidth={2.8} />
-                </button>
               </div>
             </>
           )}

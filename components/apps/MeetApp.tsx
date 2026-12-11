@@ -2110,341 +2110,373 @@ export default function MeetApp({
     return (
       <div
         className={`flex flex-col h-full font-sans relative overflow-hidden transition-colors ${
-          isDarkMode ? 'bg-[#202124] text-white' : 'bg-white text-[#202124]'
+          isDarkMode ? 'bg-[#0f131a] text-white' : 'bg-[#f8f9fb] text-[#202124]'
         }`}
       >
         <header
           className={`h-16 px-4 sm:px-6 flex items-center justify-between shrink-0 border-b ${
-            isDarkMode ? 'border-white/10' : 'border-gray-200'
+            isDarkMode ? 'border-white/10 bg-[#151a23]' : 'border-black/[0.07] bg-white'
           }`}
         >
           <div className="flex items-center gap-2.5 min-w-0">
             <GoogleIcons.Meet className="w-7 h-7 sm:w-8 sm:h-8 shrink-0" />
-            <span className="text-lg sm:text-xl font-medium tracking-tight whitespace-nowrap shrink-0">
+            <span className="text-lg font-semibold tracking-tight whitespace-nowrap shrink-0">
               Google Meet
             </span>
           </div>
-          <div className="flex items-center gap-2 sm:gap-5 shrink-0">
-            <div className="text-right hidden md:block tabular-nums">
-              <div className="text-sm font-semibold tracking-[-0.01em]">
+          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+            <div
+              className={`hidden md:inline-flex items-center gap-2 px-3 py-1.5 rounded-full border text-xs tabular-nums ${
+                isDarkMode ? 'border-white/10 bg-white/[0.04] text-white/80' : 'border-black/[0.07] bg-[#f8f9fb] text-[#5f6368]'
+              }`}
+            >
+              <span className={`font-semibold ${isDarkMode ? 'text-white' : 'text-[#202124]'}`}>
                 {currentTime.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', hour12: false })}
-              </div>
-              <div className="text-xs opacity-60">
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>
                 {currentTime.toLocaleDateString('pt-BR', { weekday: 'short', day: 'numeric', month: 'short' })}
-              </div>
+              </span>
             </div>
             <button
               type="button"
               onClick={() => setShowDeviceModal(true)}
               aria-label="Configurações de áudio e vídeo"
-              className={`p-2 rounded-full ${
-                isDarkMode ? 'hover:bg-white/10 text-white/80' : 'hover:bg-gray-100 text-gray-600'
+              title="Configurações de áudio e vídeo"
+              className={`w-9 h-9 rounded-full border flex items-center justify-center transition-colors ${
+                isDarkMode ? 'border-white/15 bg-white/[0.05] hover:bg-white/10 text-white/85' : 'border-black/10 bg-gray-100 hover:bg-gray-200 text-gray-700'
               }`}
             >
-              <Settings size={20} />
+              <Settings size={16} />
             </button>
             <button
               type="button"
               onClick={onClose}
               aria-label="Fechar Google Meet"
-              className={`p-2 rounded-full ${
+              className={`w-9 h-9 rounded-full flex items-center justify-center transition-colors ${
                 isDarkMode ? 'hover:bg-white/10 text-white/80' : 'hover:bg-gray-100 text-gray-600'
               }`}
             >
-              <X size={22} />
+              <X size={18} />
             </button>
           </div>
         </header>
 
-        <div className="flex-1 overflow-y-auto px-4 sm:px-6 md:px-12 py-6 sm:py-8 flex items-start lg:items-center">
-          <div className="max-w-6xl mx-auto w-full grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-10 items-center">
-            {/* Left Action Column */}
-            <div className="lg:col-span-6 space-y-5 sm:space-y-6">
-              <h1 className="text-2xl sm:text-4xl md:text-[44px] font-semibold leading-[1.12] tracking-[-0.03em] text-balance">
-                Videochamadas e reuniões para todos
-              </h1>
-              <p className={`text-sm sm:text-base md:text-[17px] leading-relaxed ${isDarkMode ? 'text-white/60' : 'text-[#515154]'}`}>
-                Conecte-se, colabore e apresente documentos ou planilhas de qualquer lugar com o Google Meet integrado ao seu Agenda.
-              </p>
-
-              {meetAccounts.length > 0 && (
+        <div className="flex-1 overflow-y-auto px-4 sm:px-6 md:px-10 py-6 sm:py-8 flex items-start lg:items-center">
+          <div className="max-w-6xl mx-auto w-full grid grid-cols-1 lg:grid-cols-12 gap-5 lg:gap-6 items-stretch">
+            {/* Left Bento Card: Host, Access Level, Create & Join */}
+            <div
+              className={`lg:col-span-6 rounded-[24px] border p-6 sm:p-7 flex flex-col justify-between gap-6 shadow-xs ${
+                isDarkMode ? 'bg-[#161b24] border-white/10' : 'bg-white border-black/[0.07]'
+              }`}
+            >
+              <div className="space-y-4">
                 <div className="space-y-2">
-                  <div className="flex flex-wrap items-center gap-1.5" data-testid="meet-host-account-pills">
-                    {meetAccounts.map((acc) => {
-                      const normId = normalizeAccountId(acc.id || acc.email);
-                      const isSel = normalizeAccountId(hostAccountId) === normId;
-                      return (
-                        <button
-                          key={`meet_acc_${normId}`}
-                          type="button"
-                          onClick={() => setHostAccountId(normId)}
-                          title={`Hospedar reunião com ${acc.email}`}
-                          className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium border transition-colors ${
-                            isSel
-                              ? isDarkMode
-                                ? 'bg-white/15 border-white/35 text-white'
-                                : 'bg-gray-900 border-gray-900 text-white'
-                              : isDarkMode
-                              ? 'bg-white/5 border-white/10 text-white/75 hover:bg-white/10'
-                              : 'bg-gray-100 border-gray-200 text-gray-700 hover:bg-gray-200'
-                          }`}
-                        >
-                          <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: acc.color }} />
-                          <span className="truncate max-w-[140px]">{formatShortAccountTag(acc.email)}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {(
-                      [
-                        { id: 'TRUSTED', label: 'Organização' },
-                        { id: 'OPEN', label: 'Aberta' },
-                        { id: 'RESTRICTED', label: 'Restrita' },
-                      ] as const
-                    ).map((opt) => (
-                      <button
-                        key={`acc_type_${opt.id}`}
-                        type="button"
-                        onClick={() => setMeetAccessType(opt.id)}
-                        className={`px-2.5 py-1 rounded-full text-[11px] font-medium border transition-colors ${
-                          meetAccessType === opt.id
-                            ? isDarkMode
-                              ? 'bg-blue-500/20 border-blue-400/50 text-blue-300'
-                              : 'bg-[#E8F0FE] border-[#1A73E8]/40 text-[#174EA6]'
-                            : isDarkMode
-                            ? 'bg-white/[0.03] border-white/10 text-white/60 hover:text-white'
-                            : 'bg-white border-gray-200 text-gray-600 hover:bg-gray-100'
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
+                  <h1 className="text-2xl sm:text-[32px] font-semibold leading-tight tracking-[-0.025em]">
+                    Suas reuniões
+                  </h1>
+                  <p className={`text-sm leading-relaxed ${isDarkMode ? 'text-white/65' : 'text-[#5f6368]'}`}>
+                    Crie salas instantâneas com a conta corporativa certa ou entre direto pelo código.
+                  </p>
                 </div>
-              )}
 
-              <div className="flex flex-wrap items-center gap-2.5 sm:gap-3 pt-1">
-                <div className="relative w-full sm:w-auto" ref={menuRef}>
-                  <button
-                    type="button"
-                    data-testid="meet-new-btn"
-                    onClick={() => setShowNewMeetingMenu((v) => !v)}
-                    className={`w-full sm:w-auto flex items-center justify-center gap-2 px-5 py-2.5 rounded-full font-medium text-sm whitespace-nowrap shrink-0 shadow-sm ${
-                      isDarkMode
-                        ? 'bg-[#8AB4F8] hover:bg-[#AECBFA] text-[#202124]'
-                        : 'bg-[#1A73E8] hover:bg-[#1557B0] text-white'
-                    }`}
-                  >
-                    <Video size={17} />
-                    <span>Nova reunião</span>
-                  </button>
+                {meetAccounts.length > 0 && (
+                  <div className="space-y-2.5 pt-1">
+                    <div className="flex flex-wrap items-center gap-1.5" data-testid="meet-host-account-pills">
+                      {meetAccounts.map((acc) => {
+                        const normId = normalizeAccountId(acc.id || acc.email);
+                        const isSel = normalizeAccountId(hostAccountId) === normId;
+                        return (
+                          <button
+                            key={`meet_acc_${normId}`}
+                            type="button"
+                            onClick={() => setHostAccountId(normId)}
+                            title={`Hospedar reunião com ${acc.email}`}
+                            className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium border transition-colors ${
+                              isSel
+                                ? isDarkMode
+                                  ? 'bg-white/15 border-white/35 text-white'
+                                  : 'bg-gray-900 border-gray-900 text-white'
+                                : isDarkMode
+                                ? 'bg-white/5 border-white/10 text-white/75 hover:bg-white/10'
+                                : 'bg-[#f8f9fb] border-black/10 text-gray-700 hover:bg-gray-100'
+                            }`}
+                          >
+                            <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: acc.color }} />
+                            <span className="truncate max-w-[145px]">{formatShortAccountTag(acc.email)}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
 
-                  {showNewMeetingMenu && (
                     <div
-                      className={`absolute top-13 left-0 w-72 max-w-[calc(100vw-48px)] rounded-2xl shadow-2xl p-1.5 z-50 border ${
-                        isDarkMode ? 'bg-[#303134] border-white/10' : 'bg-white border-gray-200'
+                      className={`inline-flex items-center p-1 rounded-full border ${
+                        isDarkMode ? 'bg-white/[0.04] border-white/10' : 'bg-[#f8f9fb] border-black/[0.07]'
                       }`}
                     >
-                      <button
-                        type="button"
-                        data-testid="meet-later-btn"
-                        onClick={createLaterMeeting}
-                        className={`w-full text-left flex items-center gap-3 px-3.5 py-2 rounded-full text-sm ${
-                          isDarkMode ? 'hover:bg-white/10 text-white/90' : 'hover:bg-gray-100 text-gray-800'
-                        }`}
-                      >
-                        <Link2 size={16} /> Criar uma reunião para depois
-                      </button>
-                      <button
-                        type="button"
-                        data-testid="meet-instant-btn"
-                        onClick={createInstantMeeting}
-                        className={`w-full text-left flex items-center gap-3 px-3.5 py-2 rounded-full text-sm ${
-                          isDarkMode ? 'hover:bg-white/10 text-white/90' : 'hover:bg-gray-100 text-gray-800'
-                        }`}
-                      >
-                        <Plus size={16} /> Iniciar uma reunião instantânea
-                      </button>
-                      <button
-                        type="button"
-                        data-testid="meet-schedule-btn"
-                        onClick={() => {
-                          setShowNewMeetingMenu(false);
-                          setShowScheduleModal(true);
-                        }}
-                        className={`w-full text-left flex items-center gap-3 px-3.5 py-2 rounded-full text-sm ${
-                          isDarkMode ? 'hover:bg-white/10 text-white/90' : 'hover:bg-gray-100 text-gray-800'
-                        }`}
-                      >
-                        <Calendar size={16} /> Agendar no Google Agenda
-                      </button>
+                      {(
+                        [
+                          { id: 'TRUSTED', label: 'Organização' },
+                          { id: 'OPEN', label: 'Aberta' },
+                          { id: 'RESTRICTED', label: 'Restrita' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={`acc_type_${opt.id}`}
+                          type="button"
+                          onClick={() => setMeetAccessType(opt.id)}
+                          className={`px-3 py-1 rounded-full text-[11px] font-medium transition-colors ${
+                            meetAccessType === opt.id
+                              ? isDarkMode
+                                ? 'bg-[#1a73e8] text-white shadow-xs'
+                                : 'bg-white text-[#174EA6] shadow-xs'
+                              : isDarkMode
+                              ? 'text-white/65 hover:text-white'
+                              : 'text-gray-600 hover:text-gray-900'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
                     </div>
-                  )}
-                </div>
+                  </div>
+                )}
+              </div>
 
-                <div className="flex items-center gap-2 flex-1 min-w-0 w-full sm:w-auto">
-                  <div
-                    className={`flex items-center gap-2.5 border rounded-full px-3.5 py-2 focus-within:border-[#1A73E8] focus-within:ring-1 focus-within:ring-[#1A73E8] flex-1 min-w-0 ${
-                      isDarkMode ? 'border-white/25 bg-white/5' : 'border-gray-300 bg-white'
-                    }`}
-                  >
-                    <Keyboard size={17} className="opacity-55 shrink-0" />
-                    <input
-                      type="text"
-                      data-testid="meet-code-input"
-                      aria-label="Digite um código ou link da reunião"
-                      placeholder="Código ou link"
-                      className="bg-transparent border-none outline-none w-full min-w-0 text-sm"
-                      value={meetingInput}
-                      onChange={(e) => setMeetingInput(e.target.value)}
-                      onKeyDown={(e) => e.key === 'Enter' && joinMeetingByCode(meetingInput)}
-                    />
+              <div className="space-y-3.5">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <div className="relative" ref={menuRef}>
+                    <button
+                      type="button"
+                      data-testid="meet-new-btn"
+                      onClick={() => setShowNewMeetingMenu((v) => !v)}
+                      className={`inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-full font-semibold text-sm whitespace-nowrap shadow-xs transition-colors ${
+                        isDarkMode
+                          ? 'bg-[#8AB4F8] hover:bg-[#AECBFA] text-[#202124]'
+                          : 'bg-[#1A73E8] hover:bg-[#1557B0] text-white'
+                      }`}
+                    >
+                      <Video size={16} />
+                      <span>Nova reunião</span>
+                    </button>
+
+                    {showNewMeetingMenu && (
+                      <div
+                        className={`absolute top-12 left-0 w-72 max-w-[calc(100vw-48px)] rounded-2xl shadow-2xl p-1.5 z-50 border ${
+                          isDarkMode ? 'bg-[#252932] border-white/10' : 'bg-white border-gray-200'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          data-testid="meet-later-btn"
+                          onClick={createLaterMeeting}
+                          className={`w-full text-left flex items-center gap-3 px-3.5 py-2 rounded-full text-sm ${
+                            isDarkMode ? 'hover:bg-white/10 text-white/90' : 'hover:bg-gray-100 text-gray-800'
+                          }`}
+                        >
+                          <Link2 size={16} /> Criar uma reunião para depois
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="meet-instant-btn"
+                          onClick={createInstantMeeting}
+                          className={`w-full text-left flex items-center gap-3 px-3.5 py-2 rounded-full text-sm ${
+                            isDarkMode ? 'hover:bg-white/10 text-white/90' : 'hover:bg-gray-100 text-gray-800'
+                          }`}
+                        >
+                          <Plus size={16} /> Iniciar uma reunião instantânea
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="meet-schedule-btn"
+                          onClick={() => {
+                            setShowNewMeetingMenu(false);
+                            setShowScheduleModal(true);
+                          }}
+                          className={`w-full text-left flex items-center gap-3 px-3.5 py-2 rounded-full text-sm ${
+                            isDarkMode ? 'hover:bg-white/10 text-white/90' : 'hover:bg-gray-100 text-gray-800'
+                          }`}
+                        >
+                          <Calendar size={16} /> Agendar no Google Agenda
+                        </button>
+                      </div>
+                    )}
                   </div>
 
+                  <button
+                    type="button"
+                    onClick={createLaterMeeting}
+                    className={`inline-flex items-center gap-1.5 px-4 py-2.5 rounded-full text-sm font-medium border transition-colors ${
+                      isDarkMode
+                        ? 'border-white/15 bg-white/5 hover:bg-white/10 text-white'
+                        : 'border-black/10 bg-[#f8f9fb] hover:bg-gray-100 text-[#202124]'
+                    }`}
+                  >
+                    <Link2 size={15} />
+                    <span>Criar link</span>
+                  </button>
+                </div>
+
+                {/* Unified Code/Link Pill with integrated Entrar button */}
+                <div
+                  className={`flex items-center gap-2 border rounded-full pl-4 pr-1.5 py-1.5 focus-within:border-[#1A73E8] focus-within:ring-1 focus-within:ring-[#1A73E8] ${
+                    isDarkMode ? 'border-white/20 bg-white/[0.04]' : 'border-black/15 bg-[#f8f9fb] focus-within:bg-white'
+                  }`}
+                >
+                  <Keyboard size={16} className="opacity-55 shrink-0" />
+                  <input
+                    type="text"
+                    data-testid="meet-code-input"
+                    aria-label="Digite um código ou link da reunião"
+                    placeholder="Código ou link da reunião"
+                    className="bg-transparent border-none outline-none w-full min-w-0 text-sm py-1"
+                    value={meetingInput}
+                    onChange={(e) => setMeetingInput(e.target.value)}
+                    onKeyDown={(e) => e.key === 'Enter' && joinMeetingByCode(meetingInput)}
+                  />
                   <button
                     type="button"
                     data-testid="meet-join-btn"
                     disabled={!meetingInput.trim()}
                     onClick={() => joinMeetingByCode(meetingInput)}
-                    className="px-4 py-2 text-sm font-medium text-[#1A73E8] hover:bg-[#1A73E8]/10 rounded-full disabled:opacity-40 whitespace-nowrap shrink-0"
+                    className="px-4 py-1.5 rounded-full text-xs font-semibold bg-[#1A73E8] hover:bg-[#1557B0] text-white disabled:opacity-35 whitespace-nowrap shrink-0 transition-colors"
                   >
-                    Participar
+                    Entrar
                   </button>
                 </div>
               </div>
             </div>
 
-            {/* Right Column: Live Upcoming Meetings from Google Agenda */}
-            <div className="lg:col-span-6">
-              <div
-                className={`rounded-[22px] border p-5 ${
-                  isDarkMode ? 'bg-white/[0.04] border-white/[0.08]' : 'bg-[#F5F5F7] border-black/[0.06]'
-                }`}
-              >
-                <div className="flex items-center justify-between pb-3 mb-3 border-b border-current/10">
-                  <div>
-                    <h2 className="text-sm font-semibold">Reuniões agendadas no Google Agenda</h2>
-                    <p className="text-xs opacity-65">Entre com 1 clique diretamente na sala da equipe</p>
-                  </div>
-                  {onOpenApp && (
-                    <button
-                      type="button"
-                      onClick={() => onOpenApp('calendar')}
-                      className="text-xs font-medium text-[#1A73E8] hover:underline whitespace-nowrap shrink-0"
-                    >
-                      Abrir Agenda
-                    </button>
-                  )}
+            {/* Right Bento Card: Live Upcoming Meetings from Google Agenda */}
+            <div
+              className={`lg:col-span-6 rounded-[24px] border p-6 sm:p-7 flex flex-col shadow-xs ${
+                isDarkMode ? 'bg-[#161b24] border-white/10' : 'bg-white border-black/[0.07]'
+              }`}
+            >
+              <div className="flex items-center justify-between pb-3.5 mb-4 border-b border-current/10">
+                <div>
+                  <h2 className="text-base font-semibold">Próximas reuniões</h2>
+                  <p className={`text-xs ${isDarkMode ? 'text-white/60' : 'text-[#5f6368]'}`}>
+                    Sincronizadas entre todas as agendas
+                  </p>
                 </div>
-
-                {upcomingMeetings.length === 0 ? (
-                  <div className="py-10 text-center space-y-3">
-                    <div className="w-12 h-12 rounded-full bg-[#1A73E8]/10 text-[#1A73E8] flex items-center justify-center mx-auto">
-                      <Calendar size={22} />
-                    </div>
-                    <p className="text-sm font-medium">Nenhuma reunião com Google Meet pendente</p>
-                    <button
-                      type="button"
-                      onClick={() => setShowScheduleModal(true)}
-                      className="px-4 py-2 rounded-lg bg-[#1A73E8] text-white text-xs font-medium"
-                    >
-                      Agendar primeira reunião
-                    </button>
-                  </div>
-                ) : (
-                  <div className="space-y-2.5 max-h-[340px] overflow-y-auto pr-1">
-                    {upcomingMeetings.slice(0, 5).map((ev) => {
-                      const startDate = new Date(ev.start);
-                      const timeLabel = startDate.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
-                      const dayLabel = startDate.toLocaleDateString('pt-BR', { day: '2-digit', month: 'short' });
-                      const officialUrl = buildOfficialMeetUrl(ev.meetLink || ev.meetCode);
-                      return (
-                        <div
-                          key={getCalendarEventKey(ev)}
-                          className={`flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 rounded-xl border transition-colors ${
-                            isDarkMode
-                              ? 'bg-[#202124] border-white/10 hover:border-white/25'
-                              : 'bg-white border-gray-200 hover:border-[#1A73E8]/40'
-                          }`}
-                        >
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-2 text-xs opacity-65 tabular-nums">
-                              <span>{dayLabel}</span>
-                              <span aria-hidden="true">·</span>
-                              <span className="font-semibold text-[#1A73E8]">{timeLabel}</span>
-                              {ev.guests && ev.guests.length > 0 && (
-                                <>
-                                  <span aria-hidden="true">·</span>
-                                  <span>{ev.guests.length} participantes</span>
-                                </>
-                              )}
-                            </div>
-                            <div className="font-medium text-sm truncate mt-0.5">{ev.title}</div>
-                            <div className="flex items-center gap-2 mt-0.5 flex-wrap">
-                              {(ev.accountEmail || ev.accountId) && (
-                                <span
-                                  className={`inline-flex items-center gap-1 px-2 py-0.2 rounded-full border text-[10px] font-medium ${
-                                    isDarkMode ? 'bg-white/5 border-white/10 text-white/80' : 'bg-gray-100 border-gray-200 text-gray-700'
-                                  }`}
-                                >
-                                  <span
-                                    className="w-1.5 h-1.5 rounded-full shrink-0"
-                                    style={{
-                                      backgroundColor:
-                                        meetAccounts.find(
-                                          (a) =>
-                                            normalizeAccountId(a.id || a.email) ===
-                                            normalizeAccountId(ev.accountId || ev.accountEmail || ''),
-                                        )?.color || pickAccountColor(ev.accountEmail || ev.accountId || '', meetAccounts),
-                                    }}
-                                  />
-                                  <span className="truncate max-w-[120px]">
-                                    {formatShortAccountTag(ev.accountEmail || ev.accountId || '')}
-                                  </span>
-                                </span>
-                              )}
-                              <span className="text-[11px] font-mono opacity-55 truncate">{ev.meetCode}</span>
-                            </div>
-                          </div>
-                          <div className="flex items-center gap-2 shrink-0 justify-end">
-                            <button
-                              type="button"
-                              onClick={() => joinMeetingByCode(ev.meetCode, ev.title, ev)}
-                              className={`px-3 py-2 rounded-lg text-xs font-medium whitespace-nowrap border transition-colors ${
-                                isDarkMode
-                                  ? 'border-white/15 hover:bg-white/10 text-white'
-                                  : 'border-gray-300 hover:bg-gray-100 text-[#202124]'
-                              }`}
-                            >
-                              Sala interna
-                            </button>
-                            {officialUrl &&
-                              (isDesktopApp ? (
-                                <button
-                                  type="button"
-                                  onClick={() => openOfficialMeet(officialUrl)}
-                                  className="px-3.5 py-2 rounded-lg bg-[#1A73E8] hover:bg-[#1557B0] text-white text-xs font-semibold whitespace-nowrap inline-flex items-center gap-1.5"
-                                >
-                                  <Video size={13} /> Google Meet
-                                </button>
-                              ) : (
-                                <a
-                                  href={officialUrl}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="px-3.5 py-2 rounded-lg bg-[#1A73E8] hover:bg-[#1557B0] text-white text-xs font-semibold whitespace-nowrap inline-flex items-center gap-1.5"
-                                >
-                                  Google Meet <ExternalLink size={12} />
-                                </a>
-                              ))}
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
+                {onOpenApp && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenApp('calendar')}
+                    className="px-3 py-1.5 rounded-full text-xs font-semibold text-[#1A73E8] hover:bg-[#1A73E8]/10 whitespace-nowrap shrink-0 transition-colors"
+                  >
+                    Abrir Agenda
+                  </button>
                 )}
               </div>
+
+              {upcomingMeetings.length === 0 ? (
+                <div className="flex-1 py-10 text-center flex flex-col items-center justify-center space-y-3">
+                  <div className="w-12 h-12 rounded-full bg-[#1A73E8]/10 text-[#1A73E8] flex items-center justify-center">
+                    <Calendar size={22} />
+                  </div>
+                  <p className="text-sm font-medium">Nenhuma reunião com Google Meet pendente</p>
+                  <button
+                    type="button"
+                    onClick={() => setShowScheduleModal(true)}
+                    className="px-4 py-2 rounded-full bg-[#1A73E8] hover:bg-[#1557B0] text-white text-xs font-semibold transition-colors"
+                  >
+                    Agendar primeira reunião
+                  </button>
+                </div>
+              ) : (
+                <div className="space-y-3 max-h-[360px] overflow-y-auto pr-1">
+                  {upcomingMeetings.slice(0, 5).map((ev) => {
+                    const startDate = new Date(ev.start);
+                    const timeLabel = startDate.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+                    const dayLabel = startDate.toLocaleDateString('pt-BR', { day: '2-digit', month: 'short' });
+                    const officialUrl = buildOfficialMeetUrl(ev.meetLink || ev.meetCode);
+                    const guestsCount = ev.guests?.length || 0;
+                    const accColor =
+                      meetAccounts.find(
+                        (a) =>
+                          normalizeAccountId(a.id || a.email) ===
+                          normalizeAccountId(ev.accountId || ev.accountEmail || ''),
+                      )?.color || pickAccountColor(ev.accountEmail || ev.accountId || '', meetAccounts);
+                    return (
+                      <div
+                        key={getCalendarEventKey(ev)}
+                        className={`flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-2xl border transition-colors ${
+                          isDarkMode
+                            ? 'bg-white/[0.03] border-white/10 hover:border-white/25'
+                            : 'bg-[#f8f9fb] border-black/[0.06] hover:border-[#1A73E8]/40 hover:bg-white'
+                        }`}
+                      >
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex items-center gap-2 text-xs tabular-nums flex-wrap">
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                                isDarkMode ? 'bg-[#1A73E8]/20 text-[#8AB4F8]' : 'bg-[#E8F0FE] text-[#174EA6]'
+                              }`}
+                            >
+                              {dayLabel} · {timeLabel}
+                            </span>
+                            {guestsCount > 0 && (
+                              <span className={isDarkMode ? 'text-white/60' : 'text-[#5f6368]'}>
+                                {guestsCount} {guestsCount === 1 ? 'participante' : 'participantes'}
+                              </span>
+                            )}
+                          </div>
+                          <div className="font-semibold text-sm truncate">{ev.title}</div>
+                          <div className="flex items-center gap-2 flex-wrap">
+                            {(ev.accountEmail || ev.accountId) && (
+                              <span
+                                className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border text-[10px] font-medium ${
+                                  isDarkMode ? 'bg-white/5 border-white/10 text-white/85' : 'bg-white border-gray-200 text-gray-700'
+                                }`}
+                              >
+                                <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ backgroundColor: accColor }} />
+                                <span className="truncate max-w-[130px]">
+                                  {formatShortAccountTag(ev.accountEmail || ev.accountId || '')}
+                                </span>
+                              </span>
+                            )}
+                            <span className="text-[11px] font-mono opacity-55 truncate">{ev.meetCode}</span>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0 justify-end">
+                          <button
+                            type="button"
+                            onClick={() => joinMeetingByCode(ev.meetCode, ev.title, ev)}
+                            className={`px-3 py-1.5 rounded-full text-xs font-medium whitespace-nowrap border transition-colors ${
+                              isDarkMode
+                                ? 'border-white/15 hover:bg-white/10 text-white/85'
+                                : 'border-black/10 bg-white hover:bg-gray-100 text-[#202124]'
+                            }`}
+                          >
+                            Sala interna
+                          </button>
+                          {officialUrl &&
+                            (isDesktopApp ? (
+                              <button
+                                type="button"
+                                onClick={() => openOfficialMeet(officialUrl)}
+                                className="px-4 py-1.5 rounded-full bg-[#1A73E8] hover:bg-[#1557B0] text-white text-xs font-semibold whitespace-nowrap inline-flex items-center gap-1.5"
+                              >
+                                <Video size={13} /> Entrar
+                              </button>
+                            ) : (
+                              <a
+                                href={officialUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="px-4 py-1.5 rounded-full bg-[#1A73E8] hover:bg-[#1557B0] text-white text-xs font-semibold whitespace-nowrap inline-flex items-center gap-1.5"
+                              >
+                                <Video size={13} /> Entrar
+                              </a>
+                            ))}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           </div>
         </div>

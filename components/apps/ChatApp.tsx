@@ -29,7 +29,7 @@ import {
   type DashboardData,
   type GoogleChatMessage,
 } from '../../utils/GASBridge';
-import { pickAccountColor, type ConnectedAccountRecord } from '../../utils/accountsStore';
+import { formatShortAccountTag, pickAccountColor, type ConnectedAccountRecord } from '../../utils/accountsStore';
 import {
   filterChatSpaces,
   formatChatTimeShort,
@@ -719,80 +719,43 @@ export default function ChatApp({
               })}
             </div>
 
-            {/* Quick Corporate Account Filter Pills */}
-            <div data-testid="chat-account-pills" className="flex flex-wrap items-center gap-1.5 pb-0.5">
-              <button
-                type="button"
-                data-testid="chat-account-pill-all"
-                onClick={() => setSelectedAccountId('all')}
-                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold whitespace-nowrap shrink-0 border transition-colors cursor-pointer ${
-                  selectedAccountId === 'all'
-                    ? isDarkMode
-                      ? 'bg-[#00ac47]/20 border-[#00ac47]/50 text-[#6ee7a7]'
-                      : 'bg-[#e6f4ea] border-[#00ac47]/40 text-[#0d652d]'
-                    : isDarkMode
-                      ? 'bg-white/5 border-white/10 text-white/75 hover:bg-white/10'
-                      : 'bg-gray-50 border-gray-200 text-gray-700 hover:bg-gray-100'
-                }`}
-              >
-                <span>Todas</span>
-                {totalUnreadChats > 0 && (
-                  <span className="px-1.5 py-0.5 leading-none rounded-full text-[10px] tabular-nums bg-[#00ac47] text-white">
-                    {totalUnreadChats}
-                  </span>
-                )}
-              </button>
-              {effectiveAccounts.map((acc) => {
-                const corp = formatCorporateAccountLabel(acc.email, acc.color);
-                const unread = unreadByAccount[acc.id] || 0;
-                const isSelected = selectedAccountId === acc.id;
-                return (
+            {/* Active Account Filter Dismissible Pill (filter controls live in Settings) */}
+            {selectedAccountId !== 'all' && (() => {
+              const selAcc = effectiveAccounts.find((a) => a.id === selectedAccountId);
+              if (!selAcc) return null;
+              const corp = formatCorporateAccountLabel(selAcc.email, selAcc.color);
+              return (
+                <div className="flex items-center">
                   <button
-                    key={acc.id}
                     type="button"
-                    data-testid={`chat-account-pill-${acc.id}`}
-                    title={corp.email}
-                    onClick={() => setSelectedAccountId(isSelected ? 'all' : acc.id)}
-                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium whitespace-nowrap shrink-0 border transition-colors cursor-pointer ${
-                      isSelected
-                        ? isDarkMode
-                          ? 'bg-white/15 border-white/35 text-white'
-                          : 'bg-gray-900 border-gray-900 text-white'
-                        : isDarkMode
-                          ? 'bg-white/[0.04] border-white/10 text-white/80 hover:bg-white/10'
-                          : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-100'
+                    onClick={() => setSelectedAccountId('all')}
+                    title={`Filtrando: ${corp.email} (clique para ver todas)`}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium border transition-colors cursor-pointer ${
+                      isDarkMode
+                        ? 'bg-white/10 hover:bg-white/15 border-white/20 text-white'
+                        : 'bg-gray-100 hover:bg-gray-200 border-gray-200 text-gray-800'
                     }`}
                   >
                     <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: corp.color }} />
-                    <span className="max-w-[130px] truncate">{corp.orgLabel}</span>
-                    {unread > 0 && (
-                      <span
-                        className={`px-1.5 rounded-full text-[10px] font-semibold tabular-nums ${
-                          isSelected
-                            ? 'bg-white/20 text-white'
-                            : isDarkMode
-                              ? 'bg-white/15 text-white'
-                              : 'bg-gray-200 text-gray-800'
-                        }`}
-                      >
-                        {unread}
-                      </span>
-                    )}
+                    <span className="truncate max-w-[140px]">{formatShortAccountTag(corp.email)}</span>
+                    <X className="w-3 h-3 opacity-70 shrink-0" />
                   </button>
-                );
-              })}
-            </div>
+                </div>
+              );
+            })()}
           </div>
 
-          <div className="flex-1 overflow-y-auto p-2 space-y-1">
+          <div className="flex-1 overflow-y-auto p-2 space-y-0.5">
             {filteredSpaces.map((space) => {
               const isActive = activeSpace?.id === space.id;
+              const corp = formatCorporateAccountLabel(space.accountEmail, space.accountColor);
+              const unread = space.unreadCount > 0;
               return (
                 <button
                   key={space.id}
                   type="button"
                   onClick={() => handleSelectSpace(space)}
-                  className={`w-full text-left p-2.5 rounded-xl transition-colors cursor-pointer flex items-start gap-2.5 ${
+                  className={`w-full text-left px-2.5 py-2.5 rounded-2xl transition-colors cursor-pointer flex items-center gap-3 ${
                     isActive
                       ? isDarkMode
                         ? 'bg-[#8ab4f8]/15 text-white'
@@ -803,8 +766,12 @@ export default function ChatApp({
                   }`}
                 >
                   <div
-                    className="w-10 h-10 rounded-xl flex items-center justify-center text-white shrink-0 font-semibold text-sm"
-                    style={{ backgroundColor: space.accountColor || '#00ac47' }}
+                    className="w-10 h-10 rounded-full flex items-center justify-center shrink-0 font-semibold text-sm"
+                    style={
+                      space.spaceType === 'DIRECT_MESSAGE'
+                        ? { backgroundColor: corp.color, color: '#ffffff' }
+                        : { backgroundColor: `${corp.color}20`, color: corp.color }
+                    }
                     aria-hidden="true"
                   >
                     {space.spaceType === 'DIRECT_MESSAGE' ? (
@@ -816,47 +783,37 @@ export default function ChatApp({
 
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-sm font-semibold truncate">{space.displayName}</span>
+                      <span className={`text-[13px] truncate ${unread ? 'font-bold' : 'font-semibold'}`}>
+                        {space.displayName}
+                      </span>
                       <span className={`text-[11px] tabular-nums shrink-0 ${mutedText}`}>
                         {formatChatTimeShort(space.lastMessageTimeMs)}
                       </span>
                     </div>
 
-                    <p className={`text-xs truncate mt-0.5 ${mutedText}`}>
-                      {space.lastMessageSender ? `${space.lastMessageSender}: ` : ''}
-                      {space.lastMessageText || 'Sem mensagens recentes'}
-                    </p>
+                    <div className="flex items-center justify-between gap-2 mt-0.5">
+                      <p className={`text-xs truncate flex-1 ${unread ? (isDarkMode ? 'text-white/90 font-medium' : 'text-[#1f1f1f] font-medium') : mutedText}`}>
+                        {space.lastMessageSender ? `${space.lastMessageSender}: ` : ''}
+                        {space.lastMessageText || 'Sem mensagens recentes'}
+                      </p>
 
-                    <div className="flex items-center justify-between gap-2 mt-1.5">
-                      {(() => {
-                        const corp = formatCorporateAccountLabel(space.accountEmail, space.accountColor);
-                        return (
-                          <span
-                            title={`Conta corporativa: ${corp.email}`}
-                            className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border text-[11px] font-medium truncate max-w-[220px] ${
-                              isDarkMode
-                                ? 'bg-white/[0.06] border-white/10 text-white/85'
-                                : 'bg-gray-100 border-gray-200 text-gray-700'
-                            }`}
-                          >
-                            <span
-                              className="w-2 h-2 rounded-full shrink-0"
-                              style={{ backgroundColor: corp.color }}
-                              aria-hidden="true"
-                            />
-                            <span className="truncate">{corp.email}</span>
-                          </span>
-                        );
-                      })()}
-
-                      {space.unreadCount > 0 && (
+                      {unread && (
                         <span
-                          className="px-1.5 py-0.5 text-[11px] font-semibold tabular-nums rounded-md bg-[#00ac47] text-white shrink-0"
+                          className="w-5 h-5 flex items-center justify-center text-[10px] font-bold tabular-nums rounded-full bg-[#00ac47] text-white shrink-0"
                           aria-label={`${space.unreadCount} mensagens não lidas`}
                         >
                           {space.unreadCount}
                         </span>
                       )}
+                    </div>
+
+                    <div className="flex items-center gap-1.5 mt-0.5">
+                      <span
+                        className="w-1.5 h-1.5 rounded-full shrink-0"
+                        style={{ backgroundColor: corp.color }}
+                        aria-hidden="true"
+                      />
+                      <span className={`text-[10px] truncate ${mutedText}`}>{formatShortAccountTag(corp.email)}</span>
                     </div>
                   </div>
                 </button>
@@ -896,96 +853,117 @@ export default function ChatApp({
           {activeSpace ? (
             <>
               <div
-                className={`px-4 py-3 border-b flex flex-wrap items-center justify-between gap-2 shrink-0 ${borderClass} ${
+                className={`px-4 py-3 border-b flex items-center justify-between gap-3 shrink-0 ${borderClass} ${
                   isDarkMode ? 'bg-[#161b24]' : 'bg-white'
                 }`}
               >
-                <div className="min-w-0">
-                  <h2 className="text-sm sm:text-base font-semibold truncate">
-                    {activeSpace.displayName}
-                  </h2>
-                    <div className="flex flex-wrap items-center gap-2 text-xs mt-1">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div
+                    className="w-9 h-9 rounded-full flex items-center justify-center shrink-0 font-semibold text-xs"
+                    style={
+                      activeSpace.spaceType === 'DIRECT_MESSAGE'
+                        ? { backgroundColor: activeSpace.accountColor || '#00ac47', color: '#ffffff' }
+                        : {
+                            backgroundColor: `${activeSpace.accountColor || '#00ac47'}20`,
+                            color: activeSpace.accountColor || '#00ac47',
+                          }
+                    }
+                    aria-hidden="true"
+                  >
+                    {activeSpace.spaceType === 'DIRECT_MESSAGE' ? (
+                      activeSpace.displayName.charAt(0).toUpperCase()
+                    ) : (
+                      <Hash className="w-4 h-4" />
+                    )}
+                  </div>
+                  <div className="min-w-0">
+                    <h2 className="text-sm sm:text-base font-semibold truncate">
+                      {activeSpace.displayName}
+                    </h2>
+                    <div className="flex items-center gap-2 mt-0.5">
                       {(() => {
                         const corp = formatCorporateAccountLabel(activeSpace.accountEmail, activeSpace.accountColor);
                         return (
                           <span
-                            className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] font-semibold ${
+                            title={corp.email}
+                            className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border text-[11px] font-medium ${
                               isDarkMode
-                                ? 'bg-white/[0.06] border-white/15 text-white/90'
-                                : 'bg-gray-100 border-gray-200 text-gray-800'
+                                ? 'bg-white/[0.06] border-white/10 text-white/85'
+                                : 'bg-gray-100 border-gray-200 text-gray-700'
                             }`}
                           >
                             <span
-                              className="w-2 h-2 rounded-full shrink-0"
+                              className="w-1.5 h-1.5 rounded-full shrink-0"
                               style={{ backgroundColor: corp.color }}
                               aria-hidden="true"
                             />
-                            <span>{corp.email}</span>
+                            <span className="truncate max-w-[160px]">{formatShortAccountTag(corp.email)}</span>
                           </span>
                         );
                       })()}
-
-                      <div ref={membersPopoverRef} className="relative">
-                        <button
-                          type="button"
-                          onClick={() => void handleToggleMembersPopover()}
-                          className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border text-[11px] font-medium transition-colors cursor-pointer ${
-                            isDarkMode
-                              ? 'bg-white/[0.05] hover:bg-white/10 border-white/10 text-white/80'
-                              : 'bg-gray-100 hover:bg-gray-200 border-gray-200 text-gray-700'
-                          }`}
-                        >
-                          <Users className="w-3 h-3" aria-hidden="true" />
-                          <span>
-                            {typeof activeSpace.memberCount === 'number' && activeSpace.memberCount > 0
-                              ? `${activeSpace.memberCount} participantes`
-                              : 'Participantes'}
-                          </span>
-                        </button>
-
-                        {showMembersPopover && (
-                          <div
-                            className={`absolute left-0 top-full mt-1.5 w-64 rounded-2xl border shadow-2xl z-40 p-2.5 space-y-1.5 ${
-                              isDarkMode ? 'bg-[#191f2a] border-white/15 text-white' : 'bg-white border-black/10 text-[#1f1f1f]'
-                            }`}
-                          >
-                            <div className="flex items-center justify-between px-1">
-                              <span className={`text-[11px] font-semibold ${mutedText}`}>Participantes</span>
-                              <button type="button" onClick={() => setShowMembersPopover(false)} className="opacity-60 hover:opacity-100">
-                                <X className="w-3.5 h-3.5" />
-                              </button>
-                            </div>
-                            {loadingMembers ? (
-                              <div className="py-3 flex justify-center">
-                                <Loader2 className="w-4 h-4 animate-spin opacity-60" />
-                              </div>
-                            ) : spaceMembers.length > 0 ? (
-                              <div className="max-h-52 overflow-y-auto space-y-1">
-                                {spaceMembers.map((m) => (
-                                  <div
-                                    key={m.id}
-                                    className="flex items-center gap-2 px-2 py-1 rounded-full text-xs"
-                                  >
-                                    <span className="w-6 h-6 rounded-full bg-[#00ac47]/20 text-[#00ac47] font-semibold flex items-center justify-center shrink-0 text-[10px]">
-                                      {m.displayName.charAt(0).toUpperCase()}
-                                    </span>
-                                    <span className="truncate flex-1">{m.displayName}</span>
-                                  </div>
-                                ))}
-                              </div>
-                            ) : (
-                              <p className={`text-[11px] px-1 py-2 ${mutedText}`}>
-                                Nenhum detalhe extra disponível para este espaço.
-                              </p>
-                            )}
-                          </div>
-                        )}
-                      </div>
                     </div>
+                  </div>
+                </div>
+
+                <div ref={membersPopoverRef} className="relative shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => void handleToggleMembersPopover()}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-medium transition-colors cursor-pointer ${
+                      isDarkMode
+                        ? 'bg-white/[0.05] hover:bg-white/10 border-white/10 text-white/85'
+                        : 'bg-gray-100 hover:bg-gray-200 border-gray-200 text-gray-700'
+                    }`}
+                  >
+                    <Users className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>
+                      {typeof activeSpace.memberCount === 'number' && activeSpace.memberCount > 0
+                        ? `${activeSpace.memberCount} participantes`
+                        : 'Participantes'}
+                    </span>
+                  </button>
+
+                  {showMembersPopover && (
+                    <div
+                      className={`absolute right-0 top-full mt-1.5 w-64 rounded-2xl border shadow-2xl z-40 p-2.5 space-y-1.5 ${
+                        isDarkMode ? 'bg-[#191f2a] border-white/15 text-white' : 'bg-white border-black/10 text-[#1f1f1f]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between px-1">
+                        <span className={`text-[11px] font-semibold ${mutedText}`}>Participantes</span>
+                        <button type="button" onClick={() => setShowMembersPopover(false)} className="opacity-60 hover:opacity-100">
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                      {loadingMembers ? (
+                        <div className="py-3 flex justify-center">
+                          <Loader2 className="w-4 h-4 animate-spin opacity-60" />
+                        </div>
+                      ) : spaceMembers.length > 0 ? (
+                        <div className="max-h-52 overflow-y-auto space-y-1">
+                          {spaceMembers.map((m) => (
+                            <div
+                              key={m.id}
+                              className="flex items-center gap-2 px-2 py-1 rounded-full text-xs"
+                            >
+                              <span className="w-6 h-6 rounded-full bg-[#00ac47]/20 text-[#00ac47] font-semibold flex items-center justify-center shrink-0 text-[10px]">
+                                {m.displayName.charAt(0).toUpperCase()}
+                              </span>
+                              <span className="truncate flex-1">{m.displayName}</span>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <p className={`text-[11px] px-1 py-2 ${mutedText}`}>
+                          Nenhum detalhe extra disponível para este espaço.
+                        </p>
+                      )}
+                    </div>
+                  )}
                 </div>
               </div>
 
-              <div className="flex-1 overflow-y-auto px-4 py-4 space-y-3">
+              <div className={`flex-1 overflow-y-auto px-4 sm:px-6 py-4 ${isDarkMode ? 'bg-[#0f131a]/60' : 'bg-[#f8f9fb]'}`}>
                 {hasOlderMessages && (
                   <div className="flex justify-center">
                     <button
@@ -1015,80 +993,48 @@ export default function ChatApp({
                     Nenhuma mensagem neste espaço ainda. Envie a primeira abaixo.
                   </p>
                 ) : (
-                  activeMessages.map((msg) => (
+                  activeMessages.map((msg, msgIdx) => {
+                    const prevMsg = msgIdx > 0 ? activeMessages[msgIdx - 1] : null;
+                    const isGroupedWithPrev = Boolean(
+                      prevMsg &&
+                      prevMsg.isFromMe === msg.isFromMe &&
+                      prevMsg.senderName === msg.senderName,
+                    );
+                    return (
                     <div
                       key={msg.id}
-                      className={`group flex items-start gap-2.5 ${msg.isFromMe ? 'justify-end' : 'justify-start'}`}
+                      className={`group flex items-end gap-2.5 ${msg.isFromMe ? 'justify-end' : 'justify-start'} ${
+                        msgIdx === 0 ? '' : isGroupedWithPrev ? 'mt-1' : 'mt-3.5'
+                      }`}
                     >
                       {!msg.isFromMe && (
-                        <div
-                          className="w-8 h-8 rounded-full flex items-center justify-center text-xs font-semibold text-white shrink-0 mt-0.5"
-                          style={{ backgroundColor: msg.accountColor || '#1a73e8' }}
-                          aria-hidden="true"
-                        >
-                          {msg.senderInit}
-                        </div>
+                        isGroupedWithPrev ? (
+                          <div className="w-8 shrink-0" aria-hidden="true" />
+                        ) : (
+                          <div
+                            className="w-8 h-8 rounded-full flex items-center justify-center text-xs font-semibold text-white shrink-0"
+                            style={{ backgroundColor: msg.accountColor || '#1a73e8' }}
+                            aria-hidden="true"
+                          >
+                            {msg.senderInit}
+                          </div>
+                        )
                       )}
 
                       <div
-                        className={`max-w-[82%] sm:max-w-[70%] rounded-2xl px-3.5 py-2.5 border ${
+                        className={`max-w-[82%] sm:max-w-[68%] px-4 py-2.5 border ${
                           msg.isFromMe
-                            ? isDarkMode
-                              ? 'bg-[#1e3a5f] border-[#8ab4f8]/30 text-white'
-                              : 'bg-[#e8f0fe] border-[#c2d8fc] text-[#1f1f1f]'
-                            : cardBg
+                            ? 'bg-[#1a73e8] border-[#1a73e8] text-white rounded-[20px] rounded-br-md shadow-xs'
+                            : isDarkMode
+                            ? 'bg-[#1e2532] border-white/10 text-white rounded-[20px] rounded-bl-md'
+                            : 'bg-white border-black/[0.06] text-[#1f1f1f] rounded-[20px] rounded-bl-md shadow-xs'
                         }`}
                       >
-                        <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
-                          <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+                        {!isGroupedWithPrev && !msg.isFromMe && (
+                          <div className="flex items-center justify-between gap-2 mb-1">
                             <span className="text-xs font-semibold truncate">{msg.senderName}</span>
-                            {(() => {
-                              const corp = formatCorporateAccountLabel(
-                                msg.accountEmail || activeSpace.accountEmail,
-                                msg.accountColor || activeSpace.accountColor,
-                              );
-                              return (
-                                <span
-                                  title={`Conta corporativa: ${corp.email}`}
-                                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full border text-[10px] font-medium truncate max-w-[190px] ${
-                                    isDarkMode
-                                      ? 'bg-black/25 border-white/15 text-white/85'
-                                      : 'bg-white/80 border-black/10 text-gray-700'
-                                  }`}
-                                >
-                                  <span
-                                    className="w-1.5 h-1.5 rounded-full shrink-0"
-                                    style={{ backgroundColor: corp.color }}
-                                    aria-hidden="true"
-                                  />
-                                  <span className="truncate">{corp.email}</span>
-                                </span>
-                              );
-                            })()}
                           </div>
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            {msg.threadName && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setReplyThread({
-                                    threadName: msg.threadName!,
-                                    senderName: msg.senderName,
-                                    preview: msg.text.slice(0, 60),
-                                  })
-                                }
-                                title="Responder neste tópico"
-                                className="opacity-0 group-hover:opacity-100 focus:opacity-100 inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-black/10 dark:bg-white/10 hover:bg-black/20 transition-opacity"
-                              >
-                                <CornerDownRight className="w-3 h-3" />
-                                <span>Responder no tópico</span>
-                              </button>
-                            )}
-                            <span className={`text-[11px] tabular-nums ${mutedText} shrink-0`}>
-                              {formatChatTimeShort(msg.timestampMs)}
-                            </span>
-                          </div>
-                        </div>
+                        )}
 
                         {msg.text && (
                           <p className="text-sm whitespace-pre-wrap break-words leading-relaxed">
@@ -1111,9 +1057,11 @@ export default function ChatApp({
                                   target="_blank"
                                   rel="noopener noreferrer"
                                   className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-medium ${
-                                    isDarkMode
+                                    msg.isFromMe
+                                      ? 'bg-white/15 border-white/25 text-white hover:bg-white/25'
+                                      : isDarkMode
                                       ? 'bg-white/10 border-white/15 text-blue-300 hover:bg-white/15'
-                                      : 'bg-white border-black/10 text-blue-700 hover:bg-gray-50'
+                                      : 'bg-gray-50 border-black/10 text-blue-700 hover:bg-gray-100'
                                   }`}
                                 >
                                   <Paperclip className="w-3 h-3 shrink-0" />
@@ -1124,7 +1072,11 @@ export default function ChatApp({
                                 <span
                                   key={`${msg.id}_att_${attIdx}`}
                                   className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] ${
-                                    isDarkMode ? 'bg-white/5 border-white/10' : 'bg-white border-black/10'
+                                    msg.isFromMe
+                                      ? 'bg-white/15 border-white/25 text-white'
+                                      : isDarkMode
+                                      ? 'bg-white/5 border-white/10'
+                                      : 'bg-gray-50 border-black/10'
                                   }`}
                                 >
                                   <Paperclip className="w-3 h-3 shrink-0" />
@@ -1136,30 +1088,66 @@ export default function ChatApp({
                         )}
 
                         {msg.reactions && msg.reactions.length > 0 && (
-                          <div className="flex flex-wrap gap-1 mt-2">
+                          <div className="flex flex-wrap gap-1 mt-1.5">
                             {msg.reactions.map((rx, rxIdx) => (
                               <span
                                 key={`${msg.id}_rx_${rxIdx}`}
                                 className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] border ${
-                                  isDarkMode ? 'bg-white/10 border-white/15' : 'bg-white border-black/10'
+                                  msg.isFromMe
+                                    ? 'bg-white/15 border-white/25 text-white'
+                                    : isDarkMode
+                                    ? 'bg-white/10 border-white/15'
+                                    : 'bg-gray-50 border-black/10'
                                 }`}
                               >
                                 <span>{rx.emoji}</span>
-                                <span className="tabular-nums opacity-75">{rx.count}</span>
+                                <span className="tabular-nums opacity-80">{rx.count}</span>
                               </span>
                             ))}
                           </div>
                         )}
+
+                        <div className="flex items-center justify-end gap-2 mt-1">
+                          {msg.threadName && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setReplyThread({
+                                  threadName: msg.threadName!,
+                                  senderName: msg.senderName,
+                                  preview: msg.text.slice(0, 60),
+                                })
+                              }
+                              title="Responder neste tópico"
+                              className={`opacity-0 group-hover:opacity-100 focus:opacity-100 inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium transition-opacity ${
+                                msg.isFromMe
+                                  ? 'bg-white/20 text-white hover:bg-white/30'
+                                  : 'bg-black/10 dark:bg-white/10 hover:bg-black/20'
+                              }`}
+                            >
+                              <CornerDownRight className="w-2.5 h-2.5" />
+                              <span>Tópico</span>
+                            </button>
+                          )}
+                          <span
+                            className={`text-[10px] tabular-nums shrink-0 ${
+                              msg.isFromMe ? 'text-white/75' : mutedText
+                            }`}
+                          >
+                            {formatChatTimeShort(msg.timestampMs)}
+                          </span>
+                        </div>
                       </div>
                     </div>
-                  ))
+                    );
+                  })
                 )}
                 <div ref={messagesEndRef} />
               </div>
 
               <form
                 onSubmit={handleSendMessage}
-                className={`p-3 sm:p-4 border-t shrink-0 space-y-2 ${borderClass} ${
+                className={`px-4 py-3 border-t shrink-0 space-y-2 ${borderClass} ${
                   isDarkMode ? 'bg-[#161b24]' : 'bg-white'
                 }`}
               >
@@ -1185,110 +1173,100 @@ export default function ChatApp({
                   </div>
                 )}
 
-                <div className="flex items-center justify-between gap-2">
-                  <span className={`inline-flex items-center gap-1.5 text-[11px] ${mutedText}`}>
-                    <span
-                      className="w-2 h-2 rounded-full shrink-0"
-                      style={{ backgroundColor: activeSpace.accountColor || '#00ac47' }}
-                      aria-hidden="true"
-                    />
-                    <span className="truncate">
-                      Enviando por{' '}
-                      <strong className={isDarkMode ? 'text-white' : 'text-[#1f1f1f]'}>{activeSpace.accountEmail}</strong>
-                    </span>
-                  </span>
-                </div>
-
-                <div className="flex items-end gap-2">
-                  <div
-                    className={`flex-1 flex items-end gap-1.5 px-3 py-1.5 rounded-2xl border transition-colors ${
-                      isDarkMode
-                        ? 'bg-white/[0.06] border-white/15 focus-within:border-[#8ab4f8]'
-                        : 'bg-[#f8fafd] border-black/15 focus-within:bg-white focus-within:border-[#1a73e8]'
-                    }`}
-                  >
-                    <div ref={emojiPopoverRef} className="relative pb-1">
-                      <button
-                        type="button"
-                        onClick={() => setShowEmojiPicker((v) => !v)}
-                        title="Inserir emoji"
-                        aria-label="Inserir emoji"
-                        className={`p-1.5 rounded-full transition-colors ${
-                          isDarkMode ? 'hover:bg-white/10 text-white/70' : 'hover:bg-black/5 text-gray-600'
-                        }`}
-                      >
-                        <Smile className="w-4 h-4" />
-                      </button>
-                      {showEmojiPicker && (
-                        <div
-                          className={`absolute left-0 bottom-full mb-2 p-1.5 rounded-2xl border shadow-xl z-40 flex items-center gap-1 ${
-                            isDarkMode ? 'bg-[#191f2a] border-white/15' : 'bg-white border-black/10'
-                          }`}
-                        >
-                          {['👍', '✅', '🙏', '🚀', '👏', '🎉'].map((emo) => (
-                            <button
-                              key={emo}
-                              type="button"
-                              onClick={() => {
-                                const targetId = activeSpace.id;
-                                setDraftBySpaceId((prev) => ({
-                                  ...prev,
-                                  [targetId]: `${prev[targetId] || ''}${emo} `,
-                                }));
-                                setShowEmojiPicker(false);
-                              }}
-                              className="p-1.5 rounded-full hover:bg-blue-500/15 text-sm"
-                            >
-                              {emo}
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-
+                <div
+                  className={`flex items-center gap-1.5 pl-2.5 pr-1.5 py-1.5 rounded-[26px] border shadow-xs transition-colors ${
+                    isDarkMode
+                      ? 'bg-white/[0.06] border-white/15 focus-within:border-[#8ab4f8]'
+                      : 'bg-[#f8f9fb] border-black/10 focus-within:bg-white focus-within:border-[#1a73e8]'
+                  }`}
+                >
+                  <div ref={emojiPopoverRef} className="relative">
                     <button
                       type="button"
-                      disabled={openingDrivePicker}
-                      onClick={() => void handleInsertDriveLink()}
-                      title="Inserir do Google Drive"
-                      aria-label="Inserir do Google Drive"
-                      className={`p-1.5 rounded-full transition-colors pb-1.5 disabled:opacity-50 ${
+                      onClick={() => setShowEmojiPicker((v) => !v)}
+                      title="Inserir emoji"
+                      aria-label="Inserir emoji"
+                      className={`p-1.5 rounded-full transition-colors ${
                         isDarkMode ? 'hover:bg-white/10 text-white/70' : 'hover:bg-black/5 text-gray-600'
                       }`}
                     >
-                      <HardDrive className="w-4 h-4" />
+                      <Smile className="w-4 h-4" />
                     </button>
-
-                    <textarea
-                      rows={1}
-                      value={activeDraftText}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        const targetId = activeSpace.id;
-                        setDraftBySpaceId((prev) => ({ ...prev, [targetId]: val }));
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' && !e.shiftKey) {
-                          e.preventDefault();
-                          void submitChatMessage();
-                        }
-                      }}
-                      placeholder={`Responder em ${activeSpace.displayName}...`}
-                      aria-label="Escrever mensagem no Google Chat"
-                      data-testid="chat-message-input"
-                      className={`flex-1 py-1.5 min-h-[34px] max-h-[120px] text-sm bg-transparent outline-none resize-none leading-snug ${
-                        isDarkMode ? 'text-white placeholder:text-[#9aa0a6]' : 'text-[#1f1f1f] placeholder:text-[#5f6368]'
-                      }`}
-                    />
+                    {showEmojiPicker && (
+                      <div
+                        className={`absolute left-0 bottom-full mb-2 p-1.5 rounded-2xl border shadow-xl z-40 flex items-center gap-1 ${
+                          isDarkMode ? 'bg-[#191f2a] border-white/15' : 'bg-white border-black/10'
+                        }`}
+                      >
+                        {['👍', '✅', '🙏', '🚀', '👏', '🎉'].map((emo) => (
+                          <button
+                            key={emo}
+                            type="button"
+                            onClick={() => {
+                              const targetId = activeSpace.id;
+                              setDraftBySpaceId((prev) => ({
+                                ...prev,
+                                [targetId]: `${prev[targetId] || ''}${emo} `,
+                              }));
+                              setShowEmojiPicker(false);
+                            }}
+                            className="p-1.5 rounded-full hover:bg-blue-500/15 text-sm"
+                          >
+                            {emo}
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </div>
+
+                  <button
+                    type="button"
+                    disabled={openingDrivePicker}
+                    onClick={() => void handleInsertDriveLink()}
+                    title="Inserir do Google Drive"
+                    aria-label="Inserir do Google Drive"
+                    className={`p-1.5 rounded-full transition-colors disabled:opacity-50 ${
+                      isDarkMode ? 'hover:bg-white/10 text-white/70' : 'hover:bg-black/5 text-gray-600'
+                    }`}
+                  >
+                    <HardDrive className="w-4 h-4" />
+                  </button>
+
+                  <span
+                    className="w-2 h-2 rounded-full shrink-0 ml-0.5"
+                    style={{ backgroundColor: activeSpace.accountColor || '#00ac47' }}
+                    title={`Enviando por ${activeSpace.accountEmail}`}
+                  />
+
+                  <textarea
+                    rows={1}
+                    value={activeDraftText}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      const targetId = activeSpace.id;
+                      setDraftBySpaceId((prev) => ({ ...prev, [targetId]: val }));
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !e.shiftKey) {
+                        e.preventDefault();
+                        void submitChatMessage();
+                      }
+                    }}
+                    placeholder={`Responder como ${formatShortAccountTag(activeSpace.accountEmail)}...`}
+                    aria-label="Escrever mensagem no Google Chat"
+                    data-testid="chat-message-input"
+                    className={`flex-1 py-1.5 min-h-[34px] max-h-[120px] text-sm bg-transparent outline-none resize-none leading-snug ${
+                      isDarkMode ? 'text-white placeholder:text-[#9aa0a6]' : 'text-[#1f1f1f] placeholder:text-[#5f6368]'
+                    }`}
+                  />
 
                   <button
                     type="submit"
                     disabled={!activeDraftText.trim() || isSending}
                     aria-label="Enviar mensagem"
-                    title="Enviar mensagem"
+                    title={`Enviar por ${activeSpace.accountEmail}`}
                     data-testid="chat-send-button"
-                    className="w-10 h-10 rounded-full bg-[#00ac47] hover:bg-[#00943d] text-white flex items-center justify-center transition-colors cursor-pointer disabled:opacity-45 shrink-0 shadow-sm"
+                    className="w-9 h-9 rounded-full bg-[#1a73e8] hover:bg-[#1557b0] text-white flex items-center justify-center transition-colors cursor-pointer disabled:opacity-40 shrink-0 shadow-xs"
                   >
                     {isSending ? (
                       <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />

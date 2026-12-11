@@ -51,6 +51,7 @@ import {
   Film,
   MessageSquare,
   Send,
+  Settings,
   UserPlus,
 } from 'lucide-react';
 import { GoogleIcons } from '../GoogleIcons';
@@ -160,10 +161,10 @@ export default function DriveApp({
 
   // Menus & Drawers
   const [showNewMenu, setShowNewMenu] = useState(false);
+  const [showSettingsPopover, setShowSettingsPopover] = useState(false);
+  const [openFilterPopover, setOpenFilterPopover] = useState<'type' | 'owner' | 'modified' | null>(null);
   const [showMobileSidebar, setShowMobileSidebar] = useState(false);
-  const [showDetailsDrawer, setShowDetailsDrawer] = useState<boolean>(() =>
-    typeof window !== 'undefined' ? window.innerWidth >= 1280 : true
-  );
+  const [showDetailsDrawer, setShowDetailsDrawer] = useState<boolean>(false);
   const [detailsTab, setDetailsTab] = useState<'details' | 'activity' | 'comments'>('details');
   const [driveAccounts, setDriveAccounts] = useState<ConnectedAccountRecord[]>(() =>
     bridge.getConnectedAccounts({ capability: 'drive' }),
@@ -1524,6 +1525,8 @@ export default function DriveApp({
         setContextMenu(null);
         setShowNewMenu(false);
         setShowColorPickerForId(null);
+        setShowSettingsPopover(false);
+        setOpenFilterPopover(null);
       }}
     >
       {/* Hidden file inputs (reset value after selection so re-uploading the same file works) */}
@@ -1598,7 +1601,7 @@ export default function DriveApp({
             type="text"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Buscar no Drive (type:pdf, is:starred, is:shared, is:offline)..."
+            placeholder="Buscar"
             className="bg-transparent text-xs outline-none w-full placeholder:text-gray-400 min-w-0"
           />
           {searchQuery && (
@@ -1614,23 +1617,6 @@ export default function DriveApp({
 
         {/* Right Header Controls */}
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-          <button
-            type="button"
-            data-testid="drive-google-picker-btn"
-            onClick={handleOpenGooglePicker}
-            disabled={openingPicker}
-            className={`px-3 h-9 rounded-full border ${borderSubtle} ${hoverItem} transition-colors flex items-center gap-1.5 text-xs font-medium disabled:opacity-60`}
-            aria-label="Selecionar arquivos com Google Picker"
-            title="Abrir seletor oficial do Google Drive (Google Picker)"
-          >
-            {openingPicker ? (
-              <Loader2 size={14} className="animate-spin text-[#1A73E8]" />
-            ) : (
-              <FolderInput size={14} className="text-emerald-500 shrink-0" />
-            )}
-            <span className="hidden lg:inline">Google Picker</span>
-          </button>
-
           <button
             data-testid="drive-refresh-btn"
             onClick={handleRefreshDrive}
@@ -1685,15 +1671,139 @@ export default function DriveApp({
             <Info size={15} />
           </button>
 
-          <button
-            data-testid="drive-shortcuts-btn"
-            onClick={() => setShowShortcutsModal(true)}
-            className={`hidden sm:flex w-9 h-9 rounded-full border ${borderSubtle} ${hoverItem} transition-colors items-center justify-center`}
-            aria-label="Atalhos de teclado"
-            title="Atalhos de teclado (?)"
-          >
-            <HelpCircle size={15} />
-          </button>
+          <div className="relative" onClick={(e) => e.stopPropagation()}>
+            <button
+              type="button"
+              onClick={() => {
+                setShowSettingsPopover((v) => !v);
+                setOpenFilterPopover(null);
+              }}
+              aria-label="Configurações e contas do Google Drive"
+              title="Contas, Google Picker e atalhos"
+              className={`w-9 h-9 rounded-full border ${borderSubtle} transition-colors flex items-center justify-center ${
+                showSettingsPopover ? 'bg-[#1A73E8]/15 text-[#1A73E8] border-[#1A73E8]/40' : hoverItem
+              }`}
+            >
+              <Settings size={15} />
+            </button>
+
+            {showSettingsPopover && (
+              <div
+                className={`absolute right-0 top-full mt-2 w-72 sm:w-80 rounded-2xl border shadow-2xl z-50 p-3.5 space-y-3 ${
+                  isDarkMode ? 'bg-[#1E2025] border-white/15 text-white' : 'bg-white border-gray-200 text-gray-900'
+                }`}
+              >
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className={`text-xs font-semibold ${textMuted}`}>Contas conectadas</span>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        setShowSettingsPopover(false);
+                        await bridge.addGoogleAccount();
+                        await handleRefreshDrive();
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-[#1A73E8] text-white hover:bg-[#1557B0] transition-colors"
+                    >
+                      <UserPlus size={11} />
+                      <span>Conta</span>
+                    </button>
+                  </div>
+
+                  <div data-testid="drive-account-pills" className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      data-testid="drive-account-pill-all"
+                      onClick={() => {
+                        setSelectedAccountId('all');
+                        setSelectedIds([]);
+                        setShowSettingsPopover(false);
+                      }}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-semibold border transition-colors ${
+                        selectedAccountId === 'all'
+                          ? isDarkMode
+                            ? 'bg-blue-500/20 border-blue-400/50 text-blue-300'
+                            : 'bg-[#E8F0FE] border-[#1A73E8]/35 text-[#174EA6]'
+                          : `${borderSubtle} ${textMuted} ${hoverItem}`
+                      }`}
+                    >
+                      <Users size={12} />
+                      <span>Todas as contas</span>
+                    </button>
+
+                    {driveAccountPills.map((acc) => {
+                      const active = selectedAccountId === acc.id;
+                      return (
+                        <button
+                          key={acc.id}
+                          type="button"
+                          data-testid={`drive-account-pill-${acc.id}`}
+                          onClick={() => {
+                            setSelectedAccountId(active ? 'all' : acc.id);
+                            setSelectedIds([]);
+                            setShowSettingsPopover(false);
+                          }}
+                          title={`Filtrar Drive de ${acc.email}`}
+                          className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-medium border transition-colors ${
+                            active
+                              ? isDarkMode
+                                ? 'bg-white/15 border-white/35 text-white'
+                                : 'bg-gray-900 border-gray-900 text-white'
+                              : `${borderSubtle} ${hoverItem}`
+                          }`}
+                        >
+                          <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: acc.color }} />
+                          <span className="truncate max-w-[140px]">{formatShortAccountTag(acc.email)}</span>
+                          {acc.count > 0 && (
+                            <span className="text-[10px] opacity-70 tabular-nums">{acc.count}</span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className={`pt-2.5 border-t ${borderSubtle} space-y-1.5`}>
+                  <button
+                    type="button"
+                    data-testid="drive-google-picker-btn"
+                    onClick={() => {
+                      setShowSettingsPopover(false);
+                      void handleOpenGooglePicker();
+                    }}
+                    disabled={openingPicker}
+                    className={`w-full px-3 py-2 rounded-full ${hoverItem} transition-colors flex items-center justify-between text-xs font-medium disabled:opacity-60`}
+                  >
+                    <span className="flex items-center gap-2">
+                      {openingPicker ? (
+                        <Loader2 size={14} className="animate-spin text-[#1A73E8]" />
+                      ) : (
+                        <FolderInput size={14} className="text-emerald-500 shrink-0" />
+                      )}
+                      <span>Google Picker</span>
+                    </span>
+                    <ChevronRight size={13} className="opacity-50" />
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid="drive-shortcuts-btn"
+                    onClick={() => {
+                      setShowSettingsPopover(false);
+                      setShowShortcutsModal(true);
+                    }}
+                    className={`w-full px-3 py-2 rounded-full ${hoverItem} transition-colors flex items-center justify-between text-xs font-medium`}
+                  >
+                    <span className="flex items-center gap-2">
+                      <HelpCircle size={14} className="opacity-70 shrink-0" />
+                      <span>Atalhos de teclado</span>
+                    </span>
+                    <ChevronRight size={13} className="opacity-50" />
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
 
           <button
             onClick={onClose}
@@ -1758,73 +1868,34 @@ export default function DriveApp({
             }
           }}
         >
-          {/* Multi-Account Unification Bar */}
-          <div
-            data-testid="drive-account-pills"
-            className={`px-3 sm:px-5 py-2 border-b ${borderSubtle} flex items-center gap-1.5 flex-wrap text-xs shrink-0`}
-          >
-            <button
-              type="button"
-              data-testid="drive-account-pill-all"
-              onClick={() => {
-                setSelectedAccountId('all');
-                setSelectedIds([]);
-              }}
-              className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-semibold border transition-colors ${
-                selectedAccountId === 'all'
-                  ? isDarkMode
-                    ? 'bg-blue-500/20 border-blue-400/50 text-blue-300'
-                    : 'bg-[#E8F0FE] border-[#1A73E8]/35 text-[#174EA6]'
-                  : `${borderSubtle} ${textMuted} ${hoverItem}`
-              }`}
-            >
-              <Users size={12} />
-              <span>Todas as contas</span>
-            </button>
-
-            {driveAccountPills.map((acc) => {
-              const active = selectedAccountId === acc.id;
-              return (
+          {/* Active Account Dismissible Chip (Full account bar moved to Settings popover) */}
+          {selectedAccountId !== 'all' && (() => {
+            const activeAcc = driveAccountPills.find((a) => a.id === selectedAccountId);
+            if (!activeAcc) return null;
+            return (
+              <div className={`px-3 sm:px-5 pt-2.5 flex items-center gap-2 shrink-0`}>
                 <button
-                  key={acc.id}
                   type="button"
-                  data-testid={`drive-account-pill-${acc.id}`}
                   onClick={() => {
-                    setSelectedAccountId(active ? 'all' : acc.id);
+                    setSelectedAccountId('all');
                     setSelectedIds([]);
                   }}
-                  title={`Filtrar Drive de ${acc.email}`}
+                  title={`Filtrando Drive de ${activeAcc.email} (clique para ver todas)`}
                   className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-medium border transition-colors ${
-                    active
-                      ? isDarkMode
-                        ? 'bg-white/15 border-white/35 text-white'
-                        : 'bg-gray-900 border-gray-900 text-white'
-                      : `${borderSubtle} ${hoverItem}`
+                    isDarkMode
+                      ? 'bg-white/10 hover:bg-white/15 border-white/20 text-white'
+                      : 'bg-gray-100 hover:bg-gray-200 border-gray-200 text-gray-800'
                   }`}
                 >
-                  <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: acc.color }} />
-                  <span className="truncate max-w-[140px]">{formatShortAccountTag(acc.email)}</span>
-                  {acc.count > 0 && (
-                    <span className="text-[10px] opacity-70 tabular-nums">{acc.count}</span>
-                  )}
+                  <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: activeAcc.color }} />
+                  <span className="truncate max-w-[150px]">{formatShortAccountTag(activeAcc.email)}</span>
+                  <X size={11} className="opacity-70 shrink-0" />
                 </button>
-              );
-            })}
+              </div>
+            );
+          })()}
 
-            <button
-              type="button"
-              onClick={async () => {
-                await bridge.addGoogleAccount();
-                await handleRefreshDrive();
-              }}
-              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium border border-dashed ${borderSubtle} text-[#1A73E8] hover:bg-blue-500/10 transition-colors`}
-            >
-              <UserPlus size={11} />
-              <span>Conta</span>
-            </button>
-          </div>
-
-          {/* SUB-HEADER: Breadcrumbs + Filter Chips + Contextual Action Bar */}
+          {/* SUB-HEADER: Breadcrumbs + Pill Popover Filter Chips */}
           <div className={`px-3 sm:px-5 py-3 border-b ${borderSubtle} flex flex-wrap items-center justify-between gap-2.5 shrink-0`}>
             {/* Breadcrumb Trail or Category Title */}
             <div className="flex items-center gap-1 text-sm font-semibold min-w-0 flex-wrap">
@@ -2075,56 +2146,194 @@ export default function DriveApp({
                 )}
               </div>
             ) : (
-              /* Native Filter Chips Row */
-              <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 text-xs">
-                <select
-                  data-testid="drive-type-filter"
-                  aria-label="Filtrar por tipo"
-                  value={typeFilter}
-                  onChange={(e) => setTypeFilter(e.target.value as DriveFileTypeFilter)}
-                  className={`px-2.5 py-1.5 rounded-xl border ${borderSubtle} ${
-                    isDarkMode ? 'bg-[#20232B]' : 'bg-white'
-                  } outline-none min-h-[30px]`}
-                >
-                  <option value="all">Tipo: Todos</option>
-                  <option value="folder">Pastas</option>
-                  <option value="doc">Documentos</option>
-                  <option value="sheet">Planilhas</option>
-                  <option value="slide">Apresentações</option>
-                  <option value="pdf">PDFs</option>
-                  <option value="image">Imagens</option>
-                  <option value="video">Vídeos</option>
-                </select>
+              /* Native Pill Popover Filter Chips Row */
+              <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 text-xs" onClick={(e) => e.stopPropagation()}>
+                {/* Type Pill Popover */}
+                <div className="relative">
+                  <button
+                    type="button"
+                    data-testid="drive-type-filter"
+                    aria-label="Filtrar por tipo"
+                    onClick={() => setOpenFilterPopover((cur) => (cur === 'type' ? null : 'type'))}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border ${borderSubtle} ${
+                      typeFilter !== 'all'
+                        ? isDarkMode
+                          ? 'bg-blue-500/20 border-blue-400/50 text-blue-300 font-semibold'
+                          : 'bg-[#E8F0FE] border-[#1A73E8]/35 text-[#174EA6] font-semibold'
+                        : `${isDarkMode ? 'bg-[#20232B]' : 'bg-white'} ${hoverItem}`
+                    }`}
+                  >
+                    <span>
+                      {{
+                        all: 'Tipo: Todos',
+                        folder: 'Pastas',
+                        doc: 'Documentos',
+                        sheet: 'Planilhas',
+                        slide: 'Apresentações',
+                        pdf: 'PDFs',
+                        image: 'Imagens',
+                        video: 'Vídeos',
+                      }[typeFilter] || 'Tipo'}
+                    </span>
+                    <ChevronDown size={12} className="opacity-65" />
+                  </button>
+                  {openFilterPopover === 'type' && (
+                    <div
+                      className={`absolute left-0 top-full mt-1.5 w-44 rounded-2xl border shadow-2xl z-40 p-1.5 space-y-0.5 ${
+                        isDarkMode ? 'bg-[#20232B] border-white/15 text-white' : 'bg-white border-gray-200 text-gray-900'
+                      }`}
+                    >
+                      {(
+                        [
+                          { id: 'all', label: 'Todos' },
+                          { id: 'folder', label: 'Pastas' },
+                          { id: 'doc', label: 'Documentos' },
+                          { id: 'sheet', label: 'Planilhas' },
+                          { id: 'slide', label: 'Apresentações' },
+                          { id: 'pdf', label: 'PDFs' },
+                          { id: 'image', label: 'Imagens' },
+                          { id: 'video', label: 'Vídeos' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => {
+                            setTypeFilter(opt.id);
+                            setOpenFilterPopover(null);
+                          }}
+                          className={`w-full text-left px-3 py-1.5 rounded-full text-xs flex items-center justify-between ${
+                            typeFilter === opt.id
+                              ? 'bg-[#1A73E8]/15 text-[#1A73E8] font-semibold'
+                              : hoverItem
+                          }`}
+                        >
+                          <span>{opt.label}</span>
+                          {typeFilter === opt.id && <Check size={12} />}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
 
-                <select
-                  data-testid="drive-owner-filter"
-                  aria-label="Filtrar por proprietário"
-                  value={ownerFilter}
-                  onChange={(e) => setOwnerFilter(e.target.value as DriveOwnerFilter)}
-                  className={`px-2.5 py-1.5 rounded-xl border ${borderSubtle} ${
-                    isDarkMode ? 'bg-[#20232B]' : 'bg-white'
-                  } outline-none min-h-[30px]`}
-                >
-                  <option value="all">Pessoas: Todos</option>
-                  <option value="me">De minha propriedade</option>
-                  <option value="others">Compartilhados comigo</option>
-                </select>
+                {/* Owner Pill Popover */}
+                <div className="relative">
+                  <button
+                    type="button"
+                    data-testid="drive-owner-filter"
+                    aria-label="Filtrar por proprietário"
+                    onClick={() => setOpenFilterPopover((cur) => (cur === 'owner' ? null : 'owner'))}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border ${borderSubtle} ${
+                      ownerFilter !== 'all'
+                        ? isDarkMode
+                          ? 'bg-blue-500/20 border-blue-400/50 text-blue-300 font-semibold'
+                          : 'bg-[#E8F0FE] border-[#1A73E8]/35 text-[#174EA6] font-semibold'
+                        : `${isDarkMode ? 'bg-[#20232B]' : 'bg-white'} ${hoverItem}`
+                    }`}
+                  >
+                    <span>
+                      {{
+                        all: 'Pessoas: Todos',
+                        me: 'Minha propriedade',
+                        others: 'Compartilhados',
+                      }[ownerFilter] || 'Pessoas'}
+                    </span>
+                    <ChevronDown size={12} className="opacity-65" />
+                  </button>
+                  {openFilterPopover === 'owner' && (
+                    <div
+                      className={`absolute left-0 top-full mt-1.5 w-48 rounded-2xl border shadow-2xl z-40 p-1.5 space-y-0.5 ${
+                        isDarkMode ? 'bg-[#20232B] border-white/15 text-white' : 'bg-white border-gray-200 text-gray-900'
+                      }`}
+                    >
+                      {(
+                        [
+                          { id: 'all', label: 'Todos' },
+                          { id: 'me', label: 'De minha propriedade' },
+                          { id: 'others', label: 'Compartilhados comigo' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => {
+                            setOwnerFilter(opt.id);
+                            setOpenFilterPopover(null);
+                          }}
+                          className={`w-full text-left px-3 py-1.5 rounded-full text-xs flex items-center justify-between ${
+                            ownerFilter === opt.id
+                              ? 'bg-[#1A73E8]/15 text-[#1A73E8] font-semibold'
+                              : hoverItem
+                          }`}
+                        >
+                          <span>{opt.label}</span>
+                          {ownerFilter === opt.id && <Check size={12} />}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
 
-                <select
-                  aria-label="Filtrar por data de modificação"
-                  value={modifiedFilter}
-                  onChange={(e) => setModifiedFilter(e.target.value as DriveModifiedFilter)}
-                  className={`px-2.5 py-1.5 rounded-xl border ${borderSubtle} ${
-                    isDarkMode ? 'bg-[#20232B]' : 'bg-white'
-                  } outline-none min-h-[30px]`}
-                >
-                  <option value="any">Modificado: Qualquer data</option>
-                  <option value="today">Hoje</option>
-                  <option value="week">Últimos 7 dias</option>
-                  <option value="month">Últimos 30 dias</option>
-                </select>
+                {/* Modified Pill Popover */}
+                <div className="relative">
+                  <button
+                    type="button"
+                    aria-label="Filtrar por data de modificação"
+                    onClick={() => setOpenFilterPopover((cur) => (cur === 'modified' ? null : 'modified'))}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border ${borderSubtle} ${
+                      modifiedFilter !== 'any'
+                        ? isDarkMode
+                          ? 'bg-blue-500/20 border-blue-400/50 text-blue-300 font-semibold'
+                          : 'bg-[#E8F0FE] border-[#1A73E8]/35 text-[#174EA6] font-semibold'
+                        : `${isDarkMode ? 'bg-[#20232B]' : 'bg-white'} ${hoverItem}`
+                    }`}
+                  >
+                    <span>
+                      {{
+                        any: 'Modificado: Qualquer data',
+                        today: 'Hoje',
+                        week: 'Últimos 7 dias',
+                        month: 'Últimos 30 dias',
+                      }[modifiedFilter] || 'Modificado'}
+                    </span>
+                    <ChevronDown size={12} className="opacity-65" />
+                  </button>
+                  {openFilterPopover === 'modified' && (
+                    <div
+                      className={`absolute left-0 top-full mt-1.5 w-44 rounded-2xl border shadow-2xl z-40 p-1.5 space-y-0.5 ${
+                        isDarkMode ? 'bg-[#20232B] border-white/15 text-white' : 'bg-white border-gray-200 text-gray-900'
+                      }`}
+                    >
+                      {(
+                        [
+                          { id: 'any', label: 'Qualquer data' },
+                          { id: 'today', label: 'Hoje' },
+                          { id: 'week', label: 'Últimos 7 dias' },
+                          { id: 'month', label: 'Últimos 30 dias' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => {
+                            setModifiedFilter(opt.id);
+                            setOpenFilterPopover(null);
+                          }}
+                          className={`w-full text-left px-3 py-1.5 rounded-full text-xs flex items-center justify-between ${
+                            modifiedFilter === opt.id
+                              ? 'bg-[#1A73E8]/15 text-[#1A73E8] font-semibold'
+                              : hoverItem
+                          }`}
+                        >
+                          <span>{opt.label}</span>
+                          {modifiedFilter === opt.id && <Check size={12} />}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
 
-                <div className={`inline-flex items-center rounded-xl border ${borderSubtle} overflow-hidden`}>
+                <div className={`inline-flex items-center rounded-full border ${borderSubtle} overflow-hidden`}>
                   <button
                     data-testid="drive-sort-field-btn"
                     onClick={() => {
@@ -2132,7 +2341,7 @@ export default function DriveApp({
                       else if (sortField === 'date') setSortField('size');
                       else setSortField('name');
                     }}
-                    className={`px-2.5 py-1.5 ${hoverItem} flex items-center gap-1 min-h-[30px]`}
+                    className={`px-3 py-1.5 ${hoverItem} flex items-center gap-1 min-h-[30px]`}
                     title="Alternar critério de ordenação"
                   >
                     <ArrowUpDown size={13} />
@@ -2144,7 +2353,7 @@ export default function DriveApp({
                   <button
                     data-testid="drive-sort-order-btn"
                     onClick={() => setSortOrder((o) => (o === 'asc' ? 'desc' : 'asc'))}
-                    className={`px-2 py-1.5 border-l ${borderSubtle} ${hoverItem} min-h-[30px] flex items-center justify-center`}
+                    className={`px-2.5 py-1.5 border-l ${borderSubtle} ${hoverItem} min-h-[30px] flex items-center justify-center`}
                     aria-label={sortOrder === 'asc' ? 'Ordem crescente' : 'Ordem decrescente'}
                     title={sortOrder === 'asc' ? 'Ordem crescente (A-Z / Mais antigo)' : 'Ordem decrescente (Z-A / Mais recente)'}
                   >
@@ -2156,7 +2365,7 @@ export default function DriveApp({
                   <button
                     data-testid="drive-clear-filters-btn"
                     onClick={handleClearFilters}
-                    className="px-2.5 py-1.5 rounded-xl bg-blue-500/15 text-[#1A73E8] hover:bg-blue-500/25 font-medium min-h-[30px] flex items-center gap-1"
+                    className="px-3 py-1.5 rounded-full bg-blue-500/15 text-[#1A73E8] hover:bg-blue-500/25 font-medium min-h-[30px] flex items-center gap-1"
                   >
                     <X size={12} /> Limpar filtros
                   </button>
@@ -2302,7 +2511,7 @@ export default function DriveApp({
                             onClick={(e) => handleSelectItemClick(e, fld.id)}
                             onDoubleClick={() => handleOpenItem(fld)}
                             onContextMenu={(e) => handleContextMenu(e, fld)}
-                            className={`group p-3.5 rounded-2xl border flex items-center justify-between gap-2 cursor-pointer transition-all ${
+                            className={`group p-3.5 rounded-[20px] border flex items-center justify-between gap-2 cursor-pointer transition-all shadow-xs ${
                               isDropTarget
                                 ? 'bg-blue-500/25 border-blue-400 scale-[1.02]'
                                 : isSelected
@@ -2385,7 +2594,7 @@ export default function DriveApp({
                             onClick={(e) => handleSelectItemClick(e, file.id)}
                             onDoubleClick={() => handleOpenItem(file)}
                             onContextMenu={(e) => handleContextMenu(e, file)}
-                            className={`group rounded-2xl border overflow-hidden flex flex-col cursor-pointer transition-all ${
+                            className={`group rounded-[20px] border overflow-hidden flex flex-col cursor-pointer transition-all shadow-xs ${
                               isSelected
                                 ? 'bg-[#1A73E8]/15 border-[#1A73E8] ring-1 ring-[#1A73E8]'
                                 : `${cardSurface} ${hoverItem}`
@@ -2394,7 +2603,25 @@ export default function DriveApp({
                             {/* File Preview Top Area */}
                             <div
                               className={`h-28 relative flex items-center justify-center overflow-hidden ${
-                                isDarkMode ? 'bg-black/25' : 'bg-gray-100/80'
+                                file.type === 'doc'
+                                  ? isDarkMode
+                                    ? 'bg-blue-500/10'
+                                    : 'bg-blue-50/70'
+                                  : file.type === 'sheet'
+                                  ? isDarkMode
+                                    ? 'bg-emerald-500/10'
+                                    : 'bg-emerald-50/70'
+                                  : file.type === 'slide'
+                                  ? isDarkMode
+                                    ? 'bg-amber-500/10'
+                                    : 'bg-amber-50/70'
+                                  : file.type === 'pdf'
+                                  ? isDarkMode
+                                    ? 'bg-rose-500/10'
+                                    : 'bg-rose-50/70'
+                                  : isDarkMode
+                                  ? 'bg-black/25'
+                                  : 'bg-gray-100/80'
                               }`}
                             >
                               {file.thumbnail && !failedThumbIds[file.id] ? (
@@ -2416,7 +2643,7 @@ export default function DriveApp({
                                 type="button"
                                 onClick={(e) => handleToggleItemCheckbox(e, file.id)}
                                 aria-label={`Selecionar arquivo ${file.name}`}
-                                className={`absolute top-2 left-2 w-6 h-6 rounded-lg border flex items-center justify-center transition-opacity ${
+                                className={`absolute top-2 left-2 w-6 h-6 rounded-full border flex items-center justify-center transition-opacity ${
                                   isSelected
                                     ? 'bg-[#1A73E8] border-[#1A73E8] text-white opacity-100'
                                     : 'bg-black/45 border-white/40 text-white opacity-0 group-hover:opacity-100 focus:opacity-100'
@@ -2431,9 +2658,21 @@ export default function DriveApp({
                                   type="button"
                                   onClick={(e) => {
                                     e.stopPropagation();
+                                    handleDownloadItem(file);
+                                  }}
+                                  className="p-1.5 rounded-full bg-black/60 text-white hover:bg-black/80"
+                                  aria-label={`Fazer download de ${file.name}`}
+                                  title="Download"
+                                >
+                                  <Download size={12} />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
                                     setShareItem(file);
                                   }}
-                                  className="p-1.5 rounded-lg bg-black/60 text-white hover:bg-black/80"
+                                  className="p-1.5 rounded-full bg-black/60 text-white hover:bg-black/80"
                                   aria-label={`Compartilhar ${file.name}`}
                                   title="Compartilhar"
                                 >
@@ -2445,7 +2684,7 @@ export default function DriveApp({
                                     e.stopPropagation();
                                     handleToggleStar(file);
                                   }}
-                                  className="p-1.5 rounded-lg bg-black/60 text-white hover:bg-black/80"
+                                  className="p-1.5 rounded-full bg-black/60 text-white hover:bg-black/80"
                                   aria-label={`Estrela em ${file.name}`}
                                   title="Estrela"
                                 >

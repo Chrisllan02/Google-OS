@@ -10,7 +10,6 @@ import AppViewer from './components/AppViewer';
 const Aurora = lazy(() => import('./components/Aurora'));
 import GoogleLoader from './components/GoogleLoader';
 import PostItBoard from './components/PostItBoard';
-import TasksHomeWidget from './components/TasksHomeWidget';
 import { GoogleIcons, GeminiLogo } from './components/GoogleIcons';
 import {
   bridge,
@@ -28,7 +27,9 @@ import {
   type TaskList,
 } from './utils/GASBridge';
 import {
+  formatShortAccountTag,
   normalizeAccountId,
+  pickAccountColor,
   type ConnectedAccountRecord,
 } from './utils/accountsStore';
 import {
@@ -37,6 +38,7 @@ import {
 } from './utils/multiAccountLogic';
 import { deduplicateCalendarEvents, getCalendarEventKey } from './utils/calendarLogic';
 import { deduplicateAndGroupEmailsByThread, emailBelongsToFolder } from './utils/mailLogic';
+import { isTaskDueToday, isTaskOverdue } from './utils/tasksLogic';
 import {
   DOCK_STORAGE_KEY,
   loadDockAppIds,
@@ -158,9 +160,6 @@ export default function App() {
   const [menuSearchActive, setMenuSearchActive] = useState(false);
   const [homePulse, setHomePulse] = useState(false);
   const homePulseTimeoutRef = useRef<number | null>(null);
-
-  // Home Executive Briefing interactive states
-  const [inboxFilter, setInboxFilter] = useState<'all' | 'priority'>('all');
 
   // Modular Home Layout Engine state (with width span + height in px)
   const [homeModules, setHomeModules] = useState<HomeModuleConfig[]>(() => {
@@ -1918,9 +1917,48 @@ export default function App() {
                     (e: EmailItem) => emailBelongsToFolder(e, 'inbox') && !e.isMuted,
                 );
                 const unreadInboxCount = allEmails.filter((e: EmailItem) => !e.read).length;
-                const filteredEmails = inboxFilter === 'priority'
-                    ? allEmails.filter((e: EmailItem, idx: number) => e.isStarred || e.isImportant || idx < 2 || e.subject?.toLowerCase().includes('urgente') || e.subject?.toLowerCase().includes('revisão'))
-                    : allEmails;
+                const starredInboxCount = allEmails.filter((e: EmailItem) => e.isStarred).length;
+
+                const pendingTasks = allTasks.filter((t: TaskItem) => !t.completed);
+                const pendingTasksCount = pendingTasks.length;
+                const completedTasksCount = allTasks.length - pendingTasksCount;
+                const completionPct = allTasks.length > 0 ? Math.round((completedTasksCount / allTasks.length) * 100) : 0;
+                const overdueTasksCount = allTasks.filter((t: TaskItem) => isTaskOverdue(t.date, t.completed)).length;
+                const dueTodayTasksCount = pendingTasks.filter((t: TaskItem) => isTaskDueToday(t.date)).length;
+
+                const allChatSpaces: ChatSpace[] = data.chatSpaces || [];
+                const unreadChatsCount = allChatSpaces.reduce((acc, s) => acc + Math.max(0, s.unreadCount || 0), 0);
+                const latestChatSpace =
+                    allChatSpaces.find((s) => (s.unreadCount || 0) > 0) || allChatSpaces[0] || null;
+
+                const todayEvents = sortedEvents.filter(
+                    (ev: CalendarEvent) => new Date(ev.start).toDateString() === todayDate.toDateString(),
+                );
+                const todayEventsCount = todayEvents.length;
+                const nextUpcomingEvent =
+                    todayEvents.find((ev: CalendarEvent) => new Date(ev.end).getTime() >= nowMs) || todayEvents[0] || null;
+
+                const mailAccountCounts = new Map<string, { email: string; color: string; unread: number }>();
+                for (const acc of connectedAccounts) {
+                    const key = normalizeAccountId(acc.id || acc.email);
+                    mailAccountCounts.set(key, {
+                        email: acc.email,
+                        color: acc.color || pickAccountColor(acc.email, connectedAccounts),
+                        unread: 0,
+                    });
+                }
+                for (const em of allEmails) {
+                    const key = normalizeAccountId(em.accountId || em.accountEmail || '');
+                    if (!key) continue;
+                    const prev = mailAccountCounts.get(key) || {
+                        email: em.accountEmail || key,
+                        color: pickAccountColor(em.accountEmail || key, connectedAccounts),
+                        unread: 0,
+                    };
+                    if (!em.read) prev.unread += 1;
+                    mailAccountCounts.set(key, prev);
+                }
+                const kpiMailAccounts = Array.from(mailAccountCounts.values()).slice(0, 3);
 
                 const sortedNotes = [...(data.notes || [])]
                     .filter((n: NoteItem) => !n.trashed && !n.archived)
@@ -2492,182 +2530,8 @@ export default function App() {
                         );
                     }
 
-                    if (mod.id === 'tasks') {
-                        return (
-                            <div
-                                key={mod.id}
-                                {...commonDragProps}
-                                style={{ ['--mod-h' as string]: `${mod.height}px` } as React.CSSProperties}
-                                className={`${glassCard} ${dragWrapperClasses} ${isCompactHeight ? 'p-3.5 sm:p-4' : 'p-4 sm:p-5'} h-auto max-h-[440px] md:max-h-none md:h-[var(--mod-h)] flex flex-col`}
-                            >
-                                {renderResizeHandles(mod)}
-                                <TasksHomeWidget
-                                    tasks={allTasks}
-                                    taskLists={data.taskLists || [
-                                        { id: 'default', title: 'Minhas Tarefas' }
-                                    ]}
-                                    darkMode={darkMode}
-                                    textColor={textColor}
-                                    subTextColor={subTextColor}
-                                    cardHeaderBorder={cardHeaderBorder}
-                                    isCompactHeight={isCompactHeight}
-                                    onUpdateTasks={updateTasks}
-                                    onUpdateTaskLists={updateTaskLists}
-                                    onSyncTaskToCalendar={handleSyncTaskToCalendar}
-                                    onOpenApp={openApp}
-                                    playSound={playAgendaSound}
-                                    addToast={addToast}
-                                    moduleDragControls={renderModuleDragControls(mod)}
-                                />
-                            </div>
-                        );
-                    }
-
-                    if (mod.id === 'inbox') {
-                        return (
-                            <div
-                                key={mod.id}
-                                {...commonDragProps}
-                                style={{ ['--mod-h' as string]: `${mod.height}px` } as React.CSSProperties}
-                                className={`${glassCard} ${dragWrapperClasses} ${isCompactHeight ? 'p-3.5 sm:p-4' : 'p-4 sm:p-5'} h-auto max-h-[420px] md:max-h-none md:h-[var(--mod-h)] flex flex-col`}
-                            >
-                                {renderResizeHandles(mod)}
-                                <div className={`flex flex-wrap justify-between items-center pb-2.5 mb-2.5 border-b ${cardHeaderBorder} shrink-0 gap-2`}>
-                                    <div className="flex items-center gap-2 min-w-0">
-                                        {renderModuleDragControls(mod)}
-                                        <div className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${cardIconBadge}`}>
-                                            <GoogleIcons.Gmail className="w-4 h-4" />
-                                        </div>
-                                        <div className="min-w-0">
-                                            <span className={`font-semibold ${textColor} text-sm block leading-none truncate`}>Caixa de Entrada</span>
-                                            <span className={`text-[10px] ${subTextColor} mt-0.5 block truncate`}>
-                                                {unreadInboxCount} não lidas · {allEmails.length} na Entrada
-                                            </span>
-                                        </div>
-                                    </div>
-                                    <div className={`flex items-center p-0.5 rounded-xl text-[11px] font-medium shrink-0 ${darkMode ? 'bg-white/[0.08]' : 'bg-black/[0.05]'}`}>
-                                        <button
-                                            type="button"
-                                            onClick={() => setInboxFilter('all')}
-                                            className={`min-h-[28px] px-3 py-0.5 rounded-[10px] transition-all ${
-                                                inboxFilter === 'all'
-                                                    ? (darkMode ? 'bg-white/15 text-white shadow-xs' : 'bg-white text-[#1D1D1F] shadow-xs')
-                                                    : `${subTextColor} hover:opacity-80`
-                                            }`}
-                                        >
-                                            Todas
-                                        </button>
-                                        <button
-                                            type="button"
-                                            onClick={() => setInboxFilter('priority')}
-                                            className={`min-h-[28px] px-3 py-0.5 rounded-[10px] transition-all ${
-                                                inboxFilter === 'priority'
-                                                    ? (darkMode ? 'bg-white/15 text-white shadow-xs' : 'bg-white text-[#1D1D1F] shadow-xs')
-                                                    : `${subTextColor} hover:opacity-80`
-                                            }`}
-                                        >
-                                            Prioritárias
-                                        </button>
-                                    </div>
-                                </div>
-
-                                <div className="flex-1 overflow-y-auto custom-scrollbar pr-1 min-h-0 grid grid-cols-1 @[520px]:grid-cols-2 gap-1.5 content-start">
-                                    {filteredEmails.length === 0 ? (
-                                        <div className="col-span-full flex flex-col items-center justify-center text-center px-5 py-8">
-                                            <div className={`w-10 h-10 rounded-2xl flex items-center justify-center mb-3 ${darkMode ? 'bg-white/[0.06]' : 'bg-black/[0.04]'}`}>
-                                                <GoogleIcons.Gmail className="w-5 h-5 opacity-85" />
-                                            </div>
-                                            <p className={`text-[13px] font-semibold tracking-[-0.01em] ${textColor}`}>Caixa de entrada vazia</p>
-                                            <p className={`text-xs mt-1 max-w-[260px] leading-relaxed ${subTextColor}`}>
-                                                {cloudUser
-                                                    ? 'Nenhum e-mail encontrado neste filtro.'
-                                                    : 'Conecte sua conta Google para carregar seus e-mails reais do Gmail.'}
-                                            </p>
-                                            {!cloudUser && (
-                                                <button
-                                                    type="button"
-                                                    onClick={handleGoogleSignIn}
-                                                    disabled={authBusy}
-                                                    className={`mt-3.5 min-h-[34px] px-4 py-1.5 rounded-full text-xs font-semibold text-white transition-all active:scale-[0.98] disabled:opacity-60 shadow-sm ${
-                                                        darkMode ? 'bg-[#0A84FF] hover:bg-[#2392FF]' : 'bg-[#0071E3] hover:bg-[#0077ED]'
-                                                    }`}
-                                                >
-                                                    Entrar com o Google
-                                                </button>
-                                            )}
-                                        </div>
-                                    ) : filteredEmails.map((e: EmailItem, idx: number) => {
-                                        const isPriority = e.isImportant || idx === 0 || e.subject?.toLowerCase().includes('urgente');
-                                        return (
-                                            <div
-                                                key={e.threadId || e.id}
-                                                onClick={() => openApp('mail', { ...data, initialEmailId: e.id })}
-                                                className={`p-2.5 glass-item rounded-xl cursor-pointer group transition-all flex items-start gap-2.5 min-w-0 ${!e.read ? 'border-l-2 border-l-blue-500' : 'opacity-85 hover:opacity-100'}`}
-                                            >
-                                                <div className={`w-7 h-7 rounded-full ${e.color || 'bg-blue-600'} text-white text-xs font-semibold flex items-center justify-center shrink-0 mt-0.5 shadow-sm`}>
-                                                    {e.senderInit || e.sender?.[0] || 'G'}
-                                                </div>
-                                                <div className="flex-1 min-w-0">
-                                                    <div className="flex justify-between items-center gap-1 min-w-0">
-                                                        <div className="flex items-center gap-1.5 min-w-0">
-                                                            {isPriority && <span className="w-1.5 h-1.5 rounded-full bg-[#EA4335] shrink-0" title="Prioridade Alta" />}
-                                                            <span className={`${!e.read ? 'font-bold' : 'font-medium'} text-xs ${textColor} truncate`}>{e.sender}</span>
-                                                        </div>
-                                                        <div className="flex items-center gap-0.5 shrink-0">
-                                                            <button
-                                                                type="button"
-                                                                title={e.isStarred ? 'Remover estrela' : 'Com estrela'}
-                                                                aria-label={e.isStarred ? 'Remover estrela' : 'Marcar com estrela'}
-                                                                onClick={async (ev) => {
-                                                                    ev.stopPropagation();
-                                                                    const action = e.isStarred ? 'unstar' : 'star';
-                                                                    const confirmed = await bridge.batchManageEmails([e.id], action);
-                                                                    if (!confirmed) return;
-                                                                    const next = (data.emails || []).map((item: EmailItem) =>
-                                                                        String(item.id) === String(e.id) ? { ...item, isStarred: !item.isStarred } : item
-                                                                    );
-                                                                    updateEmails(next);
-                                                                }}
-                                                                className={`w-7 h-7 flex items-center justify-center rounded ${e.isStarred ? 'text-amber-400' : 'opacity-0 group-hover:opacity-60 hover:!opacity-100'} transition-opacity`}
-                                                            >
-                                                                <Star size={11} fill={e.isStarred ? 'currentColor' : 'none'} />
-                                                            </button>
-                                                            <span className={`text-[10px] ${subTextColor} shrink-0`}>{e.time}</span>
-                                                        </div>
-                                                    </div>
-                                                    <p className={`text-xs ${!e.read ? 'font-semibold' : 'font-normal'} ${textColor} truncate mt-0.5`}>{e.subject}</p>
-                                                    {e.preview && (
-                                                        <p className={`text-[10px] ${subTextColor} truncate mt-0.5`}>{e.preview}</p>
-                                                    )}
-                                                    {e.accountEmail && (
-                                                        <span className={`inline-flex items-center gap-1 text-[10px] ${subTextColor} mt-0.5 truncate max-w-full`}>
-                                                            <span
-                                                                className="w-1.5 h-1.5 rounded-full shrink-0"
-                                                                style={{
-                                                                    backgroundColor:
-                                                                        connectedAccounts.find(
-                                                                            (a) => a.id === normalizeAccountId(e.accountId || e.accountEmail),
-                                                                        )?.color || '#1A73E8',
-                                                                }}
-                                                            />
-                                                            <span className="truncate">{e.accountEmail}</span>
-                                                        </span>
-                                                    )}
-                                                </div>
-                                            </div>
-                                        );
-                                    })}
-                                </div>
-
-                                <button
-                                    type="button"
-                                    onClick={() => openApp('mail', { ...data, initialPane: 'compose' })}
-                                    className="w-full mt-2.5 h-9 rounded-xl text-xs text-[#EA4335] font-medium hover:bg-[#EA4335]/15 transition bg-[#EA4335]/10 border border-[#EA4335]/25 flex items-center justify-center shrink-0"
-                                >
-                                    Escrever novo e-mail
-                                </button>
-                            </div>
-                        );
+                    if (mod.id === 'inbox' || mod.id === 'tasks') {
+                        return null;
                     }
 
                     return (
@@ -2689,12 +2553,306 @@ export default function App() {
                     );
                 };
 
+                const renderHomeKpiGrid = () => {
+                    const ringRadius = 15;
+                    const ringCircumference = 2 * Math.PI * ringRadius;
+                    const ringDashOffset = ringCircumference * (1 - completionPct / 100);
+                    const nextMeetingTime = nextUpcomingEvent
+                        ? new Date(nextUpcomingEvent.start).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', hour12: false })
+                        : '';
+                    const nextMeetingColor = nextUpcomingEvent
+                        ? connectedAccounts.find(
+                              (a) => a.id === normalizeAccountId(nextUpcomingEvent.accountId || nextUpcomingEvent.accountEmail || ''),
+                          )?.color || pickAccountColor(nextUpcomingEvent.accountEmail || nextUpcomingEvent.title, connectedAccounts)
+                        : '#1A73E8';
+
+                    return (
+                        <div
+                            data-testid="home-kpi-grid"
+                            className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 lg:gap-4 w-full"
+                        >
+                            {/* KPI 1: E-mails */}
+                            <button
+                                type="button"
+                                data-testid="home-kpi-mail"
+                                onClick={() => openApp('mail', data)}
+                                className={`${glassCard} p-4 sm:p-5 text-left flex flex-col justify-between gap-3 cursor-pointer hover:scale-[1.01] transition-transform`}
+                            >
+                                <div className="flex items-center justify-between gap-2">
+                                    <div className="flex items-center gap-2.5 min-w-0">
+                                        <div className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 ${cardIconBadge}`}>
+                                            <GoogleIcons.Gmail className="w-4 h-4" />
+                                        </div>
+                                        <span className={`text-sm font-semibold ${textColor}`}>E-mails</span>
+                                    </div>
+                                    <span
+                                        className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${
+                                            unreadInboxCount === 0
+                                                ? darkMode
+                                                    ? 'bg-emerald-500/20 text-emerald-300'
+                                                    : 'bg-emerald-100 text-emerald-700'
+                                                : darkMode
+                                                ? 'bg-blue-500/20 text-blue-300'
+                                                : 'bg-[#E8F0FE] text-[#174EA6]'
+                                        }`}
+                                    >
+                                        {unreadInboxCount === 0 ? 'Em dia' : `${unreadInboxCount} ${unreadInboxCount === 1 ? 'novo' : 'novos'}`}
+                                    </span>
+                                </div>
+
+                                <div>
+                                    <div className="flex items-baseline gap-2">
+                                        <span className={`text-3xl font-bold tracking-tight tabular-nums ${textColor}`}>
+                                            {unreadInboxCount}
+                                        </span>
+                                        <span className={`text-xs font-medium ${subTextColor}`}>
+                                            {unreadInboxCount === 1 ? 'não lido' : 'não lidos'}
+                                        </span>
+                                    </div>
+                                    <p className={`text-xs mt-1 ${subTextColor}`}>
+                                        {allEmails.length} na entrada · {starredInboxCount} com estrela
+                                    </p>
+                                </div>
+
+                                {kpiMailAccounts.length > 0 && (
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                        {kpiMailAccounts.map((acc) => (
+                                            <span
+                                                key={acc.email}
+                                                className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-medium border ${
+                                                    darkMode ? 'bg-white/[0.05] border-white/10 text-white/80' : 'bg-black/[0.03] border-black/10 text-gray-700'
+                                                }`}
+                                            >
+                                                <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ backgroundColor: acc.color }} />
+                                                <span className="truncate max-w-[95px]">{formatShortAccountTag(acc.email)}</span>
+                                                {acc.unread > 0 && <span className="font-semibold tabular-nums">{acc.unread}</span>}
+                                            </span>
+                                        ))}
+                                    </div>
+                                )}
+                            </button>
+
+                            {/* KPI 2: Atividades */}
+                            <button
+                                type="button"
+                                data-testid="home-kpi-tasks"
+                                onClick={() => openApp('tasks')}
+                                className={`${glassCard} p-4 sm:p-5 text-left flex flex-col justify-between gap-3 cursor-pointer hover:scale-[1.01] transition-transform`}
+                            >
+                                <div className="flex items-center justify-between gap-2">
+                                    <div className="flex items-center gap-2.5 min-w-0">
+                                        <div className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 ${cardIconBadge}`}>
+                                            <GoogleIcons.Tasks className="w-4 h-4" />
+                                        </div>
+                                        <span className={`text-sm font-semibold ${textColor}`}>Atividades</span>
+                                    </div>
+                                    <div className="relative w-9 h-9 flex items-center justify-center shrink-0">
+                                        <svg className="w-9 h-9 -rotate-90" viewBox="0 0 38 38">
+                                            <circle
+                                                cx="19"
+                                                cy="19"
+                                                r={ringRadius}
+                                                fill="none"
+                                                strokeWidth="3"
+                                                className={darkMode ? 'stroke-white/10' : 'stroke-black/10'}
+                                            />
+                                            <circle
+                                                cx="19"
+                                                cy="19"
+                                                r={ringRadius}
+                                                fill="none"
+                                                strokeWidth="3"
+                                                strokeLinecap="round"
+                                                strokeDasharray={ringCircumference}
+                                                strokeDashoffset={ringDashOffset}
+                                                className="stroke-[#1A73E8] transition-all duration-500"
+                                            />
+                                        </svg>
+                                        <span className={`absolute text-[9px] font-bold tabular-nums ${textColor}`}>{completionPct}%</span>
+                                    </div>
+                                </div>
+
+                                <div>
+                                    <div className="flex items-baseline gap-2">
+                                        <span className={`text-3xl font-bold tracking-tight tabular-nums ${textColor}`}>
+                                            {pendingTasksCount}
+                                        </span>
+                                        <span className={`text-xs font-medium ${subTextColor}`}>
+                                            {pendingTasksCount === 1 ? 'pendente' : 'pendentes'}
+                                        </span>
+                                    </div>
+                                    <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
+                                        <span
+                                            className={`px-2 py-0.5 rounded-full text-[10px] font-semibold tabular-nums ${
+                                                overdueTasksCount > 0
+                                                    ? darkMode
+                                                        ? 'bg-rose-500/20 text-rose-300'
+                                                        : 'bg-rose-100 text-rose-700'
+                                                    : darkMode
+                                                    ? 'bg-white/10 text-white/65'
+                                                    : 'bg-black/[0.05] text-gray-600'
+                                            }`}
+                                        >
+                                            {overdueTasksCount} {overdueTasksCount === 1 ? 'atrasada' : 'atrasadas'}
+                                        </span>
+                                        <span
+                                            className={`px-2 py-0.5 rounded-full text-[10px] font-semibold tabular-nums ${
+                                                darkMode ? 'bg-blue-500/20 text-blue-300' : 'bg-[#E8F0FE] text-[#174EA6]'
+                                            }`}
+                                        >
+                                            {dueTodayTasksCount} hoje
+                                        </span>
+                                        <span
+                                            className={`px-2 py-0.5 rounded-full text-[10px] font-semibold tabular-nums ${
+                                                darkMode ? 'bg-emerald-500/20 text-emerald-300' : 'bg-emerald-100 text-emerald-700'
+                                            }`}
+                                        >
+                                            {completedTasksCount} {completedTasksCount === 1 ? 'feita' : 'feitas'}
+                                        </span>
+                                    </div>
+                                </div>
+                            </button>
+
+                            {/* KPI 3: Google Chat */}
+                            <button
+                                type="button"
+                                data-testid="home-kpi-chat"
+                                onClick={() => openApp('chat')}
+                                className={`${glassCard} p-4 sm:p-5 text-left flex flex-col justify-between gap-3 cursor-pointer hover:scale-[1.01] transition-transform`}
+                            >
+                                <div className="flex items-center justify-between gap-2">
+                                    <div className="flex items-center gap-2.5 min-w-0">
+                                        <div className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 ${cardIconBadge}`}>
+                                            <GoogleIcons.Chat className="w-4 h-4" />
+                                        </div>
+                                        <span className={`text-sm font-semibold ${textColor}`}>Google Chat</span>
+                                    </div>
+                                    <span
+                                        className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${
+                                            unreadChatsCount === 0
+                                                ? darkMode
+                                                    ? 'bg-emerald-500/20 text-emerald-300'
+                                                    : 'bg-emerald-100 text-emerald-700'
+                                                : darkMode
+                                                ? 'bg-emerald-500/25 text-emerald-200'
+                                                : 'bg-[#E6F4EA] text-[#0D652D]'
+                                        }`}
+                                    >
+                                        {unreadChatsCount === 0 ? 'Em dia' : `${unreadChatsCount} não lidas`}
+                                    </span>
+                                </div>
+
+                                <div>
+                                    <div className="flex items-baseline gap-2">
+                                        <span className={`text-3xl font-bold tracking-tight tabular-nums ${textColor}`}>
+                                            {unreadChatsCount}
+                                        </span>
+                                        <span className={`text-xs font-medium ${subTextColor}`}>
+                                            {unreadChatsCount === 1 ? 'mensagem nova' : 'mensagens novas'}
+                                        </span>
+                                    </div>
+                                    <p className={`text-xs mt-1 truncate ${subTextColor}`}>
+                                        {latestChatSpace
+                                            ? `${allChatSpaces.length} conversas · ${latestChatSpace.displayName}`
+                                            : `${allChatSpaces.length} conversas ativas`}
+                                    </p>
+                                </div>
+
+                                {allChatSpaces.length > 0 && (
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                        {Array.from(
+                                            new Map(
+                                                allChatSpaces
+                                                    .filter((s) => s.accountEmail)
+                                                    .map((s) => [
+                                                        s.accountEmail.toLowerCase(),
+                                                        {
+                                                            email: s.accountEmail,
+                                                            color: s.accountColor || pickAccountColor(s.accountEmail, connectedAccounts),
+                                                        },
+                                                    ]),
+                                            ).values(),
+                                        )
+                                            .slice(0, 3)
+                                            .map((acc) => (
+                                                <span
+                                                    key={acc.email}
+                                                    className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-medium border ${
+                                                        darkMode ? 'bg-white/[0.05] border-white/10 text-white/80' : 'bg-black/[0.03] border-black/10 text-gray-700'
+                                                    }`}
+                                                >
+                                                    <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ backgroundColor: acc.color }} />
+                                                    <span className="truncate max-w-[95px]">{formatShortAccountTag(acc.email)}</span>
+                                                </span>
+                                            ))}
+                                    </div>
+                                )}
+                            </button>
+
+                            {/* KPI 4: Seu dia */}
+                            <button
+                                type="button"
+                                data-testid="home-kpi-day"
+                                onClick={() => openApp(nextUpcomingEvent?.meetLink ? 'meet' : 'calendar')}
+                                className={`${glassCard} p-4 sm:p-5 text-left flex flex-col justify-between gap-3 cursor-pointer hover:scale-[1.01] transition-transform`}
+                            >
+                                <div className="flex items-center justify-between gap-2">
+                                    <div className="flex items-center gap-2.5 min-w-0">
+                                        <div className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 ${cardIconBadge}`}>
+                                            {nextUpcomingEvent?.meetLink ? (
+                                                <GoogleIcons.Meet className="w-4 h-4" />
+                                            ) : (
+                                                <GoogleIcons.Calendar className="w-4 h-4" />
+                                            )}
+                                        </div>
+                                        <span className={`text-sm font-semibold ${textColor}`}>Seu dia</span>
+                                    </div>
+                                    <span
+                                        className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold tabular-nums ${
+                                            darkMode ? 'bg-white/10 text-white/85' : 'bg-black/[0.05] text-gray-700'
+                                        }`}
+                                    >
+                                        {todayEventsCount} {todayEventsCount === 1 ? 'compromisso' : 'compromissos'}
+                                    </span>
+                                </div>
+
+                                <div>
+                                    <div className="flex items-baseline gap-2">
+                                        <span className={`text-3xl font-bold tracking-tight tabular-nums ${textColor}`}>
+                                            {todayEventsCount}
+                                        </span>
+                                        <span className={`text-xs font-medium ${subTextColor}`}>hoje</span>
+                                    </div>
+                                    {nextUpcomingEvent ? (
+                                        <div className="flex items-center gap-1.5 mt-1.5 min-w-0">
+                                            <span
+                                                className="w-2 h-2 rounded-full shrink-0"
+                                                style={{ backgroundColor: nextMeetingColor }}
+                                            />
+                                            <span className={`text-xs font-semibold tabular-nums shrink-0 ${textColor}`}>
+                                                {nextMeetingTime}
+                                            </span>
+                                            <span className={`text-xs truncate ${subTextColor}`}>{nextUpcomingEvent.title}</span>
+                                            {nextUpcomingEvent.meetLink && (
+                                                <span className="px-1.5 py-0.5 rounded-full text-[9px] font-semibold bg-[#1A73E8]/15 text-[#1A73E8] shrink-0">
+                                                    Meet
+                                                </span>
+                                            )}
+                                        </div>
+                                    ) : (
+                                        <p className={`text-xs mt-1 ${subTextColor}`}>Agenda livre pelo resto do dia</p>
+                                    )}
+                                </div>
+                            </button>
+                        </div>
+                    );
+                };
+
                 const dockedRightModule = homeModules.find((m) => m.dockRight);
                 const isAnyDockedRight = Boolean(dockedRightModule);
                 const rightColSpan: ModuleSpan = isAnyDockedRight ? (dockedRightModule?.span || 4) : 4;
                 const leftColSpan = (12 - rightColSpan) as ModuleSpan;
                 const leftModules = homeModules.filter((m) => !m.dockRight);
-                const leftCardModules = leftModules.filter((m) => m.id !== 'postits');
                 const postItModule = leftModules.find((m) => m.id === 'postits');
 
                 return (
@@ -2704,11 +2862,9 @@ export default function App() {
                                 data-testid="home-active-widgets"
                                 className={`w-full flex-1 md:min-h-0 flex flex-col md:grid md:grid-cols-12 gap-4 lg:gap-5 md:items-stretch transition-all duration-700 ease-[cubic-bezier(0.23,1,0.32,1)] ${widgetTransitionTick > 0 ? (widgetTransitionTick % 2 === 1 ? 'animate-widget-switch-a' : 'animate-widget-switch-b') : ''} ${aiMode ? 'opacity-30 scale-[0.98] blur-sm pointer-events-none' : 'opacity-100 scale-100 blur-0'}`}
                             >
-                                {/* Left / Center Workspace Area (Tasks, Inbox & Floating Post-its filling 100% of left space) */}
+                                {/* Left / Center Workspace Area (Day KPIs Bento + Floating Post-its filling 100% of left space) */}
                                 <div className={`col-span-12 ${getSpanClass(leftColSpan)} w-full md:min-h-0 flex flex-col gap-4 lg:gap-5`}>
-                                    <div className="w-full flex flex-col md:grid md:grid-cols-12 gap-4 lg:gap-5 auto-rows-min shrink-0">
-                                        {leftCardModules.map((mod) => renderModuleById(mod, false))}
-                                    </div>
+                                    {renderHomeKpiGrid()}
                                     {postItModule && (
                                         <div className="w-full md:flex-1 min-h-[260px] flex flex-col">
                                             {renderModuleById(postItModule, true)}
@@ -2726,6 +2882,7 @@ export default function App() {
                                 data-testid="home-active-widgets"
                                 className={`w-full flex-1 md:min-h-0 flex flex-col md:grid md:grid-cols-12 gap-4 lg:gap-5 auto-rows-min transition-all duration-700 ease-[cubic-bezier(0.23,1,0.32,1)] ${widgetTransitionTick > 0 ? (widgetTransitionTick % 2 === 1 ? 'animate-widget-switch-a' : 'animate-widget-switch-b') : ''} ${aiMode ? 'opacity-30 scale-[0.98] blur-sm pointer-events-none' : 'opacity-100 scale-100 blur-0'}`}
                             >
+                                <div className="col-span-12">{renderHomeKpiGrid()}</div>
                                 {homeModules.map((mod) => renderModuleById(mod, false))}
                             </div>
                         )}
