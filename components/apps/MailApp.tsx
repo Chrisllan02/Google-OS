@@ -525,18 +525,67 @@ export default function MailApp({
   }, [accounts]);
 
   const resolveAccountBadge = (email?: EmailItem | null): { color: string; shortTag: string; fullEmail: string } | null => {
-    if (!email || email.isDemo) return null;
+    if (!email) return null;
     const accId = normalizeAccountId(email.accountId || email.accountEmail || '');
-    if (!accId || accId === 'local') return null;
+    if (!accId || accId === 'local' || accId === 'demo') return null;
     const record = accountById.get(accId);
     const fullEmail = record?.email || email.accountEmail || accId;
     if (!fullEmail.includes('@')) return null;
     return {
-      color: record?.color || pickAccountColor(accId),
+      color: record?.color || pickAccountColor(accId, accounts),
       shortTag: formatShortAccountTag(fullEmail),
       fullEmail,
     };
   };
+
+  const mailboxAccountPills = useMemo(() => {
+    const map = new Map<
+      string,
+      { id: string; email: string; color: string; shortTag: string; unreadCount: number }
+    >();
+    for (const acc of accounts) {
+      const id = normalizeAccountId(acc.id || acc.email);
+      if (!id || id === 'local' || id === 'demo') continue;
+      map.set(id, {
+        id,
+        email: acc.email || id,
+        color: acc.color || pickAccountColor(id, accounts),
+        shortTag: formatShortAccountTag(acc.email || id),
+        unreadCount: 0,
+      });
+    }
+    let totalUnread = 0;
+    for (const item of emails) {
+      const isUnreadInbox = emailBelongsToFolder(item, 'inbox') && !item.read;
+      if (isUnreadInbox) totalUnread += 1;
+      const rawId = normalizeAccountId(item.accountId || item.accountEmail || '');
+      if (!rawId || rawId === 'local' || rawId === 'demo' || !rawId.includes('@')) continue;
+      let entry = map.get(rawId);
+      if (!entry) {
+        const emailAddr = item.accountEmail || rawId;
+        entry = {
+          id: rawId,
+          email: emailAddr,
+          color: pickAccountColor(rawId, accounts),
+          shortTag: formatShortAccountTag(emailAddr),
+          unreadCount: 0,
+        };
+        map.set(rawId, entry);
+      }
+      if (isUnreadInbox) {
+        entry.unreadCount += 1;
+      }
+    }
+    return {
+      totalUnread,
+      items: Array.from(map.values()),
+    };
+  }, [accounts, emails]);
+
+  const selectedPillAccount =
+    selectedAccountId !== 'all'
+      ? mailboxAccountPills.items.find((a) => a.id === selectedAccountId) || null
+      : null;
 
   const isGmailConnected = Boolean(hasWorkspaceToken) || syncMeta.connected || accounts.some((a) => a.status === 'connected');
   const connectedAccountEmail = syncMeta.accountEmail || cloudUser?.email || data?.user?.email || '';
@@ -2497,14 +2546,14 @@ export default function MailApp({
                   : 'bg-gray-100 hover:bg-gray-200 border-gray-200/80 text-gray-800'
               }`}
             >
-              {selectedAccountRecord ? (
+              {selectedAccountRecord || selectedPillAccount ? (
                 <span
                   className="w-2.5 h-2.5 rounded-full shrink-0 ring-2 ring-white/30"
-                  style={{ backgroundColor: selectedAccountRecord.color }}
+                  style={{ backgroundColor: (selectedAccountRecord || selectedPillAccount)!.color }}
                 />
-              ) : accounts.length > 0 ? (
+              ) : (accounts.length > 0 ? accounts : mailboxAccountPills.items).length > 0 ? (
                 <span className="flex items-center -space-x-1 shrink-0">
-                  {accounts.slice(0, 3).map((acc) => (
+                  {(accounts.length > 0 ? accounts : mailboxAccountPills.items).slice(0, 3).map((acc) => (
                     <span
                       key={`hdr_dot_${acc.id}`}
                       className="w-2.5 h-2.5 rounded-full ring-1 ring-white/80"
@@ -2516,12 +2565,12 @@ export default function MailApp({
                 <Users size={14} className="opacity-70 shrink-0" />
               )}
               <span className="hidden sm:inline max-w-[110px] truncate">
-                {selectedAccountRecord
-                  ? formatShortAccountTag(selectedAccountRecord.email)
-                  : accounts.length > 1
-                  ? `Todas (${accounts.length})`
-                  : accounts.length === 1
-                  ? formatShortAccountTag(accounts[0].email)
+                {selectedAccountRecord || selectedPillAccount
+                  ? formatShortAccountTag((selectedAccountRecord || selectedPillAccount)!.email)
+                  : (accounts.length > 0 ? accounts : mailboxAccountPills.items).length > 1
+                  ? `Todas (${(accounts.length > 0 ? accounts : mailboxAccountPills.items).length})`
+                  : (accounts.length > 0 ? accounts : mailboxAccountPills.items).length === 1
+                  ? formatShortAccountTag((accounts.length > 0 ? accounts : mailboxAccountPills.items)[0].email)
                   : 'Contas'}
               </span>
               <ChevronDown size={12} className="opacity-60 shrink-0" />
@@ -3001,8 +3050,102 @@ export default function MailApp({
               </div>
             )}
 
+            {/* Unified Multi-Account Inbox Pills */}
+            <div
+              data-testid="mail-account-pills"
+              className={`flex flex-wrap items-center gap-1.5 px-4 py-2 border-t ${
+                isDarkMode ? 'border-white/5 bg-white/[0.015]' : 'border-gray-100 bg-gray-50/70'
+              }`}
+            >
+              <button
+                type="button"
+                data-testid="mail-account-pill-all"
+                onClick={() => {
+                  setSelectedAccountId('all');
+                  setSelectedEmailIds(new Set());
+                }}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold whitespace-nowrap shrink-0 border transition-colors cursor-pointer ${
+                  selectedAccountId === 'all'
+                    ? isDarkMode
+                      ? 'bg-[#8AB4F8]/20 border-[#8AB4F8]/50 text-[#8AB4F8]'
+                      : 'bg-[#E8F0FE] border-[#1A73E8]/35 text-[#174EA6]'
+                    : isDarkMode
+                    ? 'bg-white/5 border-white/10 text-white/75 hover:bg-white/10'
+                    : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-100'
+                }`}
+              >
+                <Users size={12} className="shrink-0" />
+                <span>Todas as caixas</span>
+                {mailboxAccountPills.totalUnread > 0 && (
+                  <span className="px-1.5 py-0.5 rounded-full text-[10px] leading-none tabular-nums bg-blue-600 text-white">
+                    {mailboxAccountPills.totalUnread}
+                  </span>
+                )}
+              </button>
+
+              {mailboxAccountPills.items.map((acc) => {
+                const isActiveAcc = selectedAccountId === acc.id;
+                return (
+                  <button
+                    key={acc.id}
+                    type="button"
+                    data-testid={`mail-account-pill-${acc.id}`}
+                    title={`Filtrar caixa ${acc.email}`}
+                    onClick={() => {
+                      setSelectedAccountId(isActiveAcc ? 'all' : acc.id);
+                      setSelectedEmailIds(new Set());
+                    }}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium whitespace-nowrap shrink-0 border transition-colors cursor-pointer ${
+                      isActiveAcc
+                        ? isDarkMode
+                          ? 'bg-white/15 border-white/35 text-white'
+                          : 'bg-gray-900 border-gray-900 text-white'
+                        : isDarkMode
+                        ? 'bg-white/[0.04] border-white/10 text-white/80 hover:bg-white/10'
+                        : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-100'
+                    }`}
+                  >
+                    <span
+                      className="w-2 h-2 rounded-full shrink-0"
+                      style={{ backgroundColor: acc.color }}
+                      aria-hidden="true"
+                    />
+                    <span className="max-w-[140px] truncate">{acc.email}</span>
+                    {acc.unreadCount > 0 && (
+                      <span
+                        className={`px-1.5 rounded-full text-[10px] font-semibold tabular-nums ${
+                          isActiveAcc
+                            ? 'bg-white/20 text-white'
+                            : isDarkMode
+                            ? 'bg-white/15 text-white'
+                            : 'bg-gray-200 text-gray-800'
+                        }`}
+                      >
+                        {acc.unreadCount}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+
+              <button
+                type="button"
+                disabled={isAddingAccount}
+                onClick={() => void handleAddOrReconnectAccount(undefined, 'google')}
+                title="Conectar mais uma caixa Google"
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-full text-[11px] font-semibold whitespace-nowrap shrink-0 border border-dashed transition-colors cursor-pointer disabled:opacity-50 ${
+                  isDarkMode
+                    ? 'border-white/20 text-blue-300 hover:bg-white/10'
+                    : 'border-gray-300 text-blue-700 hover:bg-blue-50'
+                }`}
+              >
+                <Plus size={11} />
+                <span>Caixa</span>
+              </button>
+            </div>
+
             {/* Folders & Labels Strip */}
-            <div className="flex items-center gap-1 overflow-x-auto no-scrollbar mask-fade-right px-4 pr-8 py-2">
+            <div className="flex flex-wrap items-center gap-1 px-3 py-1.5">
               {primaryFolders.map((folder) => {
                 const Icon = folder.icon;
                 const active = mailFolder === folder.id;
@@ -3014,7 +3157,7 @@ export default function MailApp({
                       setMailFolder(folder.id);
                       setSelectedEmailIds(new Set());
                     }}
-                    className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-xs font-medium transition-all whitespace-nowrap shrink-0 ${
+                    className={`flex items-center gap-1 px-2 py-1 rounded-full text-[11px] font-medium transition-all whitespace-nowrap shrink-0 ${
                       active
                         ? isDarkMode
                           ? 'bg-[#0A84FF]/20 text-[#64B5FF]'
@@ -3024,11 +3167,11 @@ export default function MailApp({
                         : 'text-[#515154] hover:bg-black/[0.045] hover:text-[#1D1D1F]'
                     }`}
                   >
-                    <Icon size={13} />
+                    <Icon size={12} />
                     <span>{folder.label}</span>
                     {folder.badge > 0 && (
                       <span
-                        className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${
+                        className={`text-[10px] px-1.5 py-0.5 leading-none rounded-full font-bold ${
                           active ? 'bg-blue-500 text-white' : isDarkMode ? 'bg-white/10 text-white/70' : 'bg-gray-200 text-gray-700'
                         }`}
                       >
@@ -3461,18 +3604,18 @@ export default function MailApp({
                           {email.messages && email.messages.length > 1 && (
                             <span className="text-[10px] opacity-50 font-semibold">({email.messages.length})</span>
                           )}
-                          {accountBadge && (selectedAccountId === 'all' || accounts.length > 1) && (
+                          {accountBadge && (
                             <span
-                              title={`Conta: ${accountBadge.fullEmail}`}
-                              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[9px] font-semibold shrink-0 max-w-[110px] truncate ${
-                                isDarkMode ? 'bg-white/10 text-white/80' : 'bg-gray-100 text-gray-700'
+                              title={`Caixa de entrada: ${accountBadge.fullEmail}`}
+                              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-semibold shrink-0 max-w-[135px] truncate border ${
+                                isDarkMode ? 'bg-white/[0.08] border-white/10 text-white/85' : 'bg-gray-100 border-gray-200 text-gray-700'
                               }`}
                             >
                               <span
-                                className="w-1.5 h-1.5 rounded-full shrink-0"
+                                className="w-2 h-2 rounded-full shrink-0"
                                 style={{ backgroundColor: accountBadge.color }}
                               />
-                              <span className="truncate">{accountBadge.shortTag}</span>
+                              <span className="truncate">{accountBadge.fullEmail}</span>
                             </span>
                           )}
                           {email.queuedForSend && (
@@ -4391,11 +4534,18 @@ export default function MailApp({
                             onChange={(e) => setQuickReplyText(e.target.value)}
                           />
                           <div className="flex justify-between items-center gap-2 pt-2 border-t border-white/5">
-                            <span className="text-[10px] opacity-65 truncate">
+                            <span className="text-[11px] flex items-center gap-1.5 truncate">
                               {(() => {
                                 const b = resolveAccountBadge(activeEmail);
-                                if (b) return `Respondendo por ${b.fullEmail}`;
-                                return 'Dica: clique em uma sugestão acima ou digite sua resposta';
+                                if (b) {
+                                  return (
+                                    <span className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border font-medium ${isDarkMode ? 'bg-white/5 border-white/15 text-white/85' : 'bg-gray-100 border-gray-200 text-gray-700'}`}>
+                                      <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: b.color }} />
+                                      <span>Respondendo por {b.fullEmail}</span>
+                                    </span>
+                                  );
+                                }
+                                return <span className="opacity-65">Dica: clique em uma sugestão acima ou digite sua resposta</span>;
                               })()}
                             </span>
                             <button

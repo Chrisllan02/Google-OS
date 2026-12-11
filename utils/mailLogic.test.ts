@@ -1052,6 +1052,8 @@ test('createDemoMailBundle delivers 15 descending inbox conversations with consi
   const updates = filterEmails(bundle.emails, { folder: 'inbox', category: 'updates' });
 
   assert.equal(inbox.length, 15, 'Default inbox demo must showcase 15 conversations');
+  const uniqueAccounts = new Set(inbox.map((e) => e.accountEmail).filter(Boolean));
+  assert.ok(uniqueAccounts.size >= 2, 'Default inbox demo should span multiple accounts for unified view');
   assert.equal(
     primary.length + promotions.length + social.length + updates.length,
     inbox.length,

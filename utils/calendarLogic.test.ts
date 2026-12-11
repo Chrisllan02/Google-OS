@@ -403,6 +403,74 @@ test('findConflictingEvents expands multi-day candidate ranges, monthly recurren
   assert.equal(parsedIcs[0].location, 'Sala Paulista, 4º andar');
 });
 
+test('detectCrossAccountConflicts flags overlapping events across different accounts and ignores same-account or adjacent slots', async () => {
+  const { detectCrossAccountConflicts, getCalendarEventKey } = await import('./calendarLogic');
+  const dayEvents: EnrichedCalendarEvent[] = [
+    {
+      id: 'ev-a1',
+      title: 'Roadmap Q4',
+      start: '2026-12-10T10:30:00.000Z',
+      end: '2026-12-10T11:30:00.000Z',
+      calendarId: 'cal_projetos',
+      accountId: 'consultoria@studio.dev',
+      accountEmail: 'consultoria@studio.dev',
+      busyStatus: 'busy',
+    },
+    {
+      id: 'ev-b1',
+      title: 'Sync Design',
+      start: '2026-12-10T11:00:00.000Z',
+      end: '2026-12-10T11:45:00.000Z',
+      calendarId: 'primary',
+      accountId: 'produto@empresa.com',
+      accountEmail: 'produto@empresa.com',
+      busyStatus: 'busy',
+    },
+    {
+      id: 'ev-b2-same-acc',
+      title: 'Interno Produto',
+      start: '2026-12-10T11:15:00.000Z',
+      end: '2026-12-10T12:00:00.000Z',
+      calendarId: 'primary',
+      accountId: 'produto@empresa.com',
+      accountEmail: 'produto@empresa.com',
+      busyStatus: 'busy',
+    },
+    {
+      id: 'ev-a2-free',
+      title: 'Almoço livre',
+      start: '2026-12-10T11:00:00.000Z',
+      end: '2026-12-10T12:00:00.000Z',
+      calendarId: 'cal_projetos',
+      accountId: 'consultoria@studio.dev',
+      busyStatus: 'free',
+    },
+    {
+      id: 'ev-a3-adjacent',
+      title: 'Próxima call sem conflito',
+      start: '2026-12-10T12:00:00.000Z',
+      end: '2026-12-10T12:30:00.000Z',
+      calendarId: 'cal_projetos',
+      accountId: 'consultoria@studio.dev',
+      busyStatus: 'busy',
+    },
+  ];
+
+  const conflicts = detectCrossAccountConflicts(dayEvents);
+  const keyA1 = getCalendarEventKey(dayEvents[0]);
+  const keyB1 = getCalendarEventKey(dayEvents[1]);
+  const keyB2 = getCalendarEventKey(dayEvents[2]);
+  const keyFree = getCalendarEventKey(dayEvents[3]);
+  const keyAdj = getCalendarEventKey(dayEvents[4]);
+
+  assert.equal(conflicts.get(keyA1)?.length, 2, 'ev-a1 conflicts with ev-b1 and ev-b2 across account boundary');
+  assert.equal(conflicts.get(keyB1)?.length, 1, 'ev-b1 conflicts only with ev-a1, not same-account ev-b2');
+  assert.equal(conflicts.get(keyB1)?.[0].id, 'ev-a1');
+  assert.equal(conflicts.get(keyB2)?.length, 1);
+  assert.equal(conflicts.has(keyFree), false, 'Free events must be ignored');
+  assert.equal(conflicts.has(keyAdj), false, 'Adjacent slots (12:00 == 12:00) must not conflict');
+});
+
 
 
 

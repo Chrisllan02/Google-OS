@@ -2010,6 +2010,12 @@ export function createDemoMailBundle(nowMs = Date.now()): { emails: EmailItem[];
   const encodeDemoBase64 = (text: string): string =>
     typeof btoa === 'function' ? btoa(unescape(encodeURIComponent(text))) : Buffer.from(text, 'utf-8').toString('base64');
 
+  const DEMO_ACCOUNTS = [
+    'produto@empresa.com',
+    'consultoria@studio.dev',
+    'exemplo@demo.local',
+  ] as const;
+
   const mkInbox = (cfg: {
     idx: number;
     offsetMs: number;
@@ -2024,8 +2030,10 @@ export function createDemoMailBundle(nowMs = Date.now()): { emails: EmailItem[];
     starred?: boolean;
     important?: boolean;
     labels?: string[];
+    accountEmail?: string;
     attachment?: { name: string; size: string; mimeType: string; text: string };
   }): EmailItem => {
+    const accountEmail = cfg.accountEmail || DEMO_ACCOUNTS[(cfg.idx - 1) % DEMO_ACCOUNTS.length];
     const ts = nowMs - cfg.offsetMs;
     const catLabel =
       cfg.category === 'promotions'
@@ -2060,7 +2068,7 @@ export function createDemoMailBundle(nowMs = Date.now()): { emails: EmailItem[];
       sender: cfg.sender,
       senderInit: cfg.init,
       senderEmail: cfg.senderEmail,
-      to: 'voce@demo.local',
+      to: accountEmail,
       subject: cfg.subject,
       preview: cfg.preview,
       body: cfg.body,
@@ -2077,8 +2085,8 @@ export function createDemoMailBundle(nowMs = Date.now()): { emails: EmailItem[];
       attachments,
       labels: cfg.labels,
       rawLabelIds: rawLabels,
-      accountId: 'demo',
-      accountEmail: 'exemplo@demo.local',
+      accountId: accountEmail,
+      accountEmail,
       isDemo: true,
     };
   };
@@ -2096,7 +2104,7 @@ export function createDemoMailBundle(nowMs = Date.now()): { emails: EmailItem[];
       sender: 'Mariana Costa',
       senderInit: 'MC',
       senderEmail: 'mariana.costa@produto.demo',
-      to: 'voce@demo.local',
+      to: 'produto@empresa.com',
       cc: 'equipe@produto.demo',
       subject: 'Revisão do lançamento Q1 e metas da semana',
       preview: 'Perfeito! Subi o cronograma atualizado com os marcos da entrega.',
@@ -2112,8 +2120,8 @@ export function createDemoMailBundle(nowMs = Date.now()): { emails: EmailItem[];
       isImportant: true,
       labels: ['demo_lbl_projetos', 'demo_lbl_projetos_q1'],
       rawLabelIds: ['INBOX', 'UNREAD', 'STARRED', 'IMPORTANT', 'CATEGORY_PERSONAL'],
-      accountId: 'demo',
-      accountEmail: 'exemplo@demo.local',
+      accountId: 'produto@empresa.com',
+      accountEmail: 'produto@empresa.com',
       isDemo: true,
       messages: [
         {
@@ -2378,8 +2386,8 @@ export function createDemoMailBundle(nowMs = Date.now()): { emails: EmailItem[];
       category: 'primary',
       read: true,
       rawLabelIds: ['SENT'],
-      accountId: 'demo',
-      accountEmail: 'exemplo@demo.local',
+      accountId: 'produto@empresa.com',
+      accountEmail: 'produto@empresa.com',
       isDemo: true,
     },
     // Draft
@@ -2403,8 +2411,8 @@ export function createDemoMailBundle(nowMs = Date.now()): { emails: EmailItem[];
       category: 'primary',
       read: true,
       rawLabelIds: ['DRAFT'],
-      accountId: 'demo',
-      accountEmail: 'exemplo@demo.local',
+      accountId: 'consultoria@studio.dev',
+      accountEmail: 'consultoria@studio.dev',
       isDemo: true,
     },
   ];

@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import {
-  Plus, Pin, Trash2, Layers, LayoutGrid, ChevronRight, GripHorizontal, ExternalLink
+  Plus, Pin, Trash2, Layers, LayoutGrid, ChevronRight, GripHorizontal
 } from 'lucide-react';
 import { NoteItem } from '../utils/GASBridge';
 
@@ -28,10 +28,12 @@ interface PostItBoardProps {
   subTextColor: string;
   postItPalette: Record<string, PostItStyle>;
   onAddNote: (title: string, content: string, color: string) => Promise<void>;
-  onUpdateNote: (id: number | string, updates: { title?: string; content?: string; color?: string }) => void;
+  onUpdateNote: (
+    id: number | string,
+    updates: { title?: string; content?: string; color?: string; checklist?: NoteItem['checklist'] },
+  ) => void;
   onDeleteNote: (id: number | string, e: React.MouseEvent) => void;
   onTogglePin: (id: number | string, e: React.MouseEvent) => void;
-  onOpenKeep: () => void;
   playSound: (kind: 'tick' | 'select' | 'action') => void;
   moduleDragHandle?: React.ReactNode;
 }
@@ -83,7 +85,6 @@ export default function PostItBoard({
   onUpdateNote,
   onDeleteNote,
   onTogglePin,
-  onOpenKeep,
   playSound,
   moduleDragHandle,
 }: PostItBoardProps) {
@@ -619,8 +620,20 @@ export default function PostItBoard({
     const idStr = String(note.id);
     const lineText = (quickLineInputs[idStr] || '').trim();
     if (!lineText) return;
-    const prefix = note.content && note.content.trim().length > 0 ? `${note.content.trim()}\n• ` : '• ';
-    onUpdateNote(note.id, { content: `${prefix}${lineText}` });
+    if (note.checklist && note.checklist.length > 0) {
+      const nextChecklist = [
+        ...note.checklist,
+        {
+          id: `chk_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          text: lineText,
+          checked: false,
+        },
+      ];
+      onUpdateNote(note.id, { checklist: nextChecklist });
+    } else {
+      const prefix = note.content && note.content.trim().length > 0 ? `${note.content.trim()}\n• ` : '• ';
+      onUpdateNote(note.id, { content: `${prefix}${lineText}` });
+    }
     setQuickLineInputs((prev) => ({ ...prev, [idStr]: '' }));
     playSound('tick');
   };
@@ -676,24 +689,12 @@ export default function PostItBoard({
         <div className="flex items-center gap-1.5 min-w-0">
           {moduleDragHandle}
           <span className={`text-xs font-semibold tracking-tight truncate ${textColor}`}>
-            Mural de Post-its
+            Notas do Keep
           </span>
           <span className={`text-[11px] shrink-0 ${subTextColor}`}>
             ({notes.length})
           </span>
         </div>
-        <button
-          type="button"
-          onClick={() => {
-            playSound('select');
-            onOpenKeep();
-          }}
-          className={`min-h-[28px] px-2.5 py-1 rounded-full text-[11px] font-medium inline-flex items-center gap-1 glass-control transition-all hover:scale-105 active:scale-95 shrink-0 ${textColor}`}
-          title="Abrir Google Keep"
-        >
-          <span>Abrir Keep</span>
-          <ExternalLink size={11} className={subTextColor} />
-        </button>
       </div>
       <div
         ref={boardRef}
@@ -986,18 +987,67 @@ export default function PostItBoard({
                     </div>
                   </div>
 
-                  {/* Editable Content Textarea inside the active Post-it */}
+                  {/* Editable Content & Keep Checklist inside the active Post-it */}
                   {isTopOfStack ? (
                     <>
-                      <textarea
-                        value={note.content || ''}
-                        onChange={(e) => onUpdateNote(note.id, { content: e.target.value })}
-                        placeholder="Clique para escrever ou editar..."
-                        rows={3}
-                        className={`w-full flex-1 bg-transparent border-none outline-none text-xs resize-none leading-relaxed ${
-                          darkMode ? 'text-white/95 placeholder:text-white/60' : 'text-[#202124] placeholder:text-[#5f6368]'
-                        } focus:ring-1 focus:ring-black/15 dark:focus:ring-white/20 rounded px-1 -mx-1 py-0.5 select-text custom-scrollbar`}
-                      />
+                      {note.checklist && note.checklist.length > 0 && (
+                        <div className="space-y-1 max-h-24 overflow-y-auto custom-scrollbar pr-0.5 mb-1">
+                          {note.checklist.map((item) => (
+                            <label
+                              key={item.id}
+                              onClick={(e) => e.stopPropagation()}
+                              className={`flex items-start gap-1.5 text-[11px] leading-snug cursor-pointer select-text ${
+                                item.checked
+                                  ? `${subTextColor} line-through opacity-75`
+                                  : darkMode
+                                  ? 'text-white/90'
+                                  : 'text-[#202124]'
+                              }`}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={Boolean(item.checked)}
+                                onChange={() => {
+                                  const nextChecklist = (note.checklist || []).map((c) =>
+                                    c.id === item.id ? { ...c, checked: !c.checked } : c,
+                                  );
+                                  onUpdateNote(note.id, { checklist: nextChecklist });
+                                  playSound('tick');
+                                }}
+                                className="mt-0.5 rounded border-current accent-[#1A73E8] shrink-0 cursor-pointer"
+                              />
+                              <span className="break-words">{item.text}</span>
+                            </label>
+                          ))}
+                        </div>
+                      )}
+
+                      {(!note.checklist || note.checklist.length === 0 || Boolean(note.content?.trim())) && (
+                        <textarea
+                          value={note.content || ''}
+                          onChange={(e) => onUpdateNote(note.id, { content: e.target.value })}
+                          placeholder="Clique para escrever ou editar..."
+                          rows={note.checklist && note.checklist.length > 0 ? 2 : 3}
+                          className={`w-full flex-1 bg-transparent border-none outline-none text-xs resize-none leading-relaxed ${
+                            darkMode ? 'text-white/95 placeholder:text-white/60' : 'text-[#202124] placeholder:text-[#5f6368]'
+                          } focus:ring-1 focus:ring-black/15 dark:focus:ring-white/20 rounded px-1 -mx-1 py-0.5 select-text custom-scrollbar`}
+                        />
+                      )}
+
+                      {note.labels && note.labels.length > 0 && (
+                        <div className="flex flex-wrap gap-1 mt-1">
+                          {note.labels.slice(0, 3).map((lbl) => (
+                            <span
+                              key={lbl}
+                              className={`px-1.5 py-0.5 rounded-full text-[10px] font-medium ${
+                                darkMode ? 'bg-white/10 text-white/80' : 'bg-black/10 text-[#202124]'
+                              }`}
+                            >
+                              #{lbl}
+                            </span>
+                          ))}
+                        </div>
+                      )}
 
                       {/* Quick Add Item/Line inside existing Post-it */}
                       <div className="mt-1.5 pt-1.5 border-t border-black/10 dark:border-white/10 flex items-center gap-1.5">
@@ -1030,13 +1080,18 @@ export default function PostItBoard({
                       </div>
                     </>
                   ) : (
-                    <p
+                    <div
                       className={`text-xs ${
                         darkMode ? 'text-white/85' : 'text-[#202124]/85'
                       } line-clamp-3 leading-relaxed`}
                     >
-                      {note.content}
-                    </p>
+                      {note.checklist && note.checklist.length > 0
+                        ? note.checklist
+                            .slice(0, 3)
+                            .map((item) => `${item.checked ? '☑' : '☐'} ${item.text}`)
+                            .join(' · ')
+                        : note.content}
+                    </div>
                   )}
                 </div>
 

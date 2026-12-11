@@ -53,7 +53,7 @@ export default function PermissionsApp({
   showToast,
   onOpenApp,
 }: PermissionsAppProps) {
-  const currentUserEmail = data?.user?.email || '';
+  const currentUserEmail = (data?.user?.email || '').trim() || 'visitante@workspace.local';
 
   const [sharedByMe, setSharedByMe] = useState<SharedPermission[]>([]);
   const [sharedWithMe, setSharedWithMe] = useState<SharedPermission[]>([]);
@@ -66,6 +66,7 @@ export default function PermissionsApp({
   const [expiresAt, setExpiresAt] = useState('');
   const [formError, setFormError] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [confirmDriveKey, setConfirmDriveKey] = useState<string | null>(null);
 
   // Filters & search
   const [searchQuery, setSearchQuery] = useState('');
@@ -137,8 +138,9 @@ export default function PermissionsApp({
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
-      if (confirmDeleteId) {
+      if (confirmDeleteId || confirmDriveKey) {
         setConfirmDeleteId(null);
+        setConfirmDriveKey(null);
         return;
       }
       const tag = (document.activeElement?.tagName || '').toLowerCase();
@@ -148,7 +150,7 @@ export default function PermissionsApp({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [confirmDeleteId, onClose]);
+  }, [confirmDeleteId, confirmDriveKey, onClose]);
 
   const handleCreateShare = async (e: FormEvent) => {
     e.preventDefault();
@@ -226,6 +228,7 @@ export default function PermissionsApp({
   const handleRevokeDrivePermission = async (row: DrivePermissionEntry) => {
     try {
       const ok = await bridge.removeDrivePermission(row.fileId, row.email);
+      setConfirmDriveKey(null);
       if (!ok) return;
       toast(`Acesso de ${row.email} ao arquivo "${row.fileName}" removido.`);
       loadPermissions();
@@ -577,10 +580,12 @@ export default function PermissionsApp({
                 </p>
               ) : (
                 <div className="space-y-2 max-h-[240px] overflow-y-auto custom-scrollbar pr-1">
-                  {filteredDriveRows.map((row) => (
+                  {filteredDriveRows.map((row) => {
+                    const rowKey = `${row.fileId}_${row.email}`;
+                    return (
                     <div
-                      key={`${row.fileId}_${row.email}`}
-                      className={`border rounded-xl p-3 text-xs flex flex-wrap items-center justify-between gap-2 ${
+                      key={rowKey}
+                      className={`relative overflow-hidden border rounded-xl p-3 text-xs flex flex-wrap items-center justify-between gap-2 ${
                         isDarkMode
                           ? 'border-white/10 bg-white/[0.02]'
                           : 'border-gray-100 bg-gray-50/70'
@@ -635,7 +640,7 @@ export default function PermissionsApp({
                         </button>
                         <button
                           type="button"
-                          onClick={() => handleRevokeDrivePermission(row)}
+                          onClick={() => setConfirmDriveKey(rowKey)}
                           aria-label={`Remover acesso de ${row.email} em ${row.fileName}`}
                           title="Remover acesso"
                           className="p-1.5 rounded-lg hover:bg-red-500/15 hover:text-red-500 text-gray-400 transition-colors"
@@ -643,8 +648,42 @@ export default function PermissionsApp({
                           <Trash2 size={13} />
                         </button>
                       </div>
+
+                      {confirmDriveKey === rowKey && (
+                        <div
+                          className={`absolute inset-0 rounded-xl flex flex-wrap items-center justify-between gap-2 px-3 py-2 z-10 border-l-4 border-[#EA4335] ${
+                            isDarkMode ? 'bg-[#1D1E22]' : 'bg-white'
+                          }`}
+                        >
+                          <div className="flex items-center gap-1.5 text-xs min-w-0 flex-1">
+                            <ShieldAlert size={14} className="text-[#EA4335] shrink-0" />
+                            <span className="truncate">Remover acesso de {row.email}?</span>
+                          </div>
+                          <div className="flex gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => handleRevokeDrivePermission(row)}
+                              className="bg-[#EA4335] hover:bg-[#d93025] rounded-lg px-2.5 py-1 text-xs font-medium text-white"
+                            >
+                              Remover
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDriveKey(null)}
+                              className={`rounded-lg px-2.5 py-1 text-xs ${
+                                isDarkMode
+                                  ? 'bg-white/10 hover:bg-white/15 text-white'
+                                  : 'bg-gray-100 hover:bg-gray-200 text-gray-700'
+                              }`}
+                            >
+                              Cancelar
+                            </button>
+                          </div>
+                        </div>
+                      )}
                     </div>
-                  ))}
+                  );
+                  })}
                 </div>
               )}
             </section>

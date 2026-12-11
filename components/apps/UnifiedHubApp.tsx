@@ -1203,33 +1203,33 @@ export default function UnifiedHubApp({
               } flex-col min-h-0 border-r ${borderClass}`}
               aria-label="Agenda unificada"
             >
-              <div className={`px-4 py-3 border-b flex items-center justify-between gap-2 shrink-0 ${borderClass}`}>
-                <div className="flex items-center gap-2 min-w-0">
+              <div className={`px-3.5 py-2.5 border-b flex flex-wrap items-center justify-between gap-2 shrink-0 ${borderClass}`}>
+                <div className="flex items-center gap-2 shrink-0">
                   <GoogleIcons.Calendar className="w-5 h-5 shrink-0" />
-                  <h2 className="text-sm font-semibold truncate">Agenda</h2>
-                  <span className={`text-xs tabular-nums ${mutedText}`}>
+                  <h2 className="text-sm font-semibold whitespace-nowrap">Agenda</h2>
+                  <span className={`text-xs tabular-nums whitespace-nowrap ${mutedText}`}>
                     {totals.todayEvents} hoje
                   </span>
                 </div>
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center gap-1.5 shrink-0">
                   <button
                     type="button"
                     onClick={() => setShowNewEventForm((v) => !v)}
                     data-testid="hub-new-event-toggle"
-                    className={`inline-flex items-center gap-1 px-2.5 py-1 min-h-[32px] rounded-lg text-xs font-medium cursor-pointer ${
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 min-h-[30px] rounded-lg text-xs font-medium whitespace-nowrap cursor-pointer ${
                       isDarkMode
                         ? 'bg-[#8ab4f8]/20 text-[#8ab4f8] hover:bg-[#8ab4f8]/30'
                         : 'bg-[#e8f0fe] text-[#1967d2] hover:bg-[#d2e3fc]'
                     }`}
                   >
-                    <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                    <Plus className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                     Novo evento
                   </button>
                   {onOpenApp && (
                     <button
                       type="button"
                       onClick={() => onOpenApp('calendar')}
-                      className="px-2 py-1 min-h-[32px] rounded-lg text-xs font-medium text-[#1a73e8] dark:text-[#8ab4f8] hover:underline cursor-pointer"
+                      className="px-2 py-1 min-h-[30px] rounded-lg text-xs font-medium whitespace-nowrap text-[#1a73e8] dark:text-[#8ab4f8] hover:underline cursor-pointer"
                     >
                       Abrir Agenda
                     </button>

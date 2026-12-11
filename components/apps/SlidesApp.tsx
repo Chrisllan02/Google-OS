@@ -1614,10 +1614,10 @@ export default function SlidesApp({
         </div>
       </div>
 
-      {/* FORMATTING & INSERTION TOOLBAR (Wrapper is relative so popovers sit OUTSIDE overflow-x-auto!) */}
+      {/* FORMATTING & INSERTION TOOLBAR */}
       <div className="relative shrink-0" onClick={(e) => e.stopPropagation()}>
         <div
-          className={`h-11 px-3 flex items-center gap-1 border-b overflow-x-auto whitespace-nowrap ${
+          className={`min-h-11 py-1 px-3 flex flex-wrap items-center gap-1 border-b ${
             isDarkMode ? 'bg-[#232528] border-white/10' : 'bg-[#EDF2FA] border-gray-200'
           }`}
         >

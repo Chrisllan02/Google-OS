@@ -1626,9 +1626,11 @@ class GASBridge {
   // --- CALENDAR ---
   private shouldUseDemoCalendar(): boolean {
     const token = getWorkspaceAccessToken();
-    if (token) return false;
+    if (token || getConnectedAccountIds().length > 0) return false;
     if (this.readStore<boolean>('workspace_calendar_demo_dismissed_v1', false)) return false;
-    return !this.hasStoreKey('workspace_events_v2');
+    if (!this.hasStoreKey('workspace_events_v2')) return true;
+    const stored = this.readStore<CalendarEvent[]>('workspace_events_v2', []);
+    return stored.some((ev) => Boolean((ev as { isDemo?: boolean }).isDemo));
   }
 
   getCalendarSyncMeta(): {
@@ -1805,9 +1807,29 @@ class GASBridge {
   }
   async getAllEvents(): Promise<CalendarEvent[]> {
     if (this.hasStoreKey('workspace_events_v2')) {
-      return Promise.resolve(
-        deduplicateCalendarEvents(this.readStore<CalendarEvent[]>('workspace_events_v2', [])),
-      );
+      const stored = this.readStore<CalendarEvent[]>('workspace_events_v2', []);
+      let changed = false;
+      const upgraded = stored.map((ev) => {
+        if (
+          ev.id === 'demo_ev_overlap' &&
+          (ev as { isDemo?: boolean }).isDemo &&
+          ev.calendarId === 'primary' &&
+          ev.accountEmail !== 'produto@empresa.com'
+        ) {
+          changed = true;
+          return {
+            ...ev,
+            accountId: 'produto@empresa.com',
+            accountEmail: 'produto@empresa.com',
+            accountColor: '#2563EB',
+          };
+        }
+        return ev;
+      });
+      if (changed) {
+        this.writeStoreLocalOnly('workspace_events_v2', upgraded);
+      }
+      return Promise.resolve(deduplicateCalendarEvents(upgraded));
     }
     if (this.shouldUseDemoCalendar()) {
       return Promise.resolve(createDemoCalendarBundle().events);
@@ -3379,6 +3401,26 @@ class GASBridge {
   async getEmails(): Promise<EmailItem[]> {
     const raw = this.readStore<EmailItem[]>('workspace_emails_v2', []);
     if (raw.length > 0) {
+      const needsDemoAccountUpgrade =
+        getConnectedAccountIds().length === 0 &&
+        raw.some((e) => e.isDemo && (e.accountId === 'demo' || e.id === 'demo_m_1b' && e.accountEmail === 'exemplo@demo.local')) &&
+        !raw.some((e) => e.isDemo && e.accountEmail === 'produto@empresa.com');
+      if (needsDemoAccountUpgrade) {
+        const freshDemoById = new Map(createDemoMailBundle().emails.map((d) => [d.id, d]));
+        const upgraded = raw.map((e) => {
+          if (!e.isDemo) return e;
+          const template = freshDemoById.get(e.id);
+          if (!template) return e;
+          return {
+            ...e,
+            accountId: template.accountId,
+            accountEmail: template.accountEmail,
+            to: e.to && e.to !== 'voce@demo.local' ? e.to : template.to,
+          };
+        });
+        this.writeStoreLocalOnly('workspace_emails_v2', upgraded);
+        return Promise.resolve(this.applySnoozeMetadata(deduplicateAndGroupEmailsByThread(upgraded)));
+      }
       return Promise.resolve(this.applySnoozeMetadata(deduplicateAndGroupEmailsByThread(raw)));
     }
     // Graceful offline / no-account degradation: never render an empty blank inbox when disconnected
@@ -6078,16 +6120,19 @@ class GASBridge {
   }
 
   // --- PERMISSÕES DE COMPARTILHAMENTO ---
+  private resolvePermissionOwnerEmail(email: string): string {
+    return (email || '').trim().toLowerCase() || 'visitante@workspace.local';
+  }
+
   async getPermissions(
     currentUserEmail: string,
   ): Promise<{ sharedByMe: SharedPermission[]; sharedWithMe: SharedPermission[] }> {
     const all = this.readStore<SharedPermission[]>('workspace_permissions', []);
-    const normalized = (currentUserEmail || '').trim().toLowerCase();
-    if (!normalized) {
-      return Promise.resolve({ sharedByMe: [], sharedWithMe: [] });
-    }
+    const normalized = this.resolvePermissionOwnerEmail(currentUserEmail);
     return Promise.resolve({
-      sharedByMe: all.filter((p) => (p.ownerEmail || '').trim().toLowerCase() === normalized && p.status === 'ACTIVE'),
+      sharedByMe: all.filter(
+        (p) => this.resolvePermissionOwnerEmail(p.ownerEmail) === normalized && p.status === 'ACTIVE',
+      ),
       sharedWithMe: all.filter(
         (p) => (p.collaboratorEmail || '').trim().toLowerCase() === normalized && p.status === 'ACTIVE',
       ),
@@ -6101,9 +6146,10 @@ class GASBridge {
     expiresAt?: string,
   ): Promise<SharedPermission> {
     const all = this.readStore<SharedPermission[]>('workspace_permissions', []);
+    const resolvedOwner = this.resolvePermissionOwnerEmail(ownerEmail);
     const perm: SharedPermission = {
       id: `perm_${Date.now()}`,
-      ownerEmail,
+      ownerEmail: resolvedOwner,
       collaboratorEmail,
       resourceType,
       accessLevel,

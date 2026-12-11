@@ -593,6 +593,58 @@ export function findConflictingEvents(
   return conflicts;
 }
 
+export function detectCrossAccountConflicts(
+  dayEvents: EnrichedCalendarEvent[],
+): Map<string, EnrichedCalendarEvent[]> {
+  const conflictsByKey = new Map<string, EnrichedCalendarEvent[]>();
+
+  const resolveAccount = (ev: EnrichedCalendarEvent): string => {
+    const raw = (ev.accountId || ev.accountEmail || '').trim().toLowerCase();
+    if (raw) return raw;
+    const calId = (ev.calendarId || '').trim();
+    const sepIdx = calId.indexOf('::');
+    return sepIdx !== -1 ? calId.slice(0, sepIdx).trim().toLowerCase() : '';
+  };
+
+  const candidates = dayEvents
+    .filter((ev) => {
+      if (ev.entryType === 'task') return false;
+      if (ev.busyStatus === 'free') return false;
+      if (ev.isAllDay && ev.entryType !== 'outOfOffice') return false;
+      const account = resolveAccount(ev);
+      if (!account) return false;
+      const s = new Date(ev.start).getTime();
+      const e = new Date(ev.end).getTime();
+      return Number.isFinite(s) && Number.isFinite(e) && e > s;
+    })
+    .map((ev) => ({
+      ev,
+      key: getCalendarEventKey(ev),
+      account: resolveAccount(ev),
+      startMs: new Date(ev.start).getTime(),
+      endMs: new Date(ev.end).getTime(),
+    }));
+
+  for (let i = 0; i < candidates.length; i += 1) {
+    for (let j = i + 1; j < candidates.length; j += 1) {
+      const a = candidates[i];
+      const b = candidates[j];
+      if (a.account === b.account) continue;
+      if (a.startMs < b.endMs && b.startMs < a.endMs) {
+        const listA = conflictsByKey.get(a.key) || [];
+        listA.push(b.ev);
+        conflictsByKey.set(a.key, listA);
+
+        const listB = conflictsByKey.get(b.key) || [];
+        listB.push(a.ev);
+        conflictsByKey.set(b.key, listB);
+      }
+    }
+  }
+
+  return conflictsByKey;
+}
+
 export function suggestAvailableSlots(
   events: EnrichedCalendarEvent[],
   targetDay: Date,
@@ -1006,8 +1058,7 @@ export function createDemoCalendarBundle(nowMs = Date.now()): {
   ];
 
   const eventsWithAccount: EnrichedCalendarEvent[] = events.map((ev) => {
-    const isConsultoria =
-      ev.calendarId === 'cal_projetos' || ev.id === 'demo_ev_overlap';
+    const isConsultoria = ev.calendarId === 'cal_projetos';
     return {
       ...ev,
       accountId: isConsultoria ? 'consultoria@studio.dev' : 'produto@empresa.com',

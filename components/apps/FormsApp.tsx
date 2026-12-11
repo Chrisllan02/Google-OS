@@ -270,9 +270,28 @@ export default function FormsApp({
     toast('Arquivo CSV de respostas exportado.');
   };
 
+  const handleTabSwitch = async (nextTab: 'questions' | 'responses' | 'preview') => {
+    if (nextTab !== 'questions' && activeForm && dirtyFormIds[activeForm.id]) {
+      try {
+        const res = await bridge.saveForm(activeForm, { syncRemote: false });
+        if (!res.cancelled) {
+          setForms((prev) => prev.map((f) => (f.id === res.saved.id ? res.saved : f)));
+          setDirtyFormIds((prev) => ({ ...prev, [res.saved.id]: false }));
+        }
+      } catch {
+        // Keep local draft in state if storage fails
+      }
+    }
+    setActiveTab(nextTab);
+  };
+
   const handlePreviewSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeForm) return;
+    if (dirtyFormIds[activeForm.id]) {
+      await bridge.saveForm(activeForm, { syncRemote: false }).catch(() => null);
+      setDirtyFormIds((prev) => ({ ...prev, [activeForm.id]: false }));
+    }
     const missing = validateFormSubmission(activeForm, previewAnswers);
     if (missing.length > 0) {
       setPreviewMissingIds(missing);
@@ -698,7 +717,7 @@ export default function FormsApp({
               <button
                 key={tab.id}
                 type="button"
-                onClick={() => setActiveTab(tab.id)}
+                onClick={() => void handleTabSwitch(tab.id)}
                 data-testid={`forms-tab-${tab.id}`}
                 className={`flex-1 lg:flex-none inline-flex items-center justify-center gap-1.5 px-2 sm:px-3 py-1.5 min-h-[36px] rounded-xl text-xs sm:text-sm font-medium whitespace-nowrap transition-colors cursor-pointer ${
                   active

@@ -175,6 +175,7 @@ export const PRESERVED_WORKSPACE_KEYS: readonly string[] = [
   'workspace_ai_provider_config_v1',
   'workspace_byok_google_oauth_v1',
   'workspace_byok_gemini_key_v1',
+  'workspace_dock_apps_v1',
 ];
 
 export function clearTransientWorkspaceCache(

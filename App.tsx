@@ -2,7 +2,8 @@ import React, { useState, useEffect, useMemo, useRef, lazy, Suspense } from 'rea
 import {
   Search, Plus, X, ArrowRight, Home, Calendar, LogOut, Info, Bell, Trash2,
   ExternalLink, Globe, MapPin, Sun, Moon, AlertCircle,
-  GripVertical, ChevronLeft, ChevronRight, Maximize2, Star
+  GripVertical, ChevronLeft, ChevronRight, Maximize2, Star,
+  SlidersHorizontal, RotateCcw, Check
 } from 'lucide-react';
 import WeatherWidget from './components/WeatherWidget';
 import AppViewer from './components/AppViewer';
@@ -31,17 +32,19 @@ import {
   type ConnectedAccountRecord,
 } from './utils/accountsStore';
 import {
-  extractAccountOrganization,
-  filterAccountsByOrganization,
-  filterChatSpacesByOrganization,
-  filterEmailsByOrganization,
-  filterEventsByAccount,
-  filterEventsByOrganization,
   filterLauncherAppsByOrganization,
   groupAccountsByOrganization,
 } from './utils/multiAccountLogic';
 import { deduplicateCalendarEvents, getCalendarEventKey } from './utils/calendarLogic';
 import { deduplicateAndGroupEmailsByThread, emailBelongsToFolder } from './utils/mailLogic';
+import {
+  DOCK_STORAGE_KEY,
+  loadDockAppIds,
+  reorderDockApps,
+  resetDockAppIds,
+  saveDockAppIds,
+  toggleDockApp,
+} from './utils/dockConfig';
 import { askGemini, GeminiUnavailableError } from "./utils/gemini";
 import {
   fetchGoogleProfilePhoto,
@@ -59,7 +62,6 @@ import {
   resolvePreferredAvatar,
 } from './utils/avatars';
 import { GoogleSignInButton } from './components/GoogleSignInButton';
-import AccountSwitcherBar from './components/AccountSwitcherBar';
 import OrganizationSelectorDropdown from './components/OrganizationSelectorDropdown';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAStatusBar';
 import { WorkspaceConfirmDialog } from './components/WorkspaceConfirmDialog';
@@ -132,17 +134,12 @@ export default function App() {
   const [connectedAccounts, setConnectedAccounts] = useState<ConnectedAccountRecord[]>(() =>
     bridge.getConnectedAccounts({ provider: 'google' }),
   );
-  const [homeAccountFilter, setHomeAccountFilter] = useState<'all' | string>('all');
   const [selectedOrgId, setSelectedOrgId] = useState<'all' | string>('all');
   const [widgetTransitionTick, setWidgetTransitionTick] = useState(0);
 
   const organizations = useMemo(
     () => groupAccountsByOrganization(connectedAccounts),
     [connectedAccounts],
-  );
-  const orgScopedAccounts = useMemo(
-    () => filterAccountsByOrganization(connectedAccounts, selectedOrgId),
-    [connectedAccounts, selectedOrgId],
   );
 
   useEffect(() => {
@@ -154,17 +151,6 @@ export default function App() {
 
   const handleSelectOrganization = (nextOrgId: 'all' | string) => {
     setSelectedOrgId(nextOrgId);
-    setWidgetTransitionTick((prev) => prev + 1);
-    if (nextOrgId !== 'all' && homeAccountFilter !== 'all') {
-      const currentOrg = extractAccountOrganization(homeAccountFilter).id;
-      if (currentOrg !== nextOrgId) {
-        setHomeAccountFilter('all');
-      }
-    }
-  };
-
-  const handleSelectHomeAccount = (nextAccountId: 'all' | string) => {
-    setHomeAccountFilter(nextAccountId);
     setWidgetTransitionTick((prev) => prev + 1);
   };
 
@@ -307,9 +293,13 @@ export default function App() {
 
   const [showAppLauncher, setShowAppLauncher] = useState(false);
   const [showProfileMenu, setShowProfileMenu] = useState(false);
+  const [dockAppIds, setDockAppIds] = useState<string[]>(() => loadDockAppIds());
+  const [showDockCustomizer, setShowDockCustomizer] = useState(false);
+  const [draggedDockId, setDraggedDockId] = useState<string | null>(null);
   const launcherRef = useRef<HTMLDivElement>(null);
   const profileRef = useRef<HTMLDivElement>(null);
   const notificationRef = useRef<HTMLDivElement>(null);
+  const dockCustomizerRef = useRef<HTMLDivElement>(null);
 
   const notifiedEventsRef = useRef<Set<string>>(new Set());
 
@@ -578,9 +568,6 @@ export default function App() {
 
   const handleRemoveGoogleAccount = async (accountId: string) => {
       await bridge.disconnectAccount(accountId);
-      if (homeAccountFilter === accountId) {
-          setHomeAccountFilter('all');
-      }
       await refreshDashboardData();
       addToast('Conta Google removida da visão unificada.');
   };
@@ -941,7 +928,10 @@ export default function App() {
       updateNotes(updated);
   };
 
-  const handleUpdatePostItNote = async (noteId: number | string, updates: { title?: string; content?: string; color?: string }) => {
+  const handleUpdatePostItNote = async (
+      noteId: number | string,
+      updates: { title?: string; content?: string; color?: string; checklist?: NoteItem['checklist'] },
+  ) => {
       if (!data?.notes) return;
       let updatedItem: NoteItem | null = null;
       const updated = data.notes.map((n: NoteItem) => {
@@ -968,9 +958,21 @@ export default function App() {
           if (notificationRef.current && !notificationRef.current.contains(event.target as Node)) {
               setShowNotifications(false);
           }
+          if (dockCustomizerRef.current && !dockCustomizerRef.current.contains(event.target as Node)) {
+              setShowDockCustomizer(false);
+          }
+      };
+      const handleDockEscape = (event: KeyboardEvent) => {
+          if (event.key === 'Escape') {
+              setShowDockCustomizer(false);
+          }
       };
       document.addEventListener('mousedown', handleClickOutside);
-      return () => document.removeEventListener('mousedown', handleClickOutside);
+      document.addEventListener('keydown', handleDockEscape);
+      return () => {
+          document.removeEventListener('mousedown', handleClickOutside);
+          document.removeEventListener('keydown', handleDockEscape);
+      };
   }, []);
 
   useEffect(() => {
@@ -1078,21 +1080,35 @@ export default function App() {
     return <GoogleLoader darkMode={darkMode} />;
   }
 
-  const quickCreateApps = [
-    { id: 'unified', label: "Central", icon: <GoogleIcons.UnifiedHub className="w-6 h-6 glass-icon-svg" />, color: '#1A73E8' },
-    { id: 'search', label: "Pesquisar", icon: <GeminiLogo className="w-6 h-6 glass-icon-svg" />, color: '#4285F4' },
-    { id: 'mail', label: "Gmail", icon: <GoogleIcons.Gmail className="w-6 h-6 glass-icon-svg" />, color: '#EA4335' },
+  const updateDockAppIds = (nextIds: string[]) => {
+      const saved = saveDockAppIds(nextIds);
+      setDockAppIds(saved);
+      bridge.persistCloudPreference(DOCK_STORAGE_KEY, saved);
+  };
+
+  const dockCatalogApps = [
     { id: 'calendar', label: "Agenda", icon: <GoogleIcons.Calendar className="w-6 h-6 glass-icon-svg" />, color: '#1A73E8' },
+    { id: 'mail', label: "Gmail", icon: <GoogleIcons.Gmail className="w-6 h-6 glass-icon-svg" />, color: '#EA4335' },
     { id: 'chat', label: "Chat", icon: <GoogleIcons.Chat className="w-6 h-6 glass-icon-svg" />, color: '#00AC47' },
     { id: 'drive', label: "Drive", icon: <GoogleIcons.Drive className="w-6 h-6 glass-icon-svg" />, color: '#0F9D58' },
+    { id: 'meet', label: "Meet", icon: <GoogleIcons.Meet className="w-6 h-6 glass-icon-svg" />, color: '#00832D' },
+    { id: 'keep', label: "Keep", icon: <GoogleIcons.Keep className="w-6 h-6 glass-icon-svg" />, color: '#FBBC04' },
+    { id: 'tasks', label: "Tarefas", icon: <GoogleIcons.Tasks className="w-6 h-6 glass-icon-svg" />, color: '#1A73E8' },
     { id: 'doc', label: "Docs", icon: <GoogleIcons.Docs className="w-6 h-6 glass-icon-svg" />, color: '#4285F4' },
     { id: 'sheet', label: "Sheets", icon: <GoogleIcons.Sheets className="w-6 h-6 glass-icon-svg" />, color: '#0F9D58' },
     { id: 'slide', label: "Slides", icon: <GoogleIcons.Slides className="w-6 h-6 glass-icon-svg" />, color: '#FBBC04' },
     { id: 'forms', label: "Forms", icon: <GoogleIcons.Forms className="w-6 h-6 glass-icon-svg" />, color: '#7248B9' },
-    { id: 'tasks', label: "Tarefas", icon: <GoogleIcons.Tasks className="w-6 h-6 glass-icon-svg" />, color: '#1A73E8' },
-    { id: 'keep', label: "Keep", icon: <GoogleIcons.Keep className="w-6 h-6 glass-icon-svg" />, color: '#FBBC04' },
-    { id: 'meet', label: "Meet", icon: <GoogleIcons.Meet className="w-6 h-6 glass-icon-svg" />, color: '#00832D' },
+    { id: 'unified', label: "Central", icon: <GoogleIcons.UnifiedHub className="w-6 h-6 glass-icon-svg" />, color: '#1A73E8' },
+    { id: 'search', label: "Pesquisar", icon: <GeminiLogo className="w-6 h-6 glass-icon-svg" />, color: '#4285F4' },
+    { id: 'security', label: "Segurança", icon: <GoogleIcons.Security className="w-6 h-6 glass-icon-svg" />, color: '#34A853' },
+    { id: 'permissions', label: "Permissões", icon: <GoogleIcons.Contacts className="w-6 h-6 glass-icon-svg" />, color: '#1A73E8' },
+    { id: 'settings', label: "Configurações", icon: <GoogleIcons.Settings className="w-6 h-6 glass-icon-svg" />, color: '#5F6368' },
   ];
+
+  const dockCatalogMap = new Map(dockCatalogApps.map((item) => [item.id, item]));
+  const pinnedDockApps = dockAppIds
+    .map((id) => dockCatalogMap.get(id))
+    .filter((item): item is (typeof dockCatalogApps)[number] => Boolean(item));
 
   const launcherApps = [
       { id: 'unified', label: 'Central', icon: <GoogleIcons.UnifiedHub className="w-8 h-8 glass-icon-svg"/> },
@@ -1114,19 +1130,19 @@ export default function App() {
   ];
 
   const filteredQuickCreateApps = filterLauncherAppsByOrganization(
-      quickCreateApps,
+      pinnedDockApps,
       selectedOrgId,
       organizations,
   );
+  const transientActiveDockApp =
+      activeTab && !filteredQuickCreateApps.some((a) => a.id === activeTab)
+          ? dockCatalogMap.get(activeTab) ?? null
+          : null;
   const filteredLauncherApps = filterLauncherAppsByOrganization(
       launcherApps,
       selectedOrgId,
       organizations,
   );
-  const selectedOrgObj =
-      selectedOrgId === 'all'
-          ? null
-          : organizations.find((org) => org.id === selectedOrgId) ?? null;
 
   const matchedProfileAccount = connectedAccounts.find(
       (acc) =>
@@ -1371,9 +1387,182 @@ export default function App() {
                             </button>
                           );
                       })}
+                      {transientActiveDockApp && (
+                          <>
+                            <div className={`w-[1px] h-5 mx-0.5 shrink-0 ${darkMode ? 'bg-white/15' : 'bg-black/12'}`} aria-hidden="true" />
+                            <button
+                                key={`transient-${transientActiveDockApp.id}`}
+                                type="button"
+                                data-testid={`dock-app-${transientActiveDockApp.id}`}
+                                aria-label={transientActiveDockApp.label}
+                                onClick={() => transientActiveDockApp.id === 'search' ? toggleSearch() : openApp(transientActiveDockApp.id)}
+                                className={`group relative flex items-center justify-center w-10 h-10 sm:w-11 sm:h-11 rounded-full shrink-0 transition-all duration-300 ease-[cubic-bezier(0.16,1,0.3,1)] active:scale-90 ${
+                                    darkMode ? 'bg-white/[0.16]' : 'bg-[#0071E3]/[0.11]'
+                                }`}
+                                title={`${transientActiveDockApp.label} (aberto agora)`}
+                            >
+                                <div className="w-6 h-6 flex items-center justify-center shrink-0 origin-center scale-108">
+                                    {React.cloneElement(transientActiveDockApp.icon as React.ReactElement<{ className?: string; glass?: boolean }>, {
+                                        className: 'w-6 h-6 shrink-0 block glass-icon-svg active',
+                                        glass: false
+                                    })}
+                                </div>
+                                <div className={`w-1 h-1 rounded-full absolute bottom-1 left-1/2 -translate-x-1/2 ${darkMode ? 'bg-white' : 'bg-[#0071E3]'}`}></div>
+                                <span className={`hidden sm:block absolute -top-9 left-1/2 -translate-x-1/2 opacity-0 group-hover:opacity-100 group-hover:-translate-y-0.5 pointer-events-none px-2.5 py-1 rounded-xl text-[11px] font-medium tracking-[-0.01em] transition-all duration-200 backdrop-blur-xl border shadow-lg whitespace-nowrap z-50 ${darkMode ? 'bg-[#1D1D1F]/90 text-white border-white/15' : 'bg-[#1D1D1F]/90 text-white border-black/10'}`}>
+                                    {transientActiveDockApp.label}
+                                </span>
+                            </button>
+                          </>
+                      )}
+                      <div className={`w-[1px] h-5 mx-0.5 shrink-0 ${darkMode ? 'bg-white/15' : 'bg-black/12'}`} aria-hidden="true" />
+                      <button
+                          type="button"
+                          data-testid="dock-customize-btn"
+                          aria-label="Personalizar dock"
+                          aria-expanded={showDockCustomizer}
+                          title="Personalizar atalhos da dock"
+                          onClick={() => setShowDockCustomizer((prev) => !prev)}
+                          className={`group relative flex items-center justify-center w-9 h-9 sm:w-10 sm:h-10 rounded-full shrink-0 transition-all duration-200 active:scale-90 cursor-pointer ${
+                              showDockCustomizer
+                                  ? darkMode
+                                      ? 'bg-white/20 text-white'
+                                      : 'bg-[#0071E3]/15 text-[#0071E3]'
+                                  : darkMode
+                                      ? 'text-white/65 hover:text-white hover:bg-white/[0.09]'
+                                      : 'text-black/55 hover:text-black hover:bg-black/[0.05]'
+                          }`}
+                      >
+                          <SlidersHorizontal size={16} />
+                      </button>
                   </>
               )}
           </div>
+          {showDockCustomizer && !menuSearchActive && (
+              <div
+                  ref={dockCustomizerRef}
+                  data-testid="dock-customizer-popover"
+                  role="dialog"
+                  aria-label="Personalizar atalhos da dock"
+                  className={`fixed bottom-22 sm:bottom-24 left-1/2 -translate-x-1/2 w-[min(390px,calc(100vw-24px))] rounded-2xl border p-4 shadow-2xl z-[80] glass-popover pointer-events-auto ${textColor}`}
+              >
+                  <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-current/10">
+                      <div>
+                          <h3 className="text-xs font-semibold">Personalizar Dock</h3>
+                          <p className={`text-[11px] ${subTextColor}`}>
+                              Escolha e ordene os apps fixos no menu inferior ({dockAppIds.length} ativos)
+                          </p>
+                      </div>
+                      <button
+                          type="button"
+                          onClick={() => {
+                              updateDockAppIds(resetDockAppIds());
+                              addToast('Dock restaurada para os 7 apps principais.');
+                          }}
+                          data-testid="dock-reset-btn"
+                          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium transition-colors cursor-pointer ${
+                              darkMode ? 'bg-white/10 hover:bg-white/15 text-white' : 'bg-black/5 hover:bg-black/10 text-gray-800'
+                          }`}
+                      >
+                          <RotateCcw size={12} /> Restaurar padrão
+                      </button>
+                  </div>
+
+                  <div className="mt-2.5 max-h-[280px] overflow-y-auto custom-scrollbar space-y-1 pr-1">
+                      {[...pinnedDockApps, ...dockCatalogApps.filter((a) => !dockAppIds.includes(a.id))].map((app) => {
+                          const pinnedIdx = dockAppIds.indexOf(app.id);
+                          const isPinned = pinnedIdx !== -1;
+                          return (
+                              <div
+                                  key={app.id}
+                                  draggable={isPinned}
+                                  onDragStart={() => {
+                                      if (isPinned) setDraggedDockId(app.id);
+                                  }}
+                                  onDragOver={(e) => {
+                                      if (isPinned && draggedDockId && draggedDockId !== app.id) {
+                                          e.preventDefault();
+                                      }
+                                  }}
+                                  onDrop={() => {
+                                      if (!isPinned || !draggedDockId || draggedDockId === app.id) return;
+                                      const fromIdx = dockAppIds.indexOf(draggedDockId);
+                                      const toIdx = dockAppIds.indexOf(app.id);
+                                      if (fromIdx !== -1 && toIdx !== -1) {
+                                          updateDockAppIds(reorderDockApps(dockAppIds, fromIdx, toIdx));
+                                      }
+                                      setDraggedDockId(null);
+                                  }}
+                                  onDragEnd={() => setDraggedDockId(null)}
+                                  className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl border text-xs transition-colors ${
+                                      isPinned
+                                          ? darkMode
+                                              ? 'bg-white/[0.06] border-white/12'
+                                              : 'bg-blue-50/60 border-blue-200/80'
+                                          : darkMode
+                                              ? 'bg-transparent border-transparent hover:bg-white/[0.04]'
+                                              : 'bg-transparent border-transparent hover:bg-black/[0.03]'
+                                  }`}
+                              >
+                                  <button
+                                      type="button"
+                                      data-testid={`dock-toggle-${app.id}`}
+                                      onClick={() => {
+                                          if (isPinned && dockAppIds.length <= 1) {
+                                              addToast('Mantenha pelo menos 1 aplicativo na dock.');
+                                              return;
+                                          }
+                                          updateDockAppIds(toggleDockApp(dockAppIds, app.id));
+                                      }}
+                                      className="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer"
+                                  >
+                                      <span
+                                          className={`w-4 h-4 rounded flex items-center justify-center border shrink-0 transition-colors ${
+                                              isPinned
+                                                  ? 'bg-[#1A73E8] border-[#1A73E8] text-white'
+                                                  : darkMode
+                                                      ? 'border-white/25'
+                                                      : 'border-gray-300'
+                                          }`}
+                                      >
+                                          {isPinned && <Check size={11} strokeWidth={3} />}
+                                      </span>
+                                      <span className="w-5 h-5 flex items-center justify-center shrink-0">
+                                          {React.cloneElement(app.icon as React.ReactElement<{ className?: string; glass?: boolean }>, {
+                                              className: 'w-5 h-5 shrink-0 block',
+                                              glass: false,
+                                          })}
+                                      </span>
+                                      <span className="font-medium truncate">{app.label}</span>
+                                  </button>
+
+                                  {isPinned && (
+                                      <div className="flex items-center gap-0.5 shrink-0">
+                                          <button
+                                              type="button"
+                                              aria-label={`Mover ${app.label} para esquerda`}
+                                              disabled={pinnedIdx === 0}
+                                              onClick={() => updateDockAppIds(reorderDockApps(dockAppIds, pinnedIdx, pinnedIdx - 1))}
+                                              className={`p-1 rounded hover:bg-black/10 dark:hover:bg-white/10 disabled:opacity-30 cursor-pointer`}
+                                          >
+                                              <ChevronLeft size={13} />
+                                          </button>
+                                          <button
+                                              type="button"
+                                              aria-label={`Mover ${app.label} para direita`}
+                                              disabled={pinnedIdx === dockAppIds.length - 1}
+                                              onClick={() => updateDockAppIds(reorderDockApps(dockAppIds, pinnedIdx, pinnedIdx + 1))}
+                                              className={`p-1 rounded hover:bg-black/10 dark:hover:bg-white/10 disabled:opacity-30 cursor-pointer`}
+                                          >
+                                              <ChevronRight size={13} />
+                                          </button>
+                                      </div>
+                                  )}
+                              </div>
+                          );
+                      })}
+                  </div>
+              </div>
+          )}
       </div>
 
       <div
@@ -1682,12 +1871,7 @@ export default function App() {
                 const nowMs = Date.now();
                 const allTasks = data.tasks || [];
 
-                const scopedHomeEvents = deduplicateCalendarEvents(
-                    filterEventsByAccount(
-                        filterEventsByOrganization(data.events || [], selectedOrgId),
-                        homeAccountFilter,
-                    )
-                );
+                const scopedHomeEvents = deduplicateCalendarEvents(data.events || []);
                 const sortedEvents = [...scopedHomeEvents]
                     .sort((a: CalendarEvent, b: CalendarEvent) => new Date(a.start).getTime() - new Date(b.start).getTime());
 
@@ -1730,26 +1914,13 @@ export default function App() {
                     : new Intl.DateTimeFormat('pt-BR', { weekday: 'long' }).format(selectedAgendaDate).replace(/^\w/, c => c.toUpperCase());
                 const agendaDateSubtitle = new Intl.DateTimeFormat('pt-BR', { day: 'numeric', month: 'short', year: 'numeric' }).format(selectedAgendaDate);
 
-                const normHomeAcc = homeAccountFilter !== 'all' ? normalizeAccountId(homeAccountFilter) : '';
-                const allEmails = filterEmailsByOrganization(
-                    deduplicateAndGroupEmailsByThread(data.emails || []),
-                    selectedOrgId,
-                ).filter((e: EmailItem) => {
-                    if (!emailBelongsToFolder(e, 'inbox') || e.isMuted) return false;
-                    if (!normHomeAcc) return true;
-                    return normalizeAccountId(e.accountId || e.accountEmail || '') === normHomeAcc;
-                });
+                const allEmails = deduplicateAndGroupEmailsByThread(data.emails || []).filter(
+                    (e: EmailItem) => emailBelongsToFolder(e, 'inbox') && !e.isMuted,
+                );
                 const unreadInboxCount = allEmails.filter((e: EmailItem) => !e.read).length;
                 const filteredEmails = inboxFilter === 'priority'
                     ? allEmails.filter((e: EmailItem, idx: number) => e.isStarred || e.isImportant || idx < 2 || e.subject?.toLowerCase().includes('urgente') || e.subject?.toLowerCase().includes('revisão'))
                     : allEmails;
-                const homeChatSpaces = filterChatSpacesByOrganization(
-                    data.chatSpaces || [],
-                    selectedOrgId,
-                ).filter((sp: ChatSpace) =>
-                    !normHomeAcc || normalizeAccountId(sp.accountId || sp.accountEmail || '') === normHomeAcc,
-                );
-                const unreadChatCount = homeChatSpaces.reduce((sum, sp) => sum + Math.max(0, sp.unreadCount || 0), 0);
 
                 const sortedNotes = [...(data.notes || [])]
                     .filter((n: NoteItem) => !n.trashed && !n.archived)
@@ -2511,7 +2682,6 @@ export default function App() {
                                 onUpdateNote={handleUpdatePostItNote}
                                 onDeleteNote={handleDeletePostIt}
                                 onTogglePin={handleTogglePinPostIt}
-                                onOpenKeep={() => openApp('keep')}
                                 playSound={playAgendaSound}
                                 moduleDragHandle={renderModuleDragControls(mod)}
                             />
@@ -2529,66 +2699,6 @@ export default function App() {
 
                 return (
                     <div ref={homeGridRef} className="w-full flex-1 md:min-h-0 flex flex-col pb-2 gap-3">
-                        {/* Compact Multi-Account & Organization Unified Strip */}
-                        <div className={`relative z-30 w-full flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-2xl glass-surface transition-opacity duration-500 ${aiMode ? 'opacity-25 pointer-events-none' : 'opacity-100'}`}>
-                            <div className="flex flex-wrap items-center gap-2 min-w-0">
-                                <OrganizationSelectorDropdown
-                                    organizations={organizations}
-                                    selectedOrgId={selectedOrgId}
-                                    onSelectOrg={handleSelectOrganization}
-                                    onAddAccount={() => handleAddGoogleAccount()}
-                                    isDarkMode={darkMode}
-                                    compact
-                                    context="widgets"
-                                    busy={authBusy}
-                                />
-                                <AccountSwitcherBar
-                                    accounts={orgScopedAccounts}
-                                    selectedAccountId={homeAccountFilter}
-                                    onSelectAccount={handleSelectHomeAccount}
-                                    onAddAccount={() => handleAddGoogleAccount()}
-                                    onReconnectAccount={(acc) => handleAddGoogleAccount(acc.email)}
-                                    onRemoveAccount={handleRemoveGoogleAccount}
-                                    defaultAccountId={bridge.getDefaultAccountId()}
-                                    onSetDefaultAccount={(accId) => {
-                                        bridge.setDefaultAccountId(accId);
-                                        addToast('Conta padrão atualizada para novos itens.');
-                                    }}
-                                    isDarkMode={darkMode}
-                                    busy={authBusy}
-                                    compact
-                                    allLabel={selectedOrgObj ? `Contas ${selectedOrgObj.label}` : 'Todas as contas'}
-                                />
-                            </div>
-                            <div className="flex items-center gap-2 ml-auto">
-                                {selectedOrgId !== 'personal' && (
-                                    <button
-                                        type="button"
-                                        onClick={() => openApp('chat')}
-                                        data-testid="home-open-chat-btn"
-                                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[36px] rounded-xl text-xs font-medium glass-item transition-colors cursor-pointer ${textColor}`}
-                                    >
-                                        <GoogleIcons.Chat className="w-4 h-4 shrink-0" />
-                                        <span>Chat</span>
-                                        {unreadChatCount > 0 && (
-                                            <span className="px-1.5 py-0.5 rounded-md bg-[#00AC47] text-white text-[10px] font-semibold tabular-nums">
-                                                {unreadChatCount}
-                                            </span>
-                                        )}
-                                    </button>
-                                )}
-                                <button
-                                    type="button"
-                                    onClick={() => openApp('unified')}
-                                    data-testid="home-open-unified-btn"
-                                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 min-h-[36px] rounded-xl text-xs font-medium bg-[#1A73E8] hover:bg-[#1557B0] text-white transition-colors cursor-pointer shadow-xs"
-                                >
-                                    <GoogleIcons.UnifiedHub className="w-4 h-4 shrink-0" />
-                                    <span>Central Unificada</span>
-                                </button>
-                            </div>
-                        </div>
-
                         {isAnyDockedRight && dockedRightModule ? (
                             <div
                                 data-testid="home-active-widgets"

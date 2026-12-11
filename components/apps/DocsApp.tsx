@@ -136,6 +136,7 @@ const HIGHLIGHT_COLORS = [
 ];
 
 interface PersistedDocBundle {
+  title?: string;
   tabs: DocTabSection[];
   comments: DocCommentItem[];
   versions: DocVersionSnapshot[];
@@ -285,6 +286,9 @@ export default function DocsApp({
   activeDocIdRef.current = activeDocId;
   const tabsRef = useRef<DocTabSection[]>(tabs);
   tabsRef.current = tabs;
+  const titleRef = useRef<string>(title);
+  titleRef.current = title;
+  const lastSavedTitleRef = useRef<string>(data?.name || 'Documento sem título');
 
   useEffect(() => {
     return () => {
@@ -322,6 +326,7 @@ export default function DocsApp({
     const resolvedName = matchedDriveItem?.name || fallbackName || 'Documento sem título';
     setActiveDocId(docId);
     setTitle(resolvedName);
+    lastSavedTitleRef.current = resolvedName;
     setIsStarred(Boolean(matchedDriveItem?.isStarred));
     setOfflineAvailable(matchedDriveItem?.offlineAvailable ?? true);
     setGeneralAccess(matchedDriveItem?.generalAccess === 'anyone_with_link' ? 'anyone' : 'restricted');
@@ -337,6 +342,10 @@ export default function DocsApp({
       try {
         const parsed: PersistedDocBundle = JSON.parse(rawSaved);
         if (parsed.tabs && parsed.tabs.length > 0) {
+          if (!matchedDriveItem && parsed.title && parsed.title.trim()) {
+            setTitle(parsed.title.trim());
+            lastSavedTitleRef.current = parsed.title.trim();
+          }
           tabsRef.current = parsed.tabs;
           setTabs(parsed.tabs);
           setActiveTabId(parsed.tabs[0].id);
@@ -500,6 +509,7 @@ export default function DocsApp({
       const targetDocId = activeDocId;
       setSaveState('saving');
       const bundle: PersistedDocBundle = {
+        title: titleRef.current.trim() || 'Documento sem título',
         tabs: nextTabs,
         comments: nextComments,
         versions: nextVersions,
@@ -513,8 +523,12 @@ export default function DocsApp({
 
       if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
       saveTimerRef.current = setTimeout(async () => {
+        const latestBundle: PersistedDocBundle = {
+          ...bundle,
+          title: titleRef.current.trim() || bundle.title || 'Documento sem título',
+        };
         try {
-          localStorage.setItem(`workspace_docs_bundle_v2_${targetDocId}`, JSON.stringify(bundle));
+          localStorage.setItem(`workspace_docs_bundle_v2_${targetDocId}`, JSON.stringify(latestBundle));
         } catch {
           // Ignore storage quota errors
         }
@@ -606,13 +620,49 @@ export default function DocsApp({
     }
   }, []);
 
-  // Title rename sync with Drive
+  // Title rename sync with Drive and local bundle
   const handleTitleBlur = async () => {
     const clean = title.trim() || 'Documento sem título';
     setTitle(clean);
-    await bridge.renameDriveItem(activeDocId, clean);
-    const allItems = await bridge.getAllDriveItems();
-    setDriveDocs(allItems.filter((i: EnrichedDriveItem) => i.type === 'doc' && !i.trashed));
+    if (clean === lastSavedTitleRef.current) return;
+    lastSavedTitleRef.current = clean;
+
+    try {
+      const rawSaved = localStorage.getItem(`workspace_docs_bundle_v2_${activeDocId}`);
+      const existing: PersistedDocBundle = rawSaved
+        ? JSON.parse(rawSaved)
+        : {
+            tabs: tabsRef.current,
+            comments,
+            versions,
+            pageSetup,
+            showLiveWordCount,
+            lineSpacing,
+          };
+      localStorage.setItem(
+        `workspace_docs_bundle_v2_${activeDocId}`,
+        JSON.stringify({
+          ...existing,
+          title: clean,
+          updatedAt: new Date().toISOString(),
+          dirtyLocal: true,
+        }),
+      );
+      if (pendingPersistRef.current && pendingPersistRef.current.docId === activeDocId) {
+        pendingPersistRef.current = {
+          ...pendingPersistRef.current,
+          bundle: { ...pendingPersistRef.current.bundle, title: clean },
+        };
+      }
+    } catch {
+      // Ignore storage quota errors
+    }
+
+    const ok = await bridge.renameDriveItem(activeDocId, clean);
+    if (ok) {
+      const allItems = await bridge.getAllDriveItems();
+      setDriveDocs(allItems.filter((i: EnrichedDriveItem) => i.type === 'doc' && !i.trashed));
+    }
     toast(`Documento renomeado para "${clean}"`);
   };
 

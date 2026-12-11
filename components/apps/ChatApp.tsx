@@ -21,12 +21,13 @@ import {
   type DashboardData,
   type GoogleChatMessage,
 } from '../../utils/GASBridge';
-import type { ConnectedAccountRecord } from '../../utils/accountsStore';
+import { pickAccountColor, type ConnectedAccountRecord } from '../../utils/accountsStore';
 import {
   filterChatSpaces,
   formatChatTimeShort,
   isConsumerGmailAddress,
 } from '../../utils/chatLogic';
+import { extractAccountOrganization } from '../../utils/multiAccountLogic';
 import { GOOGLE_CHAT_CONSOLE_CONFIG_URL } from '../../utils/googleWorkspaceApi';
 
 interface ChatAppProps {
@@ -193,6 +194,32 @@ export default function ChatApp({
     }
     return Array.from(seen.values());
   }, [accounts, spaces]);
+
+  const totalUnreadChats = useMemo(
+    () => spaces.reduce((sum, sp) => sum + Math.max(0, sp.unreadCount || 0), 0),
+    [spaces],
+  );
+
+  const accountById = useMemo(() => {
+    const map = new Map<string, ConnectedAccountRecord>();
+    for (const acc of effectiveAccounts) {
+      map.set((acc.id || acc.email).toLowerCase(), acc);
+    }
+    return map;
+  }, [effectiveAccounts]);
+
+  const formatCorporateAccountLabel = (
+    email: string,
+    colorHint?: string,
+  ): { orgLabel: string; email: string; color: string } => {
+    const cleanEmail = (email || '').trim();
+    const record = accountById.get(cleanEmail.toLowerCase());
+    const identity = extractAccountOrganization(cleanEmail);
+    const localPart = cleanEmail.split('@')[0] || cleanEmail;
+    const orgLabel = identity.kind === 'workspace' ? `${identity.label} (${localPart})` : cleanEmail;
+    const color = colorHint || record?.color || pickAccountColor(cleanEmail, effectiveAccounts);
+    return { orgLabel, email: cleanEmail, color };
+  };
 
   const unreadByAccount = useMemo(() => {
     const map: Record<string, number> = {};
@@ -564,6 +591,70 @@ export default function ChatApp({
                 );
               })}
             </div>
+
+            {/* Quick Corporate Account Filter Pills */}
+            <div data-testid="chat-account-pills" className="flex flex-wrap items-center gap-1.5 pb-0.5">
+              <button
+                type="button"
+                data-testid="chat-account-pill-all"
+                onClick={() => setSelectedAccountId('all')}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold whitespace-nowrap shrink-0 border transition-colors cursor-pointer ${
+                  selectedAccountId === 'all'
+                    ? isDarkMode
+                      ? 'bg-[#00ac47]/20 border-[#00ac47]/50 text-[#6ee7a7]'
+                      : 'bg-[#e6f4ea] border-[#00ac47]/40 text-[#0d652d]'
+                    : isDarkMode
+                      ? 'bg-white/5 border-white/10 text-white/75 hover:bg-white/10'
+                      : 'bg-gray-50 border-gray-200 text-gray-700 hover:bg-gray-100'
+                }`}
+              >
+                <span>Todas</span>
+                {totalUnreadChats > 0 && (
+                  <span className="px-1.5 py-0.5 leading-none rounded-full text-[10px] tabular-nums bg-[#00ac47] text-white">
+                    {totalUnreadChats}
+                  </span>
+                )}
+              </button>
+              {effectiveAccounts.map((acc) => {
+                const corp = formatCorporateAccountLabel(acc.email, acc.color);
+                const unread = unreadByAccount[acc.id] || 0;
+                const isSelected = selectedAccountId === acc.id;
+                return (
+                  <button
+                    key={acc.id}
+                    type="button"
+                    data-testid={`chat-account-pill-${acc.id}`}
+                    title={corp.email}
+                    onClick={() => setSelectedAccountId(isSelected ? 'all' : acc.id)}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium whitespace-nowrap shrink-0 border transition-colors cursor-pointer ${
+                      isSelected
+                        ? isDarkMode
+                          ? 'bg-white/15 border-white/35 text-white'
+                          : 'bg-gray-900 border-gray-900 text-white'
+                        : isDarkMode
+                          ? 'bg-white/[0.04] border-white/10 text-white/80 hover:bg-white/10'
+                          : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-100'
+                    }`}
+                  >
+                    <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: corp.color }} />
+                    <span className="max-w-[130px] truncate">{corp.orgLabel}</span>
+                    {unread > 0 && (
+                      <span
+                        className={`px-1.5 rounded-full text-[10px] font-semibold tabular-nums ${
+                          isSelected
+                            ? 'bg-white/20 text-white'
+                            : isDarkMode
+                              ? 'bg-white/15 text-white'
+                              : 'bg-gray-200 text-gray-800'
+                        }`}
+                      >
+                        {unread}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
           <div className="flex-1 overflow-y-auto p-2 space-y-1">
@@ -610,14 +701,26 @@ export default function ChatApp({
                     </p>
 
                     <div className="flex items-center justify-between gap-2 mt-1.5">
-                      <span className={`inline-flex items-center gap-1.5 text-[11px] truncate ${mutedText}`}>
-                        <span
-                          className="w-2 h-2 rounded-full shrink-0"
-                          style={{ backgroundColor: space.accountColor || '#00ac47' }}
-                          aria-hidden="true"
-                        />
-                        <span className="truncate">{space.accountEmail}</span>
-                      </span>
+                      {(() => {
+                        const corp = formatCorporateAccountLabel(space.accountEmail, space.accountColor);
+                        return (
+                          <span
+                            title={`Conta corporativa: ${corp.email}`}
+                            className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border text-[11px] font-medium truncate max-w-[220px] ${
+                              isDarkMode
+                                ? 'bg-white/[0.06] border-white/10 text-white/85'
+                                : 'bg-gray-100 border-gray-200 text-gray-700'
+                            }`}
+                          >
+                            <span
+                              className="w-2 h-2 rounded-full shrink-0"
+                              style={{ backgroundColor: corp.color }}
+                              aria-hidden="true"
+                            />
+                            <span className="truncate">{corp.email}</span>
+                          </span>
+                        );
+                      })()}
 
                       {space.unreadCount > 0 && (
                         <span
@@ -674,15 +777,26 @@ export default function ChatApp({
                   <h2 className="text-sm sm:text-base font-semibold truncate">
                     {activeSpace.displayName}
                   </h2>
-                  <div className={`flex flex-wrap items-center gap-2 text-xs mt-0.5 ${mutedText}`}>
-                    <span className="inline-flex items-center gap-1.5">
-                      <span
-                        className="w-2 h-2 rounded-full shrink-0"
-                        style={{ backgroundColor: activeSpace.accountColor || '#00ac47' }}
-                        aria-hidden="true"
-                      />
-                      <span>Conta: {activeSpace.accountEmail}</span>
-                    </span>
+                  <div className={`flex flex-wrap items-center gap-2 text-xs mt-1 ${mutedText}`}>
+                    {(() => {
+                      const corp = formatCorporateAccountLabel(activeSpace.accountEmail, activeSpace.accountColor);
+                      return (
+                        <span
+                          className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border text-[11px] font-semibold ${
+                            isDarkMode
+                              ? 'bg-white/[0.06] border-white/15 text-white/90'
+                              : 'bg-gray-100 border-gray-200 text-gray-800'
+                          }`}
+                        >
+                          <span
+                            className="w-2 h-2 rounded-full shrink-0"
+                            style={{ backgroundColor: corp.color }}
+                            aria-hidden="true"
+                          />
+                          <span>Conta corporativa: {corp.email}</span>
+                        </span>
+                      );
+                    })()}
                     {typeof activeSpace.memberCount === 'number' && activeSpace.memberCount > 0 && (
                       <span className="inline-flex items-center gap-1 tabular-nums">
                         <Users className="w-3.5 h-3.5" aria-hidden="true" />
@@ -725,9 +839,34 @@ export default function ChatApp({
                             : cardBg
                         }`}
                       >
-                        <div className="flex items-center justify-between gap-3 mb-1">
-                          <span className="text-xs font-semibold">{msg.senderName}</span>
-                          <span className={`text-[11px] tabular-nums ${mutedText}`}>
+                        <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+                          <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+                            <span className="text-xs font-semibold truncate">{msg.senderName}</span>
+                            {(() => {
+                              const corp = formatCorporateAccountLabel(
+                                msg.accountEmail || activeSpace.accountEmail,
+                                msg.accountColor || activeSpace.accountColor,
+                              );
+                              return (
+                                <span
+                                  title={`Conta corporativa: ${corp.email}`}
+                                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full border text-[10px] font-medium truncate max-w-[190px] ${
+                                    isDarkMode
+                                      ? 'bg-black/25 border-white/15 text-white/85'
+                                      : 'bg-white/80 border-black/10 text-gray-700'
+                                  }`}
+                                >
+                                  <span
+                                    className="w-1.5 h-1.5 rounded-full shrink-0"
+                                    style={{ backgroundColor: corp.color }}
+                                    aria-hidden="true"
+                                  />
+                                  <span className="truncate">{corp.email}</span>
+                                </span>
+                              );
+                            })()}
+                          </div>
+                          <span className={`text-[11px] tabular-nums ${mutedText} shrink-0`}>
                             {formatChatTimeShort(msg.timestampMs)}
                           </span>
                         </div>
@@ -753,7 +892,10 @@ export default function ChatApp({
                     style={{ backgroundColor: activeSpace.accountColor || '#00ac47' }}
                     aria-hidden="true"
                   />
-                  <span>Enviando pela conta {activeSpace.accountEmail}</span>
+                  <span>
+                    Enviando pela conta corporativa:{' '}
+                    <strong className={isDarkMode ? 'text-white' : 'text-[#1f1f1f]'}>{activeSpace.accountEmail}</strong>
+                  </span>
                 </div>
                 <div className="flex items-center gap-2">
                   <input

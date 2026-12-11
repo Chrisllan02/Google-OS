@@ -72,14 +72,20 @@ import {
   arrangeEventsForDay,
   filterCalendarEvents,
   findConflictingEvents,
+  detectCrossAccountConflicts,
   suggestAvailableSlots,
   exportEventsToICS,
   parseICSContent,
 } from '../../utils/calendarLogic';
 
 import AccountSwitcherBar from '../AccountSwitcherBar';
-import type { ConnectedAccountRecord } from '../../utils/accountsStore';
 import {
+  normalizeAccountId,
+  pickAccountColor,
+  type ConnectedAccountRecord,
+} from '../../utils/accountsStore';
+import {
+  extractAccountOrganization,
   filterCalendarsByAccount,
   parseNamespacedCalendarId,
 } from '../../utils/multiAccountLogic';
@@ -303,6 +309,9 @@ export default function CalendarApp({
   useEffect(() => {
     bridge.getCalendars().then((cals) => {
       if (cals && cals.length > 0) setCalendars(cals);
+    });
+    bridge.getAllEvents().then((fresh) => {
+      if (Array.isArray(fresh) && fresh.length > 0) setEvents(fresh);
     });
   }, []);
 
@@ -581,6 +590,89 @@ export default function CalendarApp({
 
   const includeTasksInCalendar =
     selectedAccountId === 'all' ? visibleCalendarIds.has('tasks') : false;
+
+  const effectiveAccounts = useMemo<ConnectedAccountRecord[]>(() => {
+    if (connectedAccounts.length > 0) return connectedAccounts;
+    const seen = new Map<string, ConnectedAccountRecord>();
+    for (const cal of calendars) {
+      const email = (cal.accountEmail || cal.accountId || '').trim();
+      const norm = normalizeAccountId(email);
+      if (!norm || !email.includes('@') || seen.has(norm)) continue;
+      seen.set(norm, {
+        id: norm,
+        provider: 'local',
+        identifier: email,
+        email,
+        name: email.split('@')[0],
+        avatar: '',
+        color: cal.accountColor || pickAccountColor(norm, []),
+        addedAt: 0,
+        status: 'connected',
+        capabilities: ['mail', 'calendar', 'chat'],
+      });
+    }
+    for (const ev of events) {
+      const email = (ev.accountEmail || ev.accountId || '').trim();
+      const norm = normalizeAccountId(email);
+      if (!norm || !email.includes('@') || seen.has(norm)) continue;
+      seen.set(norm, {
+        id: norm,
+        provider: 'local',
+        identifier: email,
+        email,
+        name: email.split('@')[0],
+        avatar: '',
+        color: ev.accountColor || pickAccountColor(norm, []),
+        addedAt: 0,
+        status: 'connected',
+        capabilities: ['mail', 'calendar', 'chat'],
+      });
+    }
+    return Array.from(seen.values());
+  }, [connectedAccounts, calendars, events]);
+
+  const accountById = useMemo(() => {
+    const map = new Map<string, ConnectedAccountRecord>();
+    for (const acc of effectiveAccounts) {
+      map.set(normalizeAccountId(acc.id || acc.email), acc);
+    }
+    return map;
+  }, [effectiveAccounts]);
+
+  const resolveEventAccountVisual = (ev: Pick<EnrichedCalendarEvent, 'accountId' | 'accountEmail' | 'calendarId' | 'accountColor'>) => {
+    const rawEmail = (ev.accountEmail || ev.accountId || parseNamespacedCalendarId(ev.calendarId).accountId || '').trim();
+    const norm = normalizeAccountId(rawEmail);
+    if (!norm) return null;
+    const record = accountById.get(norm);
+    const fullEmail = record?.email || rawEmail;
+    const org = extractAccountOrganization(fullEmail);
+    const localPart = fullEmail.split('@')[0] || norm;
+    const shortLabel = org.kind === 'workspace' ? `${org.label} · ${localPart}` : localPart;
+    const color = ev.accountColor || record?.color || pickAccountColor(norm, connectedAccounts);
+    return { accountId: norm, email: fullEmail, shortLabel, color };
+  };
+
+  const groupedAccountCalendars = useMemo(() => {
+    const groups = new Map<string, { groupKey: string; label: string; color: string; items: CalendarListEntry[] }>();
+    for (const cal of accountScopedCalendars) {
+      const parsedAcc = parseNamespacedCalendarId(cal.id).accountId;
+      const email = (cal.accountEmail || cal.accountId || parsedAcc || '').trim();
+      const groupKey = normalizeAccountId(email) || 'local';
+      const existing = groups.get(groupKey);
+      if (existing) {
+        existing.items.push(cal);
+      } else {
+        const record = email ? accountById.get(normalizeAccountId(email)) : undefined;
+        groups.set(groupKey, {
+          groupKey,
+          label: email || 'Agendas locais',
+          color: cal.accountColor || record?.color || (email ? pickAccountColor(email, connectedAccounts) : cal.color),
+          items: [cal],
+        });
+      }
+    }
+    return Array.from(groups.values());
+  }, [accountScopedCalendars, accountById, connectedAccounts]);
 
   const handleToday = () => {
     const now = new Date();
@@ -1309,6 +1401,53 @@ export default function CalendarApp({
     return list;
   }, [currentDate, events, tasks, includeTasksInCalendar, visibleCalendarIds, searchQuery]);
 
+  const crossAccountConflictInfo = useMemo(() => {
+    const mergedMap = new Map<string, EnrichedCalendarEvent[]>();
+    const targetDays =
+      viewMode === 'month'
+        ? monthGridDays.map((c) => c.date)
+        : viewMode === 'schedule'
+          ? scheduleDays.map((d) => d.date)
+          : activeColumns;
+
+    for (const dayDate of targetDays) {
+      const dayEvents = filterCalendarEvents(
+        expandEventsForDay(events, dayDate, tasks, includeTasksInCalendar),
+        { visibleCalendarIds, searchQuery },
+      );
+      const dayMap = detectCrossAccountConflicts(dayEvents);
+      for (const [k, list] of dayMap.entries()) {
+        if (!mergedMap.has(k)) {
+          mergedMap.set(k, list);
+        }
+      }
+    }
+
+    let firstConflictingEvent: EnrichedCalendarEvent | null = null;
+    if (mergedMap.size > 0) {
+      const firstKey = mergedMap.keys().next().value;
+      if (firstKey) {
+        for (const dayDate of targetDays) {
+          const dayEvents = filterCalendarEvents(
+            expandEventsForDay(events, dayDate, tasks, includeTasksInCalendar),
+            { visibleCalendarIds, searchQuery },
+          );
+          const match = dayEvents.find((ev) => getCalendarEventKey(ev) === firstKey);
+          if (match) {
+            firstConflictingEvent = match;
+            break;
+          }
+        }
+      }
+    }
+
+    return {
+      conflictsByKey: mergedMap,
+      firstConflictingEvent,
+      totalConflictingEvents: mergedMap.size,
+    };
+  }, [viewMode, monthGridDays, scheduleDays, activeColumns, events, tasks, includeTasksInCalendar, visibleCalendarIds, searchQuery]);
+
   // Theme tokens
   const bgMain = isDarkMode ? 'bg-[#14161A]/95 text-[#E8EAED]' : 'bg-white/95 text-[#202124]';
   const bgSidebar = isDarkMode ? 'bg-[#1A1D24]/90 border-white/10' : 'bg-[#F8FAFD] border-black/10';
@@ -1535,56 +1674,70 @@ export default function CalendarApp({
             </div>
           )}
 
-          <div className="space-y-1">
-            {accountScopedCalendars.map((cal) => {
-              const canDelete =
-                cal.accessRole === 'owner' &&
-                !['primary', 'tasks'].includes(cal.id) &&
-                cal.rawCalendarId !== 'primary';
-              return (
-                <div
-                  key={cal.id}
-                  className={`group flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs ${hoverItem}`}
-                >
-                  <label className="flex items-center gap-2.5 flex-1 min-w-0 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={cal.checked}
-                      onChange={() => toggleCalendarCheck(cal.id)}
-                      className="sr-only"
-                    />
+          <div className="space-y-3">
+            {groupedAccountCalendars.map((group) => (
+              <div key={group.groupKey} className="space-y-1">
+                {groupedAccountCalendars.length > 1 && (
+                  <div className={`flex items-center gap-1.5 px-2 pt-1 text-[10px] font-semibold uppercase tracking-wide ${textMuted}`}>
                     <span
-                      className="w-4 h-4 rounded flex items-center justify-center border transition-all shrink-0"
-                      style={{
-                        backgroundColor: cal.checked ? cal.color : 'transparent',
-                        borderColor: cal.color,
-                      }}
+                      className="w-2 h-2 rounded-full shrink-0"
+                      style={{ backgroundColor: group.color }}
+                      aria-hidden="true"
+                    />
+                    <span className="truncate">{group.label}</span>
+                  </div>
+                )}
+                {group.items.map((cal) => {
+                  const canDelete =
+                    cal.accessRole === 'owner' &&
+                    !['primary', 'tasks'].includes(cal.id) &&
+                    cal.rawCalendarId !== 'primary';
+                  return (
+                    <div
+                      key={cal.id}
+                      className={`group flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs ${hoverItem}`}
                     >
-                      {cal.checked && <Check size={11} className="text-white stroke-[3]" />}
-                    </span>
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate">{cal.name}</span>
-                      {cal.accountEmail && (
-                        <span className={`block text-[10px] truncate ${textMuted}`}>
-                          {cal.accountEmail}
+                      <label className="flex items-center gap-2.5 flex-1 min-w-0 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={cal.checked}
+                          onChange={() => toggleCalendarCheck(cal.id)}
+                          className="sr-only"
+                        />
+                        <span
+                          className="w-4 h-4 rounded flex items-center justify-center border transition-all shrink-0"
+                          style={{
+                            backgroundColor: cal.checked ? cal.color : 'transparent',
+                            borderColor: cal.color,
+                          }}
+                        >
+                          {cal.checked && <Check size={11} className="text-white stroke-[3]" />}
                         </span>
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate">{cal.name}</span>
+                          {groupedAccountCalendars.length <= 1 && cal.accountEmail && (
+                            <span className={`block text-[10px] truncate ${textMuted}`}>
+                              {cal.accountEmail}
+                            </span>
+                          )}
+                        </span>
+                      </label>
+                      {canDelete && (
+                        <button
+                          type="button"
+                          data-testid={`delete-calendar-${cal.id}`}
+                          onClick={() => handleDeleteCalendar(cal.id)}
+                          title={`Remover agenda ${cal.name}`}
+                          className="p-1 rounded opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 hover:bg-red-500/20 hover:text-red-400 transition-all shrink-0"
+                        >
+                          <Trash2 size={12} />
+                        </button>
                       )}
-                    </span>
-                  </label>
-                  {canDelete && (
-                    <button
-                      type="button"
-                      data-testid={`delete-calendar-${cal.id}`}
-                      onClick={() => handleDeleteCalendar(cal.id)}
-                      title={`Remover agenda ${cal.name}`}
-                      className="p-1 rounded opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 hover:bg-red-500/20 hover:text-red-400 transition-all shrink-0"
-                    >
-                      <Trash2 size={12} />
-                    </button>
-                  )}
-                </div>
-              );
-            })}
+                    </div>
+                  );
+                })}
+              </div>
+            ))}
           </div>
         </div>
       </div>
@@ -1732,12 +1885,28 @@ export default function CalendarApp({
           >
             {headerTitle}
           </h2>
+          {crossAccountConflictInfo.firstConflictingEvent && (
+            <button
+              type="button"
+              data-testid="calendar-cross-account-conflicts"
+              onClick={() => setSelectedEvent(crossAccountConflictInfo.firstConflictingEvent)}
+              title="Existem compromissos em contas diferentes no mesmo horário. Clique para revisar."
+              className={`hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-semibold shrink-0 transition-colors cursor-pointer ${
+                isDarkMode
+                  ? 'border-amber-400/40 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25'
+                  : 'border-amber-400/80 bg-amber-50 text-amber-800 hover:bg-amber-100'
+              }`}
+            >
+              <AlertTriangle size={12} className="shrink-0" />
+              <span>Conflito entre contas ({crossAccountConflictInfo.totalConflictingEvents})</span>
+            </button>
+          )}
         </div>
 
         {/* Search + Account Switcher + View Switcher + Utilities */}
         <div className="flex items-center gap-1.5 sm:gap-2.5 w-full sm:w-auto justify-between sm:justify-end">
           <AccountSwitcherBar
-            accounts={connectedAccounts}
+            accounts={effectiveAccounts}
             selectedAccountId={selectedAccountId}
             onSelectAccount={setSelectedAccountId}
             onAddAccount={() => handleAddGoogleAccount()}
@@ -1746,7 +1915,7 @@ export default function CalendarApp({
             isDarkMode={isDarkMode}
             busy={isAddingAccount}
             compact
-            alignRight
+            alignRight={false}
           />
           <div
             className={`flex items-center gap-2 px-2.5 py-1.5 rounded-xl border ${borderSubtle} ${
@@ -2108,34 +2277,57 @@ export default function CalendarApp({
                           const timeStr = `${String(ev.startDate.getHours()).padStart(2, '0')}:${String(
                             ev.startDate.getMinutes()
                           ).padStart(2, '0')}`;
+                          const evKey = getCalendarEventKey(ev);
+                          const accVisual = resolveEventAccountVisual(ev);
+                          const conflicts = crossAccountConflictInfo.conflictsByKey.get(evKey) || [];
+                          const hasCrossConflict = conflicts.length > 0;
+                          const conflictTooltip = hasCrossConflict
+                            ? `Conflito de horário com outra conta: ${conflicts.map((c) => `${c.title} (${c.accountEmail || 'outra conta'})`).join(', ')}`
+                            : accVisual
+                              ? `Conta: ${accVisual.email}`
+                              : undefined;
 
                           return (
                             <div
-                              key={getCalendarEventKey(ev)}
+                              key={evKey}
                               draggable={ev.entryType !== 'task'}
                               onDragStart={() => setDraggedEventKey(getBaseEventKey(ev))}
                               data-testid={`calendar-event-chip-${ev.id}`}
+                              title={conflictTooltip}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 setSelectedEvent(ev);
                               }}
-                              className="absolute z-10 rounded-lg px-2 py-1 text-white shadow-md cursor-pointer overflow-hidden hover:brightness-110 transition-all border border-white/20"
+                              className={`absolute z-10 rounded-lg px-2 py-1 text-white shadow-md cursor-pointer overflow-hidden hover:brightness-110 transition-all border ${
+                                hasCrossConflict ? 'border-amber-300 ring-2 ring-amber-400/80' : 'border-white/20'
+                              }`}
                               style={{
                                 top: `${topPx}px`,
                                 height: `${heightPx}px`,
                                 left: `calc(${leftPct}% + 2px)`,
                                 width: `calc(${widthPct}% - 4px)`,
-                                backgroundColor: ev.color || '#039BE5',
+                                backgroundColor: ev.color || accVisual?.color || '#039BE5',
+                                borderLeftWidth: accVisual ? '4px' : undefined,
+                                borderLeftColor: accVisual ? accVisual.color : undefined,
                               }}
                             >
                               <div className="flex items-center gap-1 text-[11px] font-semibold leading-tight truncate">
+                                {hasCrossConflict && (
+                                  <AlertTriangle size={11} className="shrink-0 text-amber-200" />
+                                )}
                                 {ev.entryType === 'focusTime' && <Headphones size={11} className="shrink-0" />}
                                 {ev.entryType === 'outOfOffice' && <Plane size={11} className="shrink-0" />}
                                 <span className="truncate">{ev.title}</span>
                               </div>
-                              {heightPx >= 38 && (
-                                <div className="text-[10px] opacity-90 truncate">
-                                  {timeStr} {ev.meetLink ? '· Google Meet' : ev.location ? `· ${ev.location}` : ''}
+                              {heightPx >= 36 && (
+                                <div className="flex items-center gap-1.5 text-[10px] opacity-95 truncate mt-0.5">
+                                  <span className="tabular-nums shrink-0">{timeStr}</span>
+                                  {accVisual && (
+                                    <span className="px-1 py-0 rounded bg-black/25 text-white/95 font-medium truncate">
+                                      {accVisual.shortLabel}
+                                    </span>
+                                  )}
+                                  {!accVisual && (ev.meetLink ? 'Google Meet' : ev.location || '')}
                                 </div>
                               )}
                             </div>
@@ -2200,21 +2392,43 @@ export default function CalendarApp({
                         )}
                       </div>
                       <div className="space-y-1 overflow-hidden">
-                        {dayEvents.slice(0, 3).map((ev) => (
-                          <button
-                            key={getCalendarEventKey(ev)}
-                            draggable={ev.entryType !== 'task'}
-                            onDragStart={() => setDraggedEventKey(getBaseEventKey(ev))}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setSelectedEvent(ev);
-                            }}
-                            className="w-full text-left px-1.5 py-0.5 rounded text-[11px] font-medium text-white truncate"
-                            style={{ backgroundColor: ev.color || '#039BE5' }}
-                          >
-                            {ev.title}
-                          </button>
-                        ))}
+                        {dayEvents.slice(0, 3).map((ev) => {
+                          const evKey = getCalendarEventKey(ev);
+                          const accVisual = resolveEventAccountVisual(ev);
+                          const conflicts = crossAccountConflictInfo.conflictsByKey.get(evKey) || [];
+                          return (
+                            <button
+                              key={evKey}
+                              draggable={ev.entryType !== 'task'}
+                              onDragStart={() => setDraggedEventKey(getBaseEventKey(ev))}
+                              title={
+                                conflicts.length > 0
+                                  ? `Conflito com ${conflicts.map((c) => c.accountEmail || c.title).join(', ')}`
+                                  : accVisual?.email
+                              }
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedEvent(ev);
+                              }}
+                              className={`w-full text-left px-1.5 py-0.5 rounded text-[11px] font-medium text-white truncate flex items-center gap-1 ${
+                                conflicts.length > 0 ? 'ring-1 ring-amber-300' : ''
+                              }`}
+                              style={{
+                                backgroundColor: ev.color || accVisual?.color || '#039BE5',
+                                borderLeftWidth: accVisual ? '3px' : undefined,
+                                borderLeftColor: accVisual?.color,
+                              }}
+                            >
+                              {conflicts.length > 0 && <AlertTriangle size={10} className="shrink-0 text-amber-200" />}
+                              <span className="truncate">{ev.title}</span>
+                              {accVisual && (
+                                <span className="ml-auto text-[9px] opacity-85 shrink-0 hidden sm:inline">
+                                  {accVisual.shortLabel}
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })}
                       </div>
                     </div>
                   );
@@ -2326,21 +2540,37 @@ export default function CalendarApp({
                                   e.getMinutes()
                                 ).padStart(2, '0')}`;
 
+                            const evKey = getCalendarEventKey(ev);
+                            const accVisual = resolveEventAccountVisual(ev);
+                            const conflicts = crossAccountConflictInfo.conflictsByKey.get(evKey) || [];
                             return (
                               <div
-                                key={getCalendarEventKey(ev)}
+                                key={evKey}
                                 onClick={() => setSelectedEvent(ev)}
-                                className={`flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 p-2.5 rounded-xl border ${borderSubtle} ${hoverItem} cursor-pointer transition-all`}
+                                className={`flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 p-2.5 rounded-xl border ${
+                                  conflicts.length > 0 ? 'border-amber-400/70 bg-amber-500/5' : borderSubtle
+                                } ${hoverItem} cursor-pointer transition-all`}
                               >
                                 <div className="flex items-center gap-2.5 min-w-0 flex-1">
                                   <span
                                     className="w-3 h-3 rounded-full shrink-0"
-                                    style={{ backgroundColor: ev.color || '#039BE5' }}
+                                    style={{ backgroundColor: ev.color || accVisual?.color || '#039BE5' }}
                                   />
                                   <span className={`text-xs font-mono shrink-0 ${textMuted}`}>
                                     {timeLabel}
                                   </span>
                                   <span className="text-sm font-medium truncate">{ev.title}</span>
+                                  {accVisual && (
+                                    <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold border shrink-0 ${borderSubtle}`}>
+                                      <span className="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: accVisual.color }} />
+                                      <span>{accVisual.email}</span>
+                                    </span>
+                                  )}
+                                  {conflicts.length > 0 && (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-500 text-[10px] font-semibold shrink-0">
+                                      <AlertTriangle size={10} /> Conflito entre contas
+                                    </span>
+                                  )}
                                 </div>
                                 {ev.meetLink && (
                                   <span className="px-2 py-0.5 rounded-md bg-blue-500/15 text-blue-400 text-[11px] font-medium shrink-0">
@@ -2902,7 +3132,10 @@ export default function CalendarApp({
                                 Conflito com {modalConflicts.length} compromisso(s)
                               </div>
                               <div className={`text-[11px] truncate ${isDarkMode ? 'text-amber-100/80' : 'text-amber-800'}`}>
-                                {modalConflicts.slice(0, 2).map((c) => c.title).join(' · ')}
+                                {modalConflicts
+                                  .slice(0, 2)
+                                  .map((c) => (c.accountEmail ? `${c.accountEmail}: ${c.title}` : c.title))
+                                  .join(' · ')}
                                 {modalConflicts.some((c) => c.autoDeclineMeetings)
                                   ? ' (Recusa automática ativa)'
                                   : ''}
