@@ -568,7 +568,7 @@ export default function SecurityApp({
                       }`}
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
-                        <span className={`text-[11px] font-semibold uppercase tracking-wide ${subText}`}>
+                        <span className={`text-xs font-semibold ${subText}`}>
                           Códigos de referência da sessão
                         </span>
                         <div className="flex items-center gap-2.5">
@@ -616,7 +616,7 @@ export default function SecurityApp({
                         isDarkMode ? 'bg-white/5 border-white/10' : 'bg-gray-50 border-gray-200'
                       }`}
                     >
-                      <span className={`text-[11px] font-semibold uppercase tracking-wide block ${subText}`}>
+                      <span className={`text-xs font-semibold block ${subText}`}>
                         Testar validação TOTP ao vivo (renova em {totpSecondsLeft}s)
                       </span>
                       <div className="flex gap-2">
@@ -746,7 +746,7 @@ export default function SecurityApp({
                         </p>
 
                         <div className="space-y-1">
-                          <span className={`text-[10px] uppercase tracking-wider font-bold block ${subText}`}>
+                          <span className={`text-xs font-semibold block ${subText}`}>
                             Chave Base32
                           </span>
                           <div className="flex items-center gap-1.5 min-w-0">
@@ -774,7 +774,7 @@ export default function SecurityApp({
                         </div>
 
                         <div className="space-y-1">
-                          <span className={`text-[10px] uppercase tracking-wider font-bold block ${subText}`}>
+                          <span className={`text-xs font-semibold block ${subText}`}>
                             URI otpauth://
                           </span>
                           <div className="flex items-center gap-1.5 min-w-0">

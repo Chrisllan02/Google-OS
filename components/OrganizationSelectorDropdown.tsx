@@ -150,7 +150,7 @@ export default function OrganizationSelectorDropdown({
           className={`absolute ${alignRight ? 'right-0 animate-dropdown-reveal-right' : 'left-0 animate-dropdown-reveal'} top-full mt-2 ${fullWidth ? 'w-full' : 'w-[280px] sm:w-[304px]'} max-w-[calc(100vw-2rem)] rounded-2xl border p-2 z-[60] ${panelClass}`}
         >
           <div className="px-2.5 py-1.5 flex items-center justify-between gap-2">
-            <span className={`text-[11px] font-semibold uppercase tracking-wide ${mutedText}`}>
+            <span className={`text-xs font-semibold ${mutedText}`}>
               Filtrar por organização
             </span>
             <span className={`text-[11px] tabular-nums ${mutedText}`}>

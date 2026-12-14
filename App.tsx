@@ -1662,7 +1662,7 @@ export default function App() {
                         >
                             <div className={`flex flex-col gap-2 pb-3 border-b ${cardHeaderBorder}`}>
                                 <div className="flex items-center justify-between gap-2">
-                                    <span className={`text-xs font-semibold uppercase tracking-wide ${subTextColor}`}>
+                                    <span className={`text-xs font-semibold ${subTextColor}`}>
                                         Google-OS Apps
                                     </span>
                                     <span className={`text-xs tabular-nums ${subTextColor}`}>
@@ -1776,7 +1776,7 @@ export default function App() {
                             {/* Connected Google accounts list inside Profile Menu */}
                             <div className={`p-2.5 border-b ${cardHeaderBorder} space-y-1.5`}>
                                 <div className="flex items-center justify-between px-1.5">
-                                    <span className={`text-[11px] font-semibold uppercase tracking-wider ${subTextColor}`}>
+                                    <span className={`text-xs font-semibold ${subTextColor}`}>
                                         Contas unificadas ({connectedAccounts.length})
                                     </span>
                                     <button

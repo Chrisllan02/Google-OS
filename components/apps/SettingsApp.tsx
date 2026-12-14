@@ -39,7 +39,6 @@ import {
   Copy,
   Upload,
   Eye,
-  Sparkles,
 } from 'lucide-react';
 import {
   AppOpenPayload,
@@ -1727,7 +1726,7 @@ export default function SettingsApp({
                       }`}
                     >
                       <div className="flex items-center gap-2 text-xs font-semibold">
-                        <Sparkles size={15} className="text-[#1A73E8]" />
+                        <KeyRound size={15} className="text-[#1A73E8]" />
                         <span>Sua Chave Gemini</span>
                       </div>
                       <p className={`text-[11px] ${mutedText} mt-1`}>

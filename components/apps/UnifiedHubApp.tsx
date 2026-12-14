@@ -618,7 +618,7 @@ export default function UnifiedHubApp({
       <div className="px-3 py-3 border-b border-inherit space-y-2.5">
         <div className="flex items-center justify-between">
           <div>
-            <h2 className="text-xs font-semibold uppercase tracking-wider opacity-75">
+            <h2 className="text-xs font-semibold opacity-75">
               Contas Google
             </h2>
             <p className={`text-xs tabular-nums ${mutedText}`}>
@@ -1244,7 +1244,7 @@ export default function UnifiedHubApp({
                     className={`rounded-2xl border p-3.5 space-y-2.5 ${cardBg}`}
                   >
                     <div className="flex items-center justify-between">
-                      <span className="text-xs font-semibold uppercase tracking-wide opacity-80">
+                      <span className="text-xs font-semibold opacity-80">
                         Novo compromisso
                       </span>
                       <button

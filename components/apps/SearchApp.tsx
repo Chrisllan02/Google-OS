@@ -10,7 +10,7 @@ import {
   Globe,
   MapPin,
   Loader2,
-  Sparkles,
+  Wand2,
   History,
   CheckSquare,
   StickyNote,
@@ -670,7 +670,7 @@ export default function SearchApp({
                       setFileTypeSubfilter('all');
                     }
                   }}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors tabular-nums ${
+                  className={`px-3 py-1.5 rounded-full text-xs font-medium whitespace-nowrap shrink-0 transition-colors tabular-nums ${
                     active
                       ? isDarkMode
                         ? 'bg-[#8AB4F8]/20 text-[#8AB4F8]'
@@ -842,19 +842,19 @@ export default function SearchApp({
               {countsByType.all > 0 && !workspaceSummary && (
                 <div className="flex items-center justify-between gap-2">
                   <span className={`text-xs ${mutedText}`}>
-                    {countsByType.all} resultado(s) encontrado(s) no seu Workspace
+                    {countsByType.all} {countsByType.all === 1 ? 'resultado encontrado' : 'resultados encontrados'} no Workspace
                   </span>
                   <button
                     type="button"
                     disabled={isSummarizingWorkspace}
                     onClick={() => generateWorkspaceSummary(localQuery)}
-                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-medium transition-colors disabled:opacity-60 ${
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-medium transition-colors disabled:opacity-60 ${
                       isDarkMode
                         ? 'border-white/15 bg-white/5 hover:bg-white/10 text-blue-300'
                         : 'border-blue-200 bg-blue-50/70 hover:bg-blue-100/70 text-[#1A73E8]'
                     }`}
                   >
-                    {isSummarizingWorkspace ? <Loader2 size={13} className="animate-spin" /> : <Sparkles size={13} />}
+                    {isSummarizingWorkspace ? <Loader2 size={13} className="animate-spin" /> : <Wand2 size={13} />}
                     <span>Resumir com IA</span>
                   </button>
                 </div>
@@ -866,7 +866,7 @@ export default function SearchApp({
                     isDarkMode ? 'bg-blue-950/30 border-white/10' : 'bg-blue-50/70 border-blue-200'
                   }`}
                 >
-                  <Sparkles size={18} className="text-[#1A73E8] mt-0.5 shrink-0" />
+                  <Wand2 size={18} className="text-[#1A73E8] mt-0.5 shrink-0" />
                   <div>
                     <h4 className="text-xs font-semibold text-[#1A73E8] mb-0.5">Resumo Inteligente</h4>
                     <p className="text-sm leading-relaxed">{workspaceSummary}</p>
@@ -1136,7 +1136,7 @@ export default function SearchApp({
               </div>
             ) : (
               <div className={`flex flex-col items-center justify-center h-56 ${mutedText}`}>
-                <Sparkles size={40} className="mb-3 opacity-35" />
+                <Globe size={40} className="mb-3 opacity-35" />
                 <p className="text-sm">Pressione Enter para pesquisar na web</p>
               </div>
             )}

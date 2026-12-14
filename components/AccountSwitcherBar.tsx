@@ -186,7 +186,7 @@ export default function AccountSwitcherBar({
           className={`absolute ${alignRight ? 'right-0 animate-dropdown-reveal-right' : 'left-0 animate-dropdown-reveal'} top-full mt-2 w-[296px] sm:w-[328px] max-w-[calc(100vw-2rem)] rounded-2xl border p-2 z-50 ${panelClass}`}
         >
           <div className="px-2.5 py-1.5 flex items-center justify-between">
-            <span className={`text-xs font-semibold uppercase tracking-wide ${mutedText}`}>
+            <span className={`text-xs font-semibold ${mutedText}`}>
               Contas conectadas
             </span>
             <span className={`text-xs tabular-nums ${mutedText}`}>

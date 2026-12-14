@@ -2783,7 +2783,7 @@ export default function CalendarApp({
                           {date.getDate()}
                         </div>
                         <div>
-                          <div className="text-xs font-bold uppercase tracking-wider">
+                          <div className="text-xs font-semibold">
                             {WEEKDAY_SHORT[date.getDay()]}
                           </div>
                           <div className={`text-xs ${textMuted}`}>
@@ -2911,7 +2911,7 @@ export default function CalendarApp({
                   style={{ backgroundColor: selectedEvent.color || '#039BE5' }}
                 >
                   <div className="min-w-0">
-                    <span className="inline-block px-2 py-0.5 rounded-full bg-black/20 text-[10px] font-semibold uppercase tracking-wider mb-1">
+                    <span className="inline-block px-2 py-0.5 rounded-full bg-black/20 text-[11px] font-semibold mb-1">
                       {ENTRY_TYPE_META[selectedEvent.entryType || 'event'].badge}
                     </span>
                     <h3 className="text-lg font-bold leading-snug break-words">{selectedEvent.title}</h3>

@@ -2541,7 +2541,7 @@ export default function MailApp({
           <button
             type="button"
             onClick={handleUndoSend}
-            className="text-xs font-bold text-blue-400 hover:text-blue-300 uppercase tracking-wide flex items-center gap-1"
+            className="text-xs font-semibold text-blue-400 hover:text-blue-300 flex items-center gap-1"
           >
             <RotateCcw size={13} /> Desfazer
           </button>
@@ -5462,7 +5462,7 @@ export default function MailApp({
               </form>
 
               <div className="space-y-2">
-                <h4 className="text-xs font-bold uppercase tracking-wider opacity-50">Próximos Eventos</h4>
+                <h4 className="text-xs font-semibold opacity-60">Próximos Eventos</h4>
                 {calendarEvents.map((ev, idx) => (
                   <div
                     key={`${getCalendarEventKey(ev)}_${idx}`}
