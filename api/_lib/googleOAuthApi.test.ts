@@ -234,3 +234,64 @@ test('handleGoogleOAuthCallback rejects missing PKCE cookie or tampered state', 
   );
   assert.equal(res.status, 400);
 });
+
+test('handleGoogleOAuthStart rejects malformed Host headers (open redirect / host injection defense)', async () => {
+  const { repo } = createInMemoryOAuthRepo();
+  const res = await handleGoogleOAuthStart(
+    {
+      method: 'POST',
+      headers: {
+        host: 'evil.com/phish?x=1',
+        'x-requested-with': 'GoogleOS',
+        authorization: 'Bearer valid-firebase-jwt',
+      },
+      body: { returnTo: '/' },
+      ip: '10.1.0.6',
+    },
+    { verifyToken: mockVerifyOk, env: TEST_ENV, repo },
+  );
+  assert.equal(res.status, 400);
+});
+
+test('handleGoogleOAuthDisconnect enforces auth and per-user rate limit', async () => {
+  const { repo } = createInMemoryOAuthRepo();
+
+  const unauthRes = await handleGoogleOAuthDisconnect(
+    {
+      method: 'DELETE',
+      url: '/api/auth/google/disconnect?accountId=conta@empresa.com',
+      headers: {
+        host: 'localhost:5173',
+        origin: 'http://localhost:5173',
+        'x-requested-with': 'GoogleOS',
+      },
+      ip: '10.1.0.7',
+    },
+    { env: TEST_ENV, repo },
+  );
+  assert.equal(unauthRes.status, 401);
+
+  const uniqueUidVerify = async () => ({
+    uid: 'uid-disconnect-burst-test',
+    email: 'burst@empresa.com',
+    emailVerified: true,
+  });
+
+  let sawRateLimit = false;
+  for (let i = 0; i < 45; i++) {
+    const res = await handleGoogleOAuthDisconnect(
+      {
+        method: 'DELETE',
+        url: '/api/auth/google/disconnect?accountId=naoexiste@empresa.com',
+        headers: VALID_HEADERS,
+        ip: `10.99.0.${(i % 20) + 1}`,
+      },
+      { verifyToken: uniqueUidVerify, env: TEST_ENV, repo },
+    );
+    if (res.status === 429) {
+      sawRateLimit = true;
+      break;
+    }
+  }
+  assert.equal(sawRateLimit, true);
+});

@@ -1,5 +1,6 @@
 const path = require('path');
 const fs = require('fs');
+const { pathToFileURL } = require('url');
 const {
   app,
   BrowserWindow,
@@ -49,11 +50,14 @@ function isAllowedAuthPopupUrl(rawUrl) {
   }
 }
 
-function isAllowedAppNavigationUrl(rawUrl, allowedOrigin) {
+function isAllowedAppNavigationUrl(rawUrl, allowedOrigin, allowedFileUrl) {
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false;
   try {
     const parsed = new URL(rawUrl.trim());
-    if (parsed.protocol === 'file:') return true;
+    if (parsed.protocol === 'file:') {
+      const normalizedFileUrl = parsed.href.split('#')[0].split('?')[0];
+      return Boolean(allowedFileUrl && normalizedFileUrl === allowedFileUrl);
+    }
     if (allowedOrigin && parsed.origin === allowedOrigin) return true;
     if (parsed.protocol === 'https:' && parsed.hostname === 'accounts.google.com') return true;
     return false;
@@ -62,11 +66,20 @@ function isAllowedAppNavigationUrl(rawUrl, allowedOrigin) {
   }
 }
 
+function isAuthorizedRendererEvent(event, allowedOrigin, allowedFileUrl) {
+  const senderUrl = event?.senderFrame?.url || '';
+  if (!senderUrl) return false;
+  return isAllowedAppNavigationUrl(senderUrl, allowedOrigin, allowedFileUrl);
+}
+
 function safeOpenExternal(rawUrl) {
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) return;
   try {
     const parsed = new URL(rawUrl.trim());
-    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+    const isLocalHttp =
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1');
+    if (parsed.protocol === 'https:' || isLocalHttp) {
       shell.openExternal(parsed.toString()).catch(() => {});
     }
   } catch {
@@ -198,10 +211,23 @@ function createMainWindow() {
     },
   });
 
-  const devUrl = process.env.GOOGLE_OS_URL;
+  let devUrl = null;
+  if (process.env.GOOGLE_OS_URL) {
+    try {
+      const parsedDevUrl = new URL(process.env.GOOGLE_OS_URL);
+      if (parsedDevUrl.protocol === 'http:' || parsedDevUrl.protocol === 'https:') {
+        devUrl = parsedDevUrl.toString();
+      }
+    } catch {
+      devUrl = null;
+    }
+  }
   const distIndex = path.resolve(__dirname, '..', 'dist', 'index.html');
+  const allowedFileUrl = fs.existsSync(distIndex) ? pathToFileURL(distIndex).href : null;
   const initialUrl = devUrl || (fs.existsSync(distIndex) ? null : 'http://localhost:5173');
   const allowedAppOrigin = initialUrl ? new URL(initialUrl).origin : null;
+  mainWindow.__allowedAppOrigin = allowedAppOrigin;
+  mainWindow.__allowedFileUrl = allowedFileUrl;
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (isAllowedOfficialMeetUrl(url)) {
@@ -216,7 +242,7 @@ function createMainWindow() {
   });
 
   mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
-    if (!isAllowedAppNavigationUrl(targetUrl, allowedAppOrigin)) {
+    if (!isAllowedAppNavigationUrl(targetUrl, allowedAppOrigin, allowedFileUrl)) {
       event.preventDefault();
       safeOpenExternal(targetUrl);
     }
@@ -236,19 +262,28 @@ function createMainWindow() {
   });
 }
 
-ipcMain.handle('meet:open', (_event, payload) => {
+ipcMain.handle('meet:open', (event, payload) => {
+  if (!mainWindow || !isAuthorizedRendererEvent(event, mainWindow.__allowedAppOrigin, mainWindow.__allowedFileUrl)) {
+    return { ok: false, error: 'Origem não autorizada para abrir o Google Meet.' };
+  }
   return openMeetView(payload?.url, payload?.bounds);
 });
 
-ipcMain.on('meet:resize', (_event, bounds) => {
-  if (meetView && mainWindow && !mainWindow.isDestroyed()) {
+ipcMain.on('meet:resize', (event, bounds) => {
+  if (!mainWindow || !isAuthorizedRendererEvent(event, mainWindow.__allowedAppOrigin, mainWindow.__allowedFileUrl)) {
+    return;
+  }
+  if (meetView && !mainWindow.isDestroyed()) {
     meetView.setBounds(sanitizeBounds(bounds));
   }
 });
 
-ipcMain.handle('meet:close', () => {
+ipcMain.handle('meet:close', (event) => {
+  if (!mainWindow || !isAuthorizedRendererEvent(event, mainWindow.__allowedAppOrigin, mainWindow.__allowedFileUrl)) {
+    return { ok: false };
+  }
   closeMeetView();
-  if (mainWindow && !mainWindow.isDestroyed()) {
+  if (!mainWindow.isDestroyed()) {
     mainWindow.webContents.send('meet:closed');
   }
   return { ok: true };

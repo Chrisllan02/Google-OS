@@ -147,7 +147,7 @@ function resolveRequestOrigin(headers: RequestHeaders | undefined): string | nul
     }
   }
   const host = (readHeader(headers, 'x-forwarded-host') || readHeader(headers, 'host')).split(',')[0].trim();
-  if (!host) return null;
+  if (!host || !/^[a-z0-9.-]+(:\d{1,5})?$/i.test(host)) return null;
   const protoHeader = readHeader(headers, 'x-forwarded-proto').split(',')[0].trim().toLowerCase();
   const isLocal = host.startsWith('localhost') || host.startsWith('127.0.0.1');
   const proto = protoHeader === 'https' || (!protoHeader && !isLocal) ? 'https' : 'http';
@@ -269,6 +269,9 @@ export async function handleGoogleOAuthStart(
   const user = await verify(token);
   if (!user?.uid) {
     return { status: 401, body: { error: 'Sessão inválida ou expirada.' } };
+  }
+  if (userRateLimiter.isLimited(`uid:${user.uid}`)) {
+    return { status: 429, body: { error: 'Muitas solicitações. Tente novamente em instantes.' } };
   }
   if (userRateLimiter.isLimited(`uid:${user.uid}`)) {
     return { status: 429, body: { error: 'Limite de tentativas por minuto atingido.' } };
@@ -700,6 +703,9 @@ export async function handleGoogleOAuthTokens(
     return { status: 401, body: { error: 'Sessão inválida ou expirada.' } };
   }
   if (userRateLimiter.isLimited(`uid:${user.uid}`)) {
+    return { status: 429, body: { error: 'Muitas solicitações. Tente novamente em instantes.' } };
+  }
+  if (userRateLimiter.isLimited(`uid:${user.uid}`)) {
     return { status: 429, body: { error: 'Limite de renovações por minuto atingido.' } };
   }
 
@@ -890,6 +896,9 @@ export async function handleGoogleOAuthDisconnect(
   const user = await verify(token);
   if (!user?.uid) {
     return { status: 401, body: { error: 'Sessão inválida ou expirada.' } };
+  }
+  if (userRateLimiter.isLimited(`uid:${user.uid}`)) {
+    return { status: 429, body: { error: 'Muitas solicitações. Tente novamente em instantes.' } };
   }
 
   const env = deps?.env ?? process.env;
