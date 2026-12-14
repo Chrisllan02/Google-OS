@@ -445,47 +445,29 @@ export const GoogleIcons = {
     );
   },
 
-  // 2025 Gradient Google "G"
+  // 2025 Gradient Search Magnifier
   Search: ({ className = '', glass = false, ...props }: IconProps) => {
     const id = useSafeId('gsearch');
     const isGlass = Boolean(glass);
     return (
-      <svg xmlns="http://www.w3.org/2000/svg" viewBox="-2 -2 28 28" className={className} {...props}>
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" className={className} fill="none" {...props}>
         {isGlass ? (
-          <g className="glass-paths" stroke="rgba(255, 255, 255, 0.75)" strokeWidth="0.4" strokeLinejoin="round" vectorEffect="non-scaling-stroke">
-            <path fill="rgba(255, 255, 255, 0.85)" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.66-5.17 3.66-9.17z"/>
-            <path fill="rgba(255, 255, 255, 0.45)" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.1-6.72-4.93H1.25v3.15C3.26 21.36 7.34 24 12 24z"/>
-            <path fill="rgba(255, 255, 255, 0.60)" d="M5.28 14.27c-.25-.72-.38-1.49-.38-2.27s.14-1.55.38-2.27V6.58H1.25C.45 8.18 0 9.98 0 12s.45 3.82 1.25 5.42l4.03-3.15z"/>
-            <path fill="rgba(255, 255, 255, 0.75)" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.34 0 3.26 2.64 1.25 6.58l4.03 3.15c.95-2.83 3.6-4.98 6.72-4.98z"/>
+          <g className="glass-paths" stroke="rgba(255, 255, 255, 0.88)" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+            <circle cx="10.5" cy="10.5" r="6.5" fill="rgba(255, 255, 255, 0.14)" />
+            <path d="M15.4 15.4L20.5 20.5" />
           </g>
         ) : (
           <>
             <defs>
-              <linearGradient id={`${id}-top`} x1="1" y1="8" x2="18" y2="2" gradientUnits="userSpaceOnUse">
-                <stop offset="0%" stopColor="#FBBC05" />
-                <stop offset="35%" stopColor="#EA4335" />
-                <stop offset="100%" stopColor="#EF4444" />
-              </linearGradient>
-              <linearGradient id={`${id}-left`} x1="2" y1="6" x2="6" y2="20" gradientUnits="userSpaceOnUse">
+              <linearGradient id={`${id}-ring`} x1="3" y1="3" x2="18" y2="18" gradientUnits="userSpaceOnUse">
                 <stop offset="0%" stopColor="#EA4335" />
-                <stop offset="50%" stopColor="#FBBC05" />
-                <stop offset="100%" stopColor="#34A853" />
-              </linearGradient>
-              <linearGradient id={`${id}-bottom`} x1="2" y1="18" x2="20" y2="22" gradientUnits="userSpaceOnUse">
-                <stop offset="0%" stopColor="#FACC15" />
-                <stop offset="45%" stopColor="#34A853" />
-                <stop offset="100%" stopColor="#2563EB" />
-              </linearGradient>
-              <linearGradient id={`${id}-right`} x1="12" y1="10" x2="23" y2="21" gradientUnits="userSpaceOnUse">
-                <stop offset="0%" stopColor="#60A5FA" />
-                <stop offset="55%" stopColor="#4285F4" />
-                <stop offset="100%" stopColor="#1D4ED8" />
+                <stop offset="35%" stopColor="#FBBC05" />
+                <stop offset="70%" stopColor="#34A853" />
+                <stop offset="100%" stopColor="#4285F4" />
               </linearGradient>
             </defs>
-            <path fill={`url(#${id}-right)`} d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.66-5.17 3.66-9.17z"/>
-            <path fill={`url(#${id}-bottom)`} d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.1-6.72-4.93H1.25v3.15C3.26 21.36 7.34 24 12 24z"/>
-            <path fill={`url(#${id}-left)`} d="M5.28 14.27c-.25-.72-.38-1.49-.38-2.27s.14-1.55.38-2.27V6.58H1.25C.45 8.18 0 9.98 0 12s.45 3.82 1.25 5.42l4.03-3.15z"/>
-            <path fill={`url(#${id}-top)`} d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.34 0 3.26 2.64 1.25 6.58l4.03 3.15c.95-2.83 3.6-4.98 6.72-4.98z"/>
+            <circle cx="10.5" cy="10.5" r="6.5" stroke={`url(#${id}-ring)`} strokeWidth="2.4" />
+            <path d="M15.4 15.4L20.5 20.5" stroke="#4285F4" strokeWidth="2.6" strokeLinecap="round" />
           </>
         )}
       </svg>

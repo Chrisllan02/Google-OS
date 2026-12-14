@@ -2400,6 +2400,7 @@ export default function KeepApp({
               <div key={item.id} className="flex items-center gap-2 text-xs">
                 <input
                   type="checkbox"
+                  aria-label={`Marcar "${item.text}"`}
                   checked={false}
                   onChange={() =>
                     handleNoteAction(note.id, 'toggle_checklist_item', { checklistItemId: item.id })
@@ -2409,10 +2410,11 @@ export default function KeepApp({
                 <span className="flex-1">{item.text}</span>
                 <button
                   type="button"
+                  aria-label={`Remover item "${item.text}"`}
                   onClick={() =>
                     handleNoteAction(note.id, 'delete_checklist_item', { checklistItemId: item.id })
                   }
-                  className="opacity-0 group-hover:opacity-50 hover:!opacity-100"
+                  className="w-7 h-7 flex items-center justify-center rounded-full opacity-0 group-hover:opacity-60 focus:opacity-100 hover:!opacity-100 shrink-0"
                 >
                   <X size={11} />
                 </button>
@@ -2456,6 +2458,7 @@ export default function KeepApp({
                   <div key={item.id} className="flex items-center gap-2 text-xs opacity-60">
                     <input
                       type="checkbox"
+                      aria-label={`Desmarcar "${item.text}"`}
                       checked={true}
                       onChange={() =>
                         handleNoteAction(note.id, 'toggle_checklist_item', { checklistItemId: item.id })

@@ -1396,7 +1396,7 @@ export default function ChatApp({
                                 type="button"
                                 aria-label={`Reagir com ${emo}`}
                                 onClick={() => void handleToggleReaction(msg.id, emo)}
-                                className={`w-6 h-6 rounded-full flex items-center justify-center text-xs transition-colors ${
+                                className={`w-7 h-7 rounded-full flex items-center justify-center text-xs transition-colors ${
                                   msg.isFromMe ? 'hover:bg-white/25' : 'hover:bg-black/10 dark:hover:bg-white/10'
                                 }`}
                               >
@@ -1434,7 +1434,7 @@ export default function ChatApp({
                                     setEditingMessageId(msg.id);
                                     setEditingMessageText(msg.text);
                                   }}
-                                  className="w-6 h-6 rounded-full flex items-center justify-center text-white/85 hover:bg-white/25"
+                                  className="w-7 h-7 rounded-full flex items-center justify-center text-white/85 hover:bg-white/25"
                                 >
                                   <Pencil className="w-3 h-3" />
                                 </button>
@@ -1443,7 +1443,7 @@ export default function ChatApp({
                                   aria-label="Excluir mensagem"
                                   title="Excluir"
                                   onClick={() => void handleDeleteMessage(msg.id)}
-                                  className="w-6 h-6 rounded-full flex items-center justify-center text-white/85 hover:bg-rose-500/80"
+                                  className="w-7 h-7 rounded-full flex items-center justify-center text-white/85 hover:bg-rose-500/80"
                                 >
                                   <Trash2 className="w-3 h-3" />
                                 </button>

@@ -198,6 +198,7 @@ export default function App() {
   const [calendarViewMonth, setCalendarViewMonth] = useState<Date>(() => new Date());
   const [showMonthGrid, setShowMonthGrid] = useState<boolean>(true);
   const [newQuickEventTitle, setNewQuickEventTitle] = useState<string>('');
+  const quickEventInputRef = useRef<HTMLInputElement>(null);
   const [selectedEventId, setSelectedEventId] = useState<string | null>(null);
   const [selectedAgendaHour, setSelectedAgendaHour] = useState<number | null>(null);
   const [agendaSoundEnabled, setAgendaSoundEnabled] = useState<boolean>(() => {
@@ -1653,7 +1654,7 @@ export default function App() {
                         title="Google Apps"
                         aria-label="Google Apps"
                     >
-                        <GoogleIcons.AppsGrid className="w-5 h-5" glass={darkMode} />
+                        <GoogleIcons.AppsGrid className="w-5 h-5" />
                     </button>
                     {showAppLauncher && (
                         <div
@@ -2173,7 +2174,7 @@ export default function App() {
                                     <div className="flex items-start gap-1.5 min-w-0">
                                         {renderModuleDragControls(mod)}
                                         <div className="min-w-0">
-                                            <span className={`text-[11px] font-medium capitalize tracking-wide block truncate ${subTextColor}`}>
+                                            <span className={`text-[11px] font-medium tracking-wide block truncate ${subTextColor}`}>
                                                 {agendaDateSubtitle}
                                             </span>
                                             <h3 className={`${isCompactAgendaHeight ? 'text-xl' : 'text-xl @[300px]:text-2xl'} font-extrabold tracking-tight leading-tight mt-0.5 truncate ${textColor}`}>
@@ -2554,7 +2555,14 @@ export default function App() {
                                     <div className="flex-1 min-w-0 flex items-center glass-item rounded-xl px-1.5 h-9">
                                         <button
                                             type="button"
-                                            onClick={() => newQuickEventTitle.trim() && handleQuickAddAgendaEvent()}
+                                            onClick={() => {
+                                                if (newQuickEventTitle.trim()) {
+                                                    handleQuickAddAgendaEvent();
+                                                } else {
+                                                    quickEventInputRef.current?.focus();
+                                                    addToast('Digite o nome do compromisso e pressione Enter.');
+                                                }
+                                            }}
                                             className={`w-7 h-7 flex items-center justify-center rounded-lg ${subTextColor} shrink-0 hover:bg-black/5 dark:hover:bg-white/10`}
                                             title="Adicionar compromisso"
                                             aria-label="Adicionar compromisso"
@@ -2562,6 +2570,7 @@ export default function App() {
                                             <Plus size={14} />
                                         </button>
                                         <input
+                                            ref={quickEventInputRef}
                                             type="text"
                                             value={newQuickEventTitle}
                                             onChange={(e) => setNewQuickEventTitle(e.target.value)}

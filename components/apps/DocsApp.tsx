@@ -1712,7 +1712,7 @@ export default function DocsApp({
                     type="button"
                     data-testid={`docs-menu-${menu.id}`}
                     onClick={() => setOpenMenu(openMenu === menu.id ? null : menu.id)}
-                    className={`px-1.5 sm:px-2 py-0.5 rounded-md ${
+                    className={`px-2 py-0.5 min-h-[28px] flex items-center rounded-md ${
                       openMenu === menu.id ? 'bg-[#1A73E8]/15 text-[#1A73E8] font-medium' : hoverBtn
                     }`}
                   >
@@ -2170,9 +2170,9 @@ export default function DocsApp({
         onClick={(e) => e.stopPropagation()}
       >
         <div
-          className={`px-2.5 sm:px-3 py-1 rounded-full border ${bgToolbar} flex items-center justify-between gap-1 overflow-x-auto no-scrollbar`}
+          className={`px-2.5 sm:px-3 py-1 rounded-2xl border ${bgToolbar} flex items-center flex-wrap justify-between gap-1`}
         >
-          <div className="flex items-center gap-0.5">
+          <div className="flex items-center flex-wrap gap-0.5">
             {/* Search Menus */}
             <button
               type="button"

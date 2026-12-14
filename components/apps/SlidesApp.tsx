@@ -1108,7 +1108,7 @@ export default function SlidesApp({
   const bgMain = isDarkMode ? 'bg-[#18191B] text-[#E8EAED]' : 'bg-[#F8F9FA] text-[#202124]';
   const surfaceBg = isDarkMode ? 'bg-[#202124] border-white/10' : 'bg-white border-gray-200';
   const subtleHover = isDarkMode ? 'hover:bg-white/10' : 'hover:bg-gray-100';
-  const menuBtnCls = `px-2.5 py-1 rounded text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${subtleHover}`;
+  const menuBtnCls = `px-2.5 py-1 min-h-[28px] flex items-center rounded text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${subtleHover}`;
 
   const renderElementOnCanvas = (el: SlideElement) => {
     const isSelected = selectedElementId === el.id;
@@ -1755,7 +1755,7 @@ export default function SlidesApp({
             <button
               type="button"
               onClick={() => handleAddSlide('title_body')}
-              className={`flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium whitespace-nowrap shrink-0 ${subtleHover}`}
+              className={`flex items-center gap-1 min-h-[28px] px-2.5 py-1 rounded text-xs font-medium whitespace-nowrap shrink-0 ${subtleHover}`}
               title="Novo slide"
             >
               <Plus size={15} />
@@ -1768,7 +1768,7 @@ export default function SlidesApp({
                 setShowShapesDropdown(false);
                 setShowLayoutDropdown((v) => !v);
               }}
-              className={`p-1.5 rounded ${showLayoutDropdown ? 'bg-[#1A73E8]/15 text-[#1A73E8]' : subtleHover}`}
+              className={`min-w-[28px] min-h-[28px] p-1.5 rounded flex items-center justify-center ${showLayoutDropdown ? 'bg-[#1A73E8]/15 text-[#1A73E8]' : subtleHover}`}
             >
               <ChevronDown size={13} />
             </button>
@@ -2060,7 +2060,7 @@ export default function SlidesApp({
               <button
                 type="button"
                 onClick={() => setRightPanel(rightPanel === 'background' ? 'none' : 'background')}
-                className={`flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium shrink-0 ${
+                className={`flex items-center gap-1 min-h-[28px] px-2 py-1 rounded text-xs font-medium shrink-0 ${
                   rightPanel === 'background' ? 'bg-[#1A73E8]/15 text-[#1A73E8]' : subtleHover
                 }`}
               >
@@ -2069,7 +2069,7 @@ export default function SlidesApp({
               <button
                 type="button"
                 onClick={() => setRightPanel(rightPanel === 'layouts' ? 'none' : 'layouts')}
-                className={`flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium shrink-0 ${
+                className={`flex items-center gap-1 min-h-[28px] px-2 py-1 rounded text-xs font-medium shrink-0 ${
                   rightPanel === 'layouts' ? 'bg-[#1A73E8]/15 text-[#1A73E8]' : subtleHover
                 }`}
               >
@@ -2078,7 +2078,7 @@ export default function SlidesApp({
               <button
                 type="button"
                 onClick={() => setRightPanel(rightPanel === 'themes' ? 'none' : 'themes')}
-                className={`flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium shrink-0 ${
+                className={`flex items-center gap-1 min-h-[28px] px-2 py-1 rounded text-xs font-medium shrink-0 ${
                   rightPanel === 'themes' ? 'bg-[#1A73E8]/15 text-[#1A73E8]' : subtleHover
                 }`}
               >
@@ -2087,7 +2087,7 @@ export default function SlidesApp({
               <button
                 type="button"
                 onClick={() => setRightPanel(rightPanel === 'transition' ? 'none' : 'transition')}
-                className={`flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium shrink-0 ${
+                className={`flex items-center gap-1 min-h-[28px] px-2 py-1 rounded text-xs font-medium shrink-0 ${
                   rightPanel === 'transition' ? 'bg-[#1A73E8]/15 text-[#1A73E8]' : subtleHover
                 }`}
               >
@@ -2099,7 +2099,7 @@ export default function SlidesApp({
           <button
             type="button"
             onClick={() => setViewMode((v) => (v === 'grid' ? 'normal' : 'grid'))}
-            className={`ml-auto flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium shrink-0 ${
+            className={`ml-auto flex items-center gap-1 min-h-[28px] px-2 py-1 rounded text-xs font-medium shrink-0 ${
               viewMode === 'grid' ? 'bg-[#1A73E8]/15 text-[#1A73E8]' : subtleHover
             }`}
           >
@@ -2458,7 +2458,7 @@ export default function SlidesApp({
                     <button
                       type="button"
                       onClick={handleExportNotesToTasks}
-                      className="text-[11px] font-medium text-[#1A73E8] hover:underline flex items-center gap-1 shrink-0"
+                      className="min-h-[28px] px-2 rounded-lg text-[11px] font-medium text-[#1A73E8] hover:underline flex items-center gap-1 shrink-0"
                     >
                       <CheckSquare size={12} /> <span className="hidden sm:inline">Enviar nota para Tarefas</span><span className="sm:hidden">Tarefas</span>
                     </button>

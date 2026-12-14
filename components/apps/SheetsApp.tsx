@@ -1914,7 +1914,7 @@ export default function SheetsApp({
             <div key={m.id} className="relative">
               <button
                 onClick={() => setOpenMenu(openMenu === m.id ? null : m.id)}
-                className={`px-2 py-1 rounded whitespace-nowrap ${
+                className={`px-2 py-1 min-h-[28px] flex items-center rounded whitespace-nowrap ${
                   openMenu === m.id
                     ? isDarkMode
                       ? 'bg-white/15 text-white'
@@ -2572,7 +2572,7 @@ export default function SheetsApp({
         {/* QUICK FORMATTING TOOLBAR (SINGLE-LINE WITH UNCLIPPED POPOVER CONTAINER) */}
         <div className="mt-1.5 relative">
           <div
-            className={`px-2.5 sm:px-3 py-1 rounded-full flex items-center gap-1 flex-nowrap overflow-x-auto whitespace-nowrap ${
+            className={`px-2.5 sm:px-3 py-1 rounded-2xl flex items-center gap-1 flex-wrap ${
               isDarkMode ? 'bg-[#282A2E]' : 'bg-[#EDF2FA]'
             }`}
           >
@@ -2815,7 +2815,7 @@ export default function SheetsApp({
 
           <button
             onClick={() => setOpenMenu(openMenu === 'sigma' ? null : 'sigma')}
-            className={`px-2 py-1 rounded flex items-center gap-1 text-xs font-semibold shrink-0 ${
+            className={`px-2 py-1 min-h-[28px] rounded flex items-center gap-1 text-xs font-semibold shrink-0 ${
               openMenu === 'sigma' ? 'bg-[#0F9D58]/20 text-[#0F9D58]' : 'hover:bg-black/10'
             }`}
             title="Inserir função (Σ)"
@@ -2832,7 +2832,7 @@ export default function SheetsApp({
                 filterCol: s.filterCol ?? 0,
               }))
             }
-            className={`px-2 py-1 rounded text-xs flex items-center gap-1 shrink-0 ${
+            className={`px-2 py-1 min-h-[28px] rounded text-xs flex items-center gap-1 shrink-0 ${
               activeSheet.filterEnabled
                 ? 'bg-[#0F9D58]/20 text-[#0F9D58] font-semibold'
                 : 'hover:bg-black/10'
@@ -2853,7 +2853,7 @@ export default function SheetsApp({
                 return next;
               });
             }}
-            className={`px-2 py-1 rounded text-xs flex items-center gap-1 shrink-0 ${
+            className={`px-2 py-1 min-h-[28px] rounded text-xs flex items-center gap-1 shrink-0 ${
               showChartPanel
                 ? 'bg-[#0F9D58]/20 text-[#0F9D58] font-semibold'
                 : 'hover:bg-black/10'
@@ -2869,7 +2869,7 @@ export default function SheetsApp({
               setNewRuleRange(selectedRangeString);
               setShowConditionalModal(true);
             }}
-            className="px-2 py-1 rounded text-xs flex items-center gap-1 hover:bg-black/10 shrink-0"
+            className="px-2 py-1 min-h-[28px] rounded text-xs flex items-center gap-1 hover:bg-black/10 shrink-0"
             title="Regras de formatação condicional"
           >
             <Wand2 size={13} className="text-amber-500" />
@@ -4268,7 +4268,7 @@ export default function SheetsApp({
                         e.stopPropagation();
                         setTabMenuId(tabMenuId === sheet.id ? null : sheet.id);
                       }}
-                      className="p-1.5 rounded hover:bg-black/10"
+                      className="min-w-[28px] min-h-[28px] p-1.5 rounded flex items-center justify-center hover:bg-black/10"
                       title={`Opções da guia ${sheet.name}`}
                       aria-label={`Opções da guia ${sheet.name}`}
                     >
@@ -4404,7 +4404,7 @@ export default function SheetsApp({
 
           <button
             onClick={() => setShowPivotModal(true)}
-            className="px-2.5 py-1 rounded-full bg-[#0F9D58]/15 text-[#0F9D58] font-semibold flex items-center gap-1 hover:bg-[#0F9D58]/25 shrink-0"
+            className="px-2.5 py-1 min-h-[28px] rounded-full bg-[#0F9D58]/15 text-[#0F9D58] font-semibold flex items-center gap-1 hover:bg-[#0F9D58]/25 shrink-0"
             title="Explorar Dados (Tabela Dinâmica)"
           >
             <BarChart3 size={13} />

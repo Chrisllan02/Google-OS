@@ -790,7 +790,7 @@ export default function SearchApp({
                   <button
                     type="button"
                     onClick={() => setRecentHistory([])}
-                    className="text-xs text-red-500 hover:underline flex items-center gap-1"
+                    className="min-h-[28px] px-2 rounded-lg text-xs text-red-500 hover:underline flex items-center gap-1"
                   >
                     <Trash2 size={12} /> Limpar histórico
                   </button>
@@ -806,7 +806,7 @@ export default function SearchApp({
                           if (mode === 'web') handleWebSearch(item);
                           else runWorkspaceSearch(item);
                         }}
-                        className="flex-1 text-left text-sm hover:text-[#1A73E8] flex items-center gap-2.5 truncate"
+                        className="flex-1 min-h-[28px] py-1 text-left text-sm hover:text-[#1A73E8] flex items-center gap-2.5 truncate"
                       >
                         <History size={14} className={mutedText} />
                         <span className="truncate">{item}</span>
@@ -815,7 +815,7 @@ export default function SearchApp({
                         type="button"
                         aria-label={`Remover "${item}" do histórico`}
                         onClick={() => setRecentHistory((prev) => removeSearchHistoryEntry(prev, item))}
-                        className="p-1 rounded-full hover:bg-black/10 opacity-60 hover:opacity-100"
+                        className="w-7 h-7 flex items-center justify-center rounded-full hover:bg-black/10 opacity-60 hover:opacity-100 shrink-0"
                       >
                         <X size={13} />
                       </button>

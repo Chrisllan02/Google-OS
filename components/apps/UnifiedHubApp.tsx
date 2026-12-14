@@ -1011,7 +1011,7 @@ export default function UnifiedHubApp({
                   <GoogleIcons.Gmail className="w-5 h-5 shrink-0" />
                   <h2 className="text-sm font-semibold truncate">E-mails</h2>
                   <span className={`text-xs tabular-nums ${mutedText}`}>
-                    {totals.unreadEmails} não lidos
+                    {totals.unreadEmails === 1 ? '1 não lido' : `${totals.unreadEmails} não lidos`}
                   </span>
                 </div>
                 <div className="flex items-center gap-1.5">
@@ -1433,7 +1433,7 @@ export default function UnifiedHubApp({
                   <GoogleIcons.Chat className="w-5 h-5 shrink-0" />
                   <h2 className="text-sm font-semibold truncate">Google Chat</h2>
                   <span className={`text-xs tabular-nums ${mutedText}`}>
-                    {totals.unreadChats} não lidas
+                    {totals.unreadChats === 1 ? '1 não lida' : `${totals.unreadChats} não lidas`}
                   </span>
                 </div>
                 {onOpenApp && (

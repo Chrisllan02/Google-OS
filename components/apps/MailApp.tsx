@@ -18,6 +18,7 @@ import {
   Upload, Users, UserPlus, HardDrive, MoreHorizontal, Filter
 } from 'lucide-react';
 import { GoogleIcons } from '../GoogleIcons';
+import MinimalSelect from '../MinimalSelect';
 import {
   bridge,
   AccountProviderId,
@@ -2835,21 +2836,20 @@ export default function MailApp({
                 <div className={`pt-2 border-t space-y-1.5 ${isDarkMode ? 'border-white/10' : 'border-gray-200'}`}>
                   <span className="text-[11px] font-medium opacity-70 block">Ações ao criar regra automática</span>
                   <div className="flex items-center gap-2 flex-wrap text-xs">
-                    <select
-                      aria-label="Marcador da regra"
+                    <MinimalSelect
+                      ariaLabel="Marcador da regra"
+                      isDarkMode={isDarkMode}
+                      compact
                       value={ruleActionDraft.applyLabelId}
-                      onChange={(e) => setRuleActionDraft((r) => ({ ...r, applyLabelId: e.target.value }))}
-                      className={`border rounded-full px-2.5 py-1 text-xs outline-none ${
-                        isDarkMode ? 'bg-black/30 border-white/10 text-white' : 'bg-white border-gray-200 text-gray-800'
-                      }`}
-                    >
-                      <option value="">Sem marcador</option>
-                      {customLabels.map((lbl) => (
-                        <option key={`rule_lbl_${lbl.id}`} value={lbl.id}>
-                          Aplicar: {lbl.name}
-                        </option>
-                      ))}
-                    </select>
+                      options={[
+                        { value: '', label: 'Sem marcador' },
+                        ...customLabels.map((lbl) => ({
+                          value: lbl.id,
+                          label: `Aplicar: ${lbl.name}`,
+                        })),
+                      ]}
+                      onChange={(val) => setRuleActionDraft((r) => ({ ...r, applyLabelId: val }))}
+                    />
                     <label className="flex items-center gap-1 cursor-pointer">
                       <input
                         type="checkbox"
@@ -3003,18 +3003,23 @@ export default function MailApp({
                 <button
                   type="button"
                   onClick={handleSelectAll}
-                  className={`w-4 h-4 rounded border flex items-center justify-center transition-colors shrink-0 ${
-                    displayedEmails.length > 0 && selectedEmailIds.size === displayedEmails.length
-                      ? 'bg-blue-500 border-blue-500 text-white'
-                      : isDarkMode
-                      ? 'border-white/30 hover:border-white/60'
-                      : 'border-gray-400'
-                  }`}
+                  className="w-7 h-7 rounded-lg flex items-center justify-center hover:bg-black/5 dark:hover:bg-white/10 transition-colors shrink-0"
                   title="Selecionar todos da lista"
+                  aria-label="Selecionar todos da lista"
                 >
-                  {displayedEmails.length > 0 && selectedEmailIds.size === displayedEmails.length && (
-                    <Check size={11} strokeWidth={3} />
-                  )}
+                  <span
+                    className={`w-4 h-4 rounded border flex items-center justify-center transition-colors ${
+                      displayedEmails.length > 0 && selectedEmailIds.size === displayedEmails.length
+                        ? 'bg-blue-500 border-blue-500 text-white'
+                        : isDarkMode
+                        ? 'border-white/30'
+                        : 'border-gray-400'
+                    }`}
+                  >
+                    {displayedEmails.length > 0 && selectedEmailIds.size === displayedEmails.length && (
+                      <Check size={11} strokeWidth={3} />
+                    )}
+                  </span>
                 </button>
 
                 {selectedEmailIds.size > 0 ? (
@@ -3098,7 +3103,7 @@ export default function MailApp({
                         type="button"
                         onClick={() => setUnifiedFilterOpen((v) => !v)}
                         aria-label="Filtrar emails"
-                        className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-semibold border transition-colors ${
+                        className={`inline-flex items-center gap-1.5 px-3 py-1 min-h-[28px] rounded-full text-[11px] font-semibold border transition-colors ${
                           isDarkMode
                             ? 'bg-white/5 hover:bg-white/10 border-white/15 text-white/90'
                             : 'bg-white hover:bg-gray-100 border-gray-200 text-gray-800'
@@ -3420,7 +3425,7 @@ export default function MailApp({
                     type="button"
                     aria-label="Densidade da lista"
                     onClick={() => setDensityMenuOpen((v) => !v)}
-                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium border transition-colors ${
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 min-h-[28px] rounded-full text-[11px] font-medium border transition-colors ${
                       isDarkMode
                         ? 'bg-white/5 hover:bg-white/10 border-white/10 text-white/80'
                         : 'bg-white hover:bg-gray-100 border-gray-200 text-gray-700'
@@ -3961,7 +3966,7 @@ export default function MailApp({
                               aria-label="Conversa anterior"
                               disabled={activeEmailIndex <= 0}
                               onClick={() => handleNavigateThread('prev')}
-                              className="p-1 rounded hover:bg-white/10 disabled:opacity-30"
+                              className="w-7 h-7 flex items-center justify-center rounded-full hover:bg-black/5 dark:hover:bg-white/10 disabled:opacity-30"
                               title="Conversa anterior (k)"
                             >
                               <ChevronLeft size={14} />
@@ -3971,7 +3976,7 @@ export default function MailApp({
                               aria-label="Próxima conversa"
                               disabled={activeEmailIndex >= displayedEmails.length - 1}
                               onClick={() => handleNavigateThread('next')}
-                              className="p-1 rounded hover:bg-white/10 disabled:opacity-30"
+                              className="w-7 h-7 flex items-center justify-center rounded-full hover:bg-black/5 dark:hover:bg-white/10 disabled:opacity-30"
                               title="Próxima conversa (j)"
                             >
                               <ChevronRight size={14} />
@@ -3980,16 +3985,17 @@ export default function MailApp({
                         )}
                         <button
                           type="button"
+                          aria-label={activeEmail.isStarred ? 'Remover estrela' : 'Marcar com estrela'}
                           onClick={() =>
                             handleSingleEmailAction(
                               String(activeEmail.id),
                               activeEmail.isStarred ? 'unstar' : 'star'
                             )
                           }
-                          className={activeEmail.isStarred ? 'text-amber-400' : 'opacity-40 hover:opacity-100'}
-                          title="Com estrela (s)"
+                          className={`w-7 h-7 flex items-center justify-center rounded-full hover:bg-black/5 dark:hover:bg-white/10 ${activeEmail.isStarred ? 'text-amber-400' : 'opacity-45 hover:opacity-100'}`}
+                          title="Com estrela (atalho S)"
                         >
-                          <Star size={17} fill={activeEmail.isStarred ? 'currentColor' : 'none'} />
+                          <Star size={16} fill={activeEmail.isStarred ? 'currentColor' : 'none'} />
                         </button>
                       </div>
                     </div>
@@ -4637,7 +4643,7 @@ export default function MailApp({
                                   }}
                                   title={fmt.label}
                                   aria-label={fmt.label}
-                                  className={`p-1.5 rounded-full transition-colors ${
+                                  className={`min-w-[28px] min-h-[28px] flex items-center justify-center rounded-full transition-colors ${
                                     isDarkMode ? 'hover:bg-white/10 text-white/70' : 'hover:bg-gray-200 text-gray-600'
                                   }`}
                                 >
@@ -4651,7 +4657,7 @@ export default function MailApp({
                                 onClick={() => setShowQuickReplyEmoji((v) => !v)}
                                 title="Inserir emoji"
                                 aria-label="Inserir emoji"
-                                className={`p-1.5 rounded-full transition-colors ${
+                                className={`min-w-[28px] min-h-[28px] flex items-center justify-center rounded-full transition-colors ${
                                   isDarkMode ? 'hover:bg-white/10 text-white/70' : 'hover:bg-gray-200 text-gray-600'
                                 }`}
                               >
@@ -4691,7 +4697,7 @@ export default function MailApp({
                               onClick={() => quickReplyFileInputRef.current?.click()}
                               title="Anexar arquivo"
                               aria-label="Anexar arquivo na resposta rápida"
-                              className={`p-1.5 rounded-full transition-colors ${
+                              className={`min-w-[28px] min-h-[28px] flex items-center justify-center rounded-full transition-colors ${
                                 isDarkMode ? 'hover:bg-white/10 text-white/70' : 'hover:bg-gray-200 text-gray-600'
                               }`}
                             >
@@ -4703,7 +4709,7 @@ export default function MailApp({
                               onClick={() => void insertDrivePickerIntoEditor('quickReply')}
                               title="Inserir do Google Drive"
                               aria-label="Inserir do Google Drive na resposta rápida"
-                              className={`p-1.5 rounded-full transition-colors disabled:opacity-50 ${
+                              className={`min-w-[28px] min-h-[28px] flex items-center justify-center rounded-full transition-colors disabled:opacity-50 ${
                                 isDarkMode ? 'hover:bg-white/10 text-white/70' : 'hover:bg-gray-200 text-gray-600'
                               }`}
                             >

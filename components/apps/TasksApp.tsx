@@ -7,6 +7,7 @@ import {
   Search, ChevronDown, ChevronRight, ArrowUpToLine, Clock, RefreshCw, Settings, Users, UserPlus
 } from 'lucide-react';
 import { AppOpenPayload, bridge, DashboardData, TaskItem, TaskList, TaskRecurrence, type ConnectedAccountRecord } from '../../utils/GASBridge';
+import MinimalSelect from '../MinimalSelect';
 import { formatShortAccountTag, normalizeAccountId, pickAccountColor } from '../../utils/accountsStore';
 import {
   SortMode,
@@ -1663,13 +1664,17 @@ export default function TasksApp({
                   type="button"
                   aria-label={activeTask.completed ? 'Reabrir tarefa' : 'Concluir tarefa'}
                   onClick={() => handleToggleTask(activeTask.id)}
-                  className={`w-6 h-6 rounded-full border-2 flex items-center justify-center mt-1 shrink-0 ${
-                    activeTask.completed
-                      ? 'bg-[#34A853] border-[#34A853] text-white'
-                      : 'border-gray-400'
-                  }`}
+                  className="w-7 h-7 rounded-full flex items-center justify-center mt-0.5 shrink-0"
                 >
-                  {activeTask.completed && <Check size={14} strokeWidth={3} />}
+                  <span
+                    className={`w-5 h-5 rounded-full border-2 flex items-center justify-center ${
+                      activeTask.completed
+                        ? 'bg-[#34A853] border-[#34A853] text-white'
+                        : 'border-gray-400'
+                    }`}
+                  >
+                    {activeTask.completed && <Check size={12} strokeWidth={3} />}
+                  </span>
                 </button>
                 <textarea
                   aria-label="Título da tarefa"
@@ -1708,20 +1713,13 @@ export default function TasksApp({
               {/* List Selector */}
               <div className="space-y-1.5">
                 <label className="text-xs font-bold uppercase opacity-50">Lista</label>
-                <select
-                  aria-label="Lista da tarefa"
+                <MinimalSelect
+                  ariaLabel="Lista da tarefa"
+                  isDarkMode={isDarkMode}
                   value={activeTask.listId || 'default'}
-                  onChange={(e) => handleUpdateActiveTask({ listId: e.target.value })}
-                  className={`w-full px-3 py-2 rounded-xl border text-sm outline-none ${
-                    isDarkMode ? 'bg-black/30 border-white/15 text-white' : 'bg-gray-50 border-gray-200 text-gray-900'
-                  }`}
-                >
-                  {taskLists.map((l) => (
-                    <option key={l.id} value={l.id}>
-                      {l.title}
-                    </option>
-                  ))}
-                </select>
+                  options={taskLists.map((l) => ({ value: l.id, label: l.title }))}
+                  onChange={(val) => handleUpdateActiveTask({ listId: val })}
+                />
               </div>
 
               {/* Date, Time & Recurrence with Quick Presets */}
