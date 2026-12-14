@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildNamespacedChatSpaceId,
+  computeChatSpaceUnreadCount,
   createDemoChatBundle,
   deduplicateChatSpaces,
   deleteChatMessageFromList,
@@ -158,4 +159,79 @@ test('filterChatSpaces filters unreadOnly, prioritizes pinned spaces, and format
   const now = new Date('2026-12-14T15:00:00Z').getTime();
   assert.equal(formatChatDateDivider(now - 60_000, now), 'Hoje');
   assert.equal(formatChatDateDivider(now - 24 * 60 * 60_000, now), 'Ontem');
+});
+
+test('computeChatSpaceUnreadCount synchronizes spaceReadState and preserves fallback unread state across polls', () => {
+  const accountCtx = { accountId: 'a@corp.com', accountEmail: 'a@corp.com', accountColor: '#2563EB' };
+  const msg1 = normalizeGoogleChatMessage(
+    { name: 'spaces/x/messages/1', text: 'Oi', createTime: '2026-12-14T10:00:00Z', sender: { displayName: 'Ana', name: 'users/ana' } },
+    'a@corp.com::spaces/x',
+    'spaces/x',
+    accountCtx,
+  );
+  const msg2 = normalizeGoogleChatMessage(
+    { name: 'spaces/x/messages/2', text: 'Tudo bem?', createTime: '2026-12-14T10:05:00Z', sender: { displayName: 'Ana', name: 'users/ana' } },
+    'a@corp.com::spaces/x',
+    'spaces/x',
+    accountCtx,
+  );
+  const msg3 = normalizeGoogleChatMessage(
+    { name: 'spaces/x/messages/3', text: 'Novidade!', createTime: '2026-12-14T10:10:00Z', sender: { displayName: 'Ana', name: 'users/ana' } },
+    'a@corp.com::spaces/x',
+    'spaces/x',
+    accountCtx,
+  );
+  const ownMsg = normalizeGoogleChatMessage(
+    { name: 'spaces/x/messages/4', text: 'Respondido', createTime: '2026-12-14T10:15:00Z', sender: { displayName: 'Eu', name: 'users/me' } },
+    'a@corp.com::spaces/x',
+    'spaces/x',
+    { ...accountCtx, currentUserName: 'Eu' },
+  );
+
+  // Case 1: remote lastReadTime precedes msg2 and msg3 -> 2 unread incoming messages
+  const case1 = computeChatSpaceUnreadCount({
+    messages: [msg1, msg2, msg3],
+    spaceLastActiveMs: Date.parse('2026-12-14T10:10:00Z'),
+    remoteLastReadTimeIso: '2026-12-14T10:02:00Z',
+    hasRemoteReadState: true,
+  });
+  assert.equal(case1.unreadCount, 2);
+  assert.equal(case1.lastReadTimeMs, Date.parse('2026-12-14T10:02:00Z'));
+
+  // Case 2: remote lastReadTime is after all messages -> 0 unread
+  const case2 = computeChatSpaceUnreadCount({
+    messages: [msg1, msg2, msg3],
+    spaceLastActiveMs: Date.parse('2026-12-14T10:10:00Z'),
+    remoteLastReadTimeIso: '2026-12-14T10:12:00Z',
+    hasRemoteReadState: true,
+  });
+  assert.equal(case2.unreadCount, 0);
+
+  // Case 3: only own message is after remoteLastReadTimeIso -> 0 unread (never flags self-messages as unread)
+  const case3 = computeChatSpaceUnreadCount({
+    messages: [msg1, msg2, { ...ownMsg, isFromMe: true }],
+    spaceLastActiveMs: Date.parse('2026-12-14T10:15:00Z'),
+    remoteLastReadTimeIso: '2026-12-14T10:06:00Z',
+    hasRemoteReadState: true,
+  });
+  assert.equal(case3.unreadCount, 0);
+
+  // Case 4: remoteLastReadTimeIso is null/never read -> incoming messages count as unread
+  const case4 = computeChatSpaceUnreadCount({
+    messages: [msg1, msg2],
+    spaceLastActiveMs: Date.parse('2026-12-14T10:05:00Z'),
+    remoteLastReadTimeIso: null,
+    hasRemoteReadState: true,
+  });
+  assert.equal(case4.unreadCount, 2);
+
+  // Case 5: hasRemoteReadState is false -> preserves existingUnreadCount & increments by newly arrived incoming messages
+  const case5 = computeChatSpaceUnreadCount({
+    messages: [msg1, msg2, msg3],
+    spaceLastActiveMs: Date.parse('2026-12-14T10:10:00Z'),
+    hasRemoteReadState: false,
+    existingUnreadCount: 1,
+    existingLastMessageMs: Date.parse('2026-12-14T10:05:00Z'),
+  });
+  assert.equal(case5.unreadCount, 2);
 });

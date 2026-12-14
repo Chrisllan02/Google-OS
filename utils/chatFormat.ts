@@ -404,3 +404,432 @@ export function stripChatMarkupForPreview(text?: string | null): string {
   if (!text) return '';
   return clearChatFormatting(text, 0, text.length).text.replace(/\s+/g, ' ').trim();
 }
+
+export interface ChatGifPresetItem {
+  id: string;
+  title: string;
+  url: string;
+  category: 'Aprovado' | 'Festa' | 'Obrigado' | 'Rindo' | 'Foco';
+  tags: string;
+}
+
+export const CHAT_REACTION_GIFS: ChatGifPresetItem[] = [
+  {
+    id: 'thumbs_up',
+    title: 'Joinha aprovado',
+    url: 'https://media.giphy.com/media/111ebonMs90YLu/giphy.gif',
+    category: 'Aprovado',
+    tags: 'aprovado ok joinha sim top concordo',
+  },
+  {
+    id: 'yes_nod',
+    title: 'Concordo totalmente',
+    url: 'https://media.giphy.com/media/3o7abB06u9bNzA8lu8/giphy.gif',
+    category: 'Aprovado',
+    tags: 'sim concordo fechou bora',
+  },
+  {
+    id: 'leonardo_cheers',
+    title: 'Brinde ao resultado',
+    url: 'https://media.giphy.com/media/g9582DNuQppxC/giphy.gif',
+    category: 'Festa',
+    tags: 'parabens brinde sucesso entrega conquista',
+  },
+  {
+    id: 'celebration_office',
+    title: 'Time comemorando',
+    url: 'https://media.giphy.com/media/artj92V8o75VPL7AeQ/giphy.gif',
+    category: 'Festa',
+    tags: 'festa comemorar parabens deploy equipe',
+  },
+  {
+    id: 'clapping_applause',
+    title: 'Aplausos',
+    url: 'https://media.giphy.com/media/26DOoDwdNGKAg6UKI/giphy.gif',
+    category: 'Festa',
+    tags: 'palmas aplausos mandou bem excelente',
+  },
+  {
+    id: 'minions_cheers',
+    title: 'Boa!',
+    url: 'https://media.giphy.com/media/chzz1FQgqhytWRWbp3/giphy.gif',
+    category: 'Festa',
+    tags: 'boa legal comemorar festa',
+  },
+  {
+    id: 'thank_you',
+    title: 'Muito obrigado',
+    url: 'https://media.giphy.com/media/3oEdva9BUHPIs2SkGk/giphy.gif',
+    category: 'Obrigado',
+    tags: 'obrigado valeu grato ajuda',
+  },
+  {
+    id: 'bow_thanks',
+    title: 'Valeu demais',
+    url: 'https://media.giphy.com/media/osjgQPWRx3cac/giphy.gif',
+    category: 'Obrigado',
+    tags: 'obrigado agradeco show',
+  },
+  {
+    id: 'fist_bump',
+    title: 'Parceria',
+    url: 'https://media.giphy.com/media/l0MYC0LajbaPoEADu/giphy.gif',
+    category: 'Obrigado',
+    tags: 'parceria tamo junto equipe',
+  },
+  {
+    id: 'laughing_hard',
+    title: 'Rindo muito',
+    url: 'https://media.giphy.com/media/10JhviFuU2gWD6/giphy.gif',
+    category: 'Rindo',
+    tags: 'risos rindo haha kkk',
+  },
+  {
+    id: 'mind_blown',
+    title: 'Mente explodida',
+    url: 'https://media.giphy.com/media/xT0xeJpnrWC4XWblEk/giphy.gif',
+    category: 'Rindo',
+    tags: 'uau incrivel surpreso genial',
+  },
+  {
+    id: 'popcorn',
+    title: 'Observando',
+    url: 'https://media.giphy.com/media/pUeXcg80cO8I8/giphy.gif',
+    category: 'Rindo',
+    tags: 'pipoca curioso observando olhando',
+  },
+  {
+    id: 'cat_typing',
+    title: 'Foco no teclado',
+    url: 'https://media.giphy.com/media/JIX9t2j0ZTN9S/giphy.gif',
+    category: 'Foco',
+    tags: 'trabalhando foco codigo rapido digitando',
+  },
+  {
+    id: 'coffee_work',
+    title: 'Café e entregas',
+    url: 'https://media.giphy.com/media/ceeN6U57leAhi/giphy.gif',
+    category: 'Foco',
+    tags: 'cafe manha trabalho pronto',
+  },
+  {
+    id: 'ship_it',
+    title: 'Mandar pro ar',
+    url: 'https://media.giphy.com/media/cFkiFMDg3iFoI/giphy.gif',
+    category: 'Aprovado',
+    tags: 'foguete deploy lancamento vai bora',
+  },
+  {
+    id: 'high_five',
+    title: 'Toca aqui',
+    url: 'https://media.giphy.com/media/3oEjHV0z8S7WM4MwnK/giphy.gif',
+    category: 'Aprovado',
+    tags: 'toca aqui boa equipe',
+  },
+  {
+    id: 'deal_with_it',
+    title: 'Resolvido',
+    url: 'https://media.giphy.com/media/13CoXDiaCcCoyk/giphy.gif',
+    category: 'Foco',
+    tags: 'resolvido concluido feito',
+  },
+  {
+    id: 'waiting_clock',
+    title: 'Aguardando',
+    url: 'https://media.giphy.com/media/QBd2kLB5qDmysEXre9/giphy.gif',
+    category: 'Foco',
+    tags: 'aguardando esperando prazo resposta',
+  },
+];
+
+export interface ChatMediaPreviewItem {
+  url: string;
+  alt: string;
+  kind: 'gif' | 'image';
+}
+
+export interface ChatLinkPreviewMeta {
+  url: string;
+  label: string;
+  hostname: string;
+  title: string;
+  provider: string;
+  accentColor: string;
+  thumbnailUrl?: string;
+  faviconUrl: string;
+}
+
+export function resolveDirectGifOrImageUrl(
+  rawUrl: string,
+): { url: string; kind: 'gif' | 'image' } | null {
+  const safe = sanitizeChatHttpUrl(rawUrl);
+  if (!safe) return null;
+  try {
+    const parsed = new URL(safe);
+    const host = parsed.hostname.toLowerCase();
+    const path = parsed.pathname.toLowerCase();
+
+    if (/\.gif(?:$|[?#])/i.test(safe) || path.endsWith('.gif')) {
+      return { url: safe, kind: 'gif' };
+    }
+    if (/\.(?:webp|png|jpg|jpeg)(?:$|[?#])/i.test(safe)) {
+      const looksGifHost = host.includes('giphy.com') || host.includes('tenor.com');
+      return { url: safe, kind: looksGifHost ? 'gif' : 'image' };
+    }
+    if (/^(?:media\d*|i)\.giphy\.com$/.test(host)) {
+      return { url: safe, kind: 'gif' };
+    }
+    if (host === 'giphy.com' || host === 'www.giphy.com') {
+      const gifIdMatch = parsed.pathname.match(/\/gifs\/(?:.*-)?([A-Za-z0-9]{6,})$/);
+      if (gifIdMatch?.[1]) {
+        return {
+          url: `https://media.giphy.com/media/${gifIdMatch[1]}/giphy.gif`,
+          kind: 'gif',
+        };
+      }
+    }
+    if (/^(?:media\d*|c)\.tenor\.com$/.test(host)) {
+      return { url: safe, kind: 'gif' };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function resolveRichLinkDescriptor(
+  url: string,
+  label: string,
+): ChatLinkPreviewMeta | null {
+  try {
+    const parsed = new URL(url);
+    const hostname = parsed.hostname.replace(/^www\./i, '').toLowerCase();
+    const path = parsed.pathname || '/';
+    const faviconUrl = `https://www.google.com/s2/favicons?domain=${encodeURIComponent(hostname)}&sz=64`;
+    const cleanLabel = label && label !== url ? label : '';
+
+    if (hostname === 'youtube.com' || hostname === 'm.youtube.com' || hostname === 'youtu.be') {
+      const videoId =
+        hostname === 'youtu.be'
+          ? path.replace(/^\/+/, '').split('/')[0]
+          : parsed.searchParams.get('v') ||
+            path.match(/\/(?:shorts|embed)\/([A-Za-z0-9_-]{6,})/)?.[1] ||
+            '';
+      return {
+        url,
+        label: cleanLabel || 'YouTube',
+        hostname,
+        title: cleanLabel || (videoId ? `Vídeo do YouTube (${videoId})` : 'Vídeo no YouTube'),
+        provider: 'YouTube',
+        accentColor: '#EF4444',
+        thumbnailUrl: videoId
+          ? `https://i.ytimg.com/vi/${encodeURIComponent(videoId)}/hqdefault.jpg`
+          : undefined,
+        faviconUrl,
+      };
+    }
+
+    if (hostname === 'docs.google.com') {
+      if (path.includes('/spreadsheets')) {
+        return {
+          url,
+          label: cleanLabel || 'Planilha Google',
+          hostname,
+          title: cleanLabel || 'Google Planilhas',
+          provider: 'Google Planilhas',
+          accentColor: '#0F9D58',
+          faviconUrl,
+        };
+      }
+      if (path.includes('/presentation')) {
+        return {
+          url,
+          label: cleanLabel || 'Apresentação Google',
+          hostname,
+          title: cleanLabel || 'Google Apresentações',
+          provider: 'Google Apresentações',
+          accentColor: '#F4B400',
+          faviconUrl,
+        };
+      }
+      if (path.includes('/forms')) {
+        return {
+          url,
+          label: cleanLabel || 'Formulário Google',
+          hostname,
+          title: cleanLabel || 'Google Forms',
+          provider: 'Google Forms',
+          accentColor: '#7C3AED',
+          faviconUrl,
+        };
+      }
+      return {
+        url,
+        label: cleanLabel || 'Documento Google',
+        hostname,
+        title: cleanLabel || 'Google Docs',
+        provider: 'Google Docs',
+        accentColor: '#2563EB',
+        faviconUrl,
+      };
+    }
+
+    if (hostname === 'drive.google.com') {
+      return {
+        url,
+        label: cleanLabel || 'Arquivo no Google Drive',
+        hostname,
+        title: cleanLabel || 'Arquivo compartilhado no Google Drive',
+        provider: 'Google Drive',
+        accentColor: '#1A73E8',
+        faviconUrl,
+      };
+    }
+
+    if (hostname === 'meet.google.com') {
+      return {
+        url,
+        label: cleanLabel || 'Chamada Google Meet',
+        hostname,
+        title: cleanLabel || `Reunião ${path.replace(/^\/+/, '') || 'Google Meet'}`,
+        provider: 'Google Meet',
+        accentColor: '#059669',
+        faviconUrl,
+      };
+    }
+
+    if (hostname === 'calendar.google.com') {
+      return {
+        url,
+        label: cleanLabel || 'Evento Google Agenda',
+        hostname,
+        title: cleanLabel || 'Google Agenda',
+        provider: 'Google Agenda',
+        accentColor: '#1A73E8',
+        faviconUrl,
+      };
+    }
+
+    if (hostname === 'github.com') {
+      const segs = path.replace(/^\/+/, '').split('/').filter(Boolean);
+      const repoTitle = segs.length >= 2 ? `${segs[0]}/${segs[1]}` : 'GitHub';
+      return {
+        url,
+        label: cleanLabel || repoTitle,
+        hostname,
+        title: cleanLabel || repoTitle,
+        provider: 'GitHub',
+        accentColor: '#6E7681',
+        faviconUrl,
+      };
+    }
+
+    if (hostname.endsWith('figma.com')) {
+      return {
+        url,
+        label: cleanLabel || 'Protótipo Figma',
+        hostname,
+        title: cleanLabel || 'Arquivo no Figma',
+        provider: 'Figma',
+        accentColor: '#A855F7',
+        faviconUrl,
+      };
+    }
+
+    const readablePath = path && path !== '/' ? decodeURIComponent(path).slice(0, 60) : hostname;
+    return {
+      url,
+      label: cleanLabel || hostname,
+      hostname,
+      title: cleanLabel || `${hostname}${readablePath !== hostname ? ` · ${readablePath}` : ''}`,
+      provider: hostname,
+      accentColor: '#2563EB',
+      faviconUrl,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function extractChatRichPreviews(
+  text: string,
+  attachments?: Array<{ name?: string; contentType?: string; thumbnailUri?: string; downloadUri?: string }>,
+): {
+  media: ChatMediaPreviewItem[];
+  links: ChatLinkPreviewMeta[];
+  isMediaOnlyMessage: boolean;
+} {
+  const media: ChatMediaPreviewItem[] = [];
+  const links: ChatLinkPreviewMeta[] = [];
+  const seenMedia = new Set<string>();
+  const seenLinks = new Set<string>();
+
+  const rawUrls: Array<{ url: string; label: string }> = [];
+  const blocks = parseChatMessageBlocks(text || '');
+
+  const walkTokens = (tokens: ChatInlineToken[]) => {
+    for (const token of tokens) {
+      if (token.type === 'link') {
+        rawUrls.push({ url: token.url, label: token.label });
+      } else if (token.type === 'bold' || token.type === 'italic' || token.type === 'strike') {
+        walkTokens(token.children);
+      }
+    }
+  };
+
+  for (const b of blocks) {
+    if (b.type === 'paragraph' || b.type === 'quote') {
+      b.lines.forEach(walkTokens);
+    } else if (b.type === 'ul' || b.type === 'ol') {
+      b.items.forEach(walkTokens);
+    }
+  }
+
+  for (const item of rawUrls) {
+    const resolvedMedia = resolveDirectGifOrImageUrl(item.url);
+    if (resolvedMedia) {
+      if (!seenMedia.has(resolvedMedia.url)) {
+        seenMedia.add(resolvedMedia.url);
+        media.push({
+          url: resolvedMedia.url,
+          alt: item.label && item.label !== item.url ? item.label : 'Prévia de mídia',
+          kind: resolvedMedia.kind,
+        });
+      }
+      continue;
+    }
+
+    if (!seenLinks.has(item.url) && links.length < 3) {
+      seenLinks.add(item.url);
+      const meta = resolveRichLinkDescriptor(item.url, item.label);
+      if (meta) links.push(meta);
+    }
+  }
+
+  if (attachments && attachments.length > 0) {
+    for (const att of attachments) {
+      const candidate = att.thumbnailUri || att.downloadUri || '';
+      const isImageMime = Boolean(att.contentType && att.contentType.toLowerCase().startsWith('image/'));
+      const resolvedMedia = candidate ? resolveDirectGifOrImageUrl(candidate) : null;
+      const safeFallback = !resolvedMedia && isImageMime && candidate ? sanitizeChatHttpUrl(candidate) : null;
+      const finalUrl = resolvedMedia?.url || safeFallback;
+      if (finalUrl && !seenMedia.has(finalUrl)) {
+        seenMedia.add(finalUrl);
+        media.push({
+          url: finalUrl,
+          alt: att.name || 'Anexo de imagem',
+          kind: resolvedMedia?.kind || (att.contentType?.toLowerCase().includes('gif') ? 'gif' : 'image'),
+        });
+      }
+    }
+  }
+
+  const trimmed = (text || '').trim();
+  const strippedUrls = trimmed
+    .replace(/<https?:\/\/[^>\s]+(?:\|[^>]+)?>/gi, '')
+    .replace(/https?:\/\/\S+/gi, '')
+    .trim();
+  const isMediaOnlyMessage = Boolean(media.length > 0 && strippedUrls.length === 0 && links.length === 0);
+
+  return { media, links, isMediaOnlyMessage };
+}

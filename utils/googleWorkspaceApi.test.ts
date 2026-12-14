@@ -20,10 +20,11 @@ import {
   setOnWorkspaceUnauthorized,
   GoogleApiAuthError,
   fetchDriveFilesRemote,
+  isScopeOrPermission401Error,
 } from './googleWorkspaceApi';
 
-test('WORKSPACE_SCOPES includes all 22 approved Google Workspace scopes', () => {
-  assert.equal(WORKSPACE_SCOPES.length, 22);
+test('WORKSPACE_SCOPES includes all 23 approved Google Workspace scopes', () => {
+  assert.equal(WORKSPACE_SCOPES.length, 23);
   assert.ok(WORKSPACE_SCOPES.includes('https://www.googleapis.com/auth/gmail.modify'));
   assert.ok(WORKSPACE_SCOPES.includes('https://www.googleapis.com/auth/gmail.settings.basic'));
   assert.ok(WORKSPACE_SCOPES.includes('https://www.googleapis.com/auth/drive'));
@@ -46,6 +47,7 @@ test('WORKSPACE_SCOPES includes all 22 approved Google Workspace scopes', () => 
   assert.ok(WORKSPACE_SCOPES.includes('https://www.googleapis.com/auth/chat.messages.readonly'));
   assert.ok(WORKSPACE_SCOPES.includes('https://www.googleapis.com/auth/chat.messages.create'));
   assert.ok(WORKSPACE_SCOPES.includes('https://www.googleapis.com/auth/chat.memberships.readonly'));
+  assert.ok(WORKSPACE_SCOPES.includes('https://www.googleapis.com/auth/chat.users.readstate'));
 });
 
 test('buildRfc2822Base64UrlEmail encodes UTF-8 headers safely without CRLF injection and supports multipart attachments', () => {
@@ -1552,6 +1554,17 @@ test('buildCalendarCreateRequest emits sendUpdates, focusTimeProperties, and ext
   assert.deepEqual(req.body.extendedProperties, {
     private: { googleOsMirrorSourceId: 'ev_origin_42' },
   });
+});
+
+test('isScopeOrPermission401Error distinguishes insufficient scope 401 from expired/invalid credential 401', () => {
+  assert.equal(
+    isScopeOrPermission401Error('{"error":{"code":401,"message":"Request had insufficient authentication scopes.","status":"PERMISSION_DENIED","details":[{"reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}'),
+    true,
+  );
+  assert.equal(
+    isScopeOrPermission401Error('{"error":{"code":401,"message":"Invalid Credentials","status":"UNAUTHENTICATED"}}'),
+    false,
+  );
 });
 
 

@@ -15,7 +15,7 @@ export interface ServiceConnector {
   readonly label: string;
   readonly shortLabel: string;
   readonly capabilities: readonly AccountCapability[];
-  connect(hint?: string): Promise<ConnectorAuthResult>;
+  connect(hint?: string, options?: { forceConsent?: boolean }): Promise<ConnectorAuthResult>;
   disconnect(accountId: string): Promise<void> | void;
   getAccountStatus(accountId: string, now?: number): AccountConnectionStatus;
   getAccessToken?(accountId?: string): string | null;

@@ -70,14 +70,18 @@ import {
   applyCodeBlock,
   applyInlineWrap,
   applyLinePrefix,
+  CHAT_REACTION_GIFS,
   clearChatFormatting,
+  extractChatRichPreviews,
   insertFormattedLink,
   insertTextAtCursor,
   parseChatMessageBlocks,
+  resolveDirectGifOrImageUrl,
   stripChatMarkupForPreview,
   type ChatFormatSelectionResult,
   type ChatInlineToken,
 } from '../../utils/chatFormat';
+import { isPhotoUrl } from '../../utils/avatars';
 import { extractAccountOrganization } from '../../utils/multiAccountLogic';
 import { GOOGLE_CHAT_CONSOLE_CONFIG_URL } from '../../utils/googleWorkspaceApi';
 import { buildOfficialMeetUrl, generateMeetingCode } from '../../utils/meetLogic';
@@ -218,8 +222,61 @@ function renderChatInlineTokens(
   });
 }
 
+function ChatAvatar({
+  src,
+  name,
+  initials,
+  color,
+  sizeClass = 'w-8 h-8 text-xs',
+}: {
+  src?: string | null;
+  name: string;
+  initials?: string;
+  color: string;
+  sizeClass?: string;
+}) {
+  const [imgFailed, setImgFailed] = useState(false);
+  useEffect(() => {
+    setImgFailed(false);
+  }, [src]);
+
+  const cleanSrc = typeof src === 'string' && isPhotoUrl(src) ? src.trim() : '';
+  if (cleanSrc && !imgFailed) {
+    return (
+      <img
+        src={cleanSrc}
+        alt={name}
+        referrerPolicy="no-referrer"
+        onError={() => setImgFailed(true)}
+        className={`${sizeClass} rounded-full object-cover shrink-0 ring-1 ring-black/10 dark:ring-white/15`}
+      />
+    );
+  }
+  const fallbackText =
+    initials ||
+    (name || 'U')
+      .split(/\s+/)
+      .filter(Boolean)
+      .slice(0, 2)
+      .map((p) => p[0])
+      .join('')
+      .toUpperCase() ||
+    'U';
+
+  return (
+    <div
+      className={`${sizeClass} rounded-full flex items-center justify-center font-semibold text-white shrink-0`}
+      style={{ backgroundColor: color }}
+      aria-hidden="true"
+    >
+      {fallbackText}
+    </div>
+  );
+}
+
 function ChatFormattedMessageBody({
   text,
+  attachments,
   messageId,
   isFromMe,
   isDarkMode,
@@ -227,6 +284,7 @@ function ChatFormattedMessageBody({
   onCopyCode,
 }: {
   text: string;
+  attachments?: GoogleChatMessage['attachments'];
   messageId: string;
   isFromMe: boolean;
   isDarkMode: boolean;
@@ -234,109 +292,225 @@ function ChatFormattedMessageBody({
   onCopyCode: (codeKey: string, code: string) => void;
 }) {
   const blocks = useMemo(() => parseChatMessageBlocks(text), [text]);
-  if (blocks.length === 0) return null;
+  const rich = useMemo(() => extractChatRichPreviews(text, attachments), [text, attachments]);
+  const [brokenMediaUrls, setBrokenMediaUrls] = useState<Record<string, boolean>>({});
+  if (blocks.length === 0 && rich.media.length === 0 && rich.links.length === 0) return null;
 
   return (
-    <div className="space-y-1.5 text-sm leading-relaxed break-words">
-      {blocks.map((block, bIdx) => {
-        const key = `${messageId}_b_${bIdx}`;
-        if (block.type === 'codeblock') {
-          const codeKey = `${messageId}_code_${bIdx}`;
-          const isCopied = copiedCodeKey === codeKey;
-          return (
-            <div
-              key={key}
-              className={`rounded-xl border overflow-hidden my-1 ${
-                isFromMe
-                  ? 'bg-black/25 border-white/20 text-white'
-                  : isDarkMode
-                    ? 'bg-[#0d1117] border-white/10 text-[#e6edf3]'
-                    : 'bg-[#f6f8fa] border-black/10 text-[#24292f]'
-              }`}
-            >
-              <div
-                className={`flex items-center justify-between px-2.5 py-1 text-[10px] border-b ${
+    <div className="space-y-2 text-sm leading-relaxed break-words">
+      {!rich.isMediaOnlyMessage && blocks.length > 0 && (
+        <div className="space-y-1.5">
+          {blocks.map((block, bIdx) => {
+            const key = `${messageId}_b_${bIdx}`;
+            if (block.type === 'codeblock') {
+              const codeKey = `${messageId}_code_${bIdx}`;
+              const isCopied = copiedCodeKey === codeKey;
+              return (
+                <div
+                  key={key}
+                  className={`rounded-xl border overflow-hidden my-1 ${
+                    isFromMe
+                      ? 'bg-black/25 border-white/20 text-white'
+                      : isDarkMode
+                        ? 'bg-[#0d1117] border-white/10 text-[#e6edf3]'
+                        : 'bg-[#f6f8fa] border-black/10 text-[#24292f]'
+                  }`}
+                >
+                  <div
+                    className={`flex items-center justify-between px-2.5 py-1 text-[10px] border-b ${
+                      isFromMe
+                        ? 'border-white/15 text-white/80'
+                        : isDarkMode
+                          ? 'border-white/10 text-white/60'
+                          : 'border-black/10 text-black/60'
+                    }`}
+                  >
+                    <span className="font-mono">{block.language || 'código'}</span>
+                    <button
+                      type="button"
+                      onClick={() => onCopyCode(codeKey, block.code)}
+                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-black/10 dark:hover:bg-white/10 cursor-pointer"
+                    >
+                      {isCopied ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                      <span>{isCopied ? 'Copiado' : 'Copiar'}</span>
+                    </button>
+                  </div>
+                  <pre className="p-2.5 overflow-x-auto text-xs font-mono leading-snug whitespace-pre">
+                    <code>{block.code}</code>
+                  </pre>
+                </div>
+              );
+            }
+
+            if (block.type === 'quote') {
+              return (
+                <blockquote
+                  key={key}
+                  className={`pl-2.5 border-l-2 space-y-0.5 ${
+                    isFromMe
+                      ? 'border-white/55 text-white/90'
+                      : isDarkMode
+                        ? 'border-white/30 text-white/80'
+                        : 'border-black/25 text-black/75'
+                  }`}
+                >
+                  {block.lines.map((tokens, lIdx) => (
+                    <div key={`${key}_ql_${lIdx}`}>
+                      {tokens.length > 0
+                        ? renderChatInlineTokens(tokens, `${key}_ql_${lIdx}`, { isFromMe, isDarkMode })
+                        : '\u00A0'}
+                    </div>
+                  ))}
+                </blockquote>
+              );
+            }
+
+            if (block.type === 'ul') {
+              return (
+                <ul key={key} className="list-disc pl-5 space-y-0.5">
+                  {block.items.map((tokens, iIdx) => (
+                    <li key={`${key}_li_${iIdx}`}>
+                      {renderChatInlineTokens(tokens, `${key}_li_${iIdx}`, { isFromMe, isDarkMode })}
+                    </li>
+                  ))}
+                </ul>
+              );
+            }
+
+            if (block.type === 'ol') {
+              return (
+                <ol key={key} className="list-decimal pl-5 space-y-0.5">
+                  {block.items.map((tokens, iIdx) => (
+                    <li key={`${key}_oli_${iIdx}`}>
+                      {renderChatInlineTokens(tokens, `${key}_oli_${iIdx}`, { isFromMe, isDarkMode })}
+                    </li>
+                  ))}
+                </ol>
+              );
+            }
+
+            return (
+              <div key={key} className="space-y-0.5">
+                {block.lines.map((tokens, lIdx) => (
+                  <p key={`${key}_pl_${lIdx}`} className="whitespace-pre-wrap break-words">
+                    {renderChatInlineTokens(tokens, `${key}_pl_${lIdx}`, { isFromMe, isDarkMode })}
+                  </p>
+                ))}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Inline GIF & Image Previews */}
+      {rich.media.length > 0 && (
+        <div className="flex flex-col gap-1.5 pt-0.5">
+          {rich.media.map((mediaItem, mIdx) => {
+            if (brokenMediaUrls[mediaItem.url]) {
+              return (
+                <a
+                  key={`${messageId}_media_fb_${mIdx}`}
+                  href={mediaItem.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className={`inline-flex items-center gap-1.5 text-xs underline break-all ${
+                    isFromMe ? 'text-white' : 'text-[#1a73e8] dark:text-[#8ab4f8]'
+                  }`}
+                >
+                  <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                  <span>{mediaItem.alt || mediaItem.url}</span>
+                </a>
+              );
+            }
+            return (
+              <a
+                key={`${messageId}_media_${mIdx}`}
+                href={mediaItem.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                data-testid="chat-media-preview"
+                className={`relative block overflow-hidden rounded-xl border max-w-[280px] ${
                   isFromMe
-                    ? 'border-white/15 text-white/80'
+                    ? 'border-white/25 bg-black/15'
                     : isDarkMode
-                      ? 'border-white/10 text-white/60'
-                      : 'border-black/10 text-black/60'
+                      ? 'border-white/10 bg-black/30'
+                      : 'border-black/10 bg-black/[0.04]'
                 }`}
               >
-                <span className="font-mono">{block.language || 'código'}</span>
-                <button
-                  type="button"
-                  onClick={() => onCopyCode(codeKey, block.code)}
-                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-black/10 dark:hover:bg-white/10 cursor-pointer"
-                >
-                  {isCopied ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                  <span>{isCopied ? 'Copiado' : 'Copiar'}</span>
-                </button>
-              </div>
-              <pre className="p-2.5 overflow-x-auto text-xs font-mono leading-snug whitespace-pre">
-                <code>{block.code}</code>
-              </pre>
-            </div>
-          );
-        }
+                <img
+                  src={mediaItem.url}
+                  alt={mediaItem.alt}
+                  loading="lazy"
+                  referrerPolicy="no-referrer"
+                  onError={() => setBrokenMediaUrls((prev) => ({ ...prev, [mediaItem.url]: true }))}
+                  className="w-full max-h-[220px] object-cover block"
+                />
+                {mediaItem.kind === 'gif' && (
+                  <span className="absolute bottom-1.5 left-1.5 px-1.5 py-0.5 rounded-md bg-black/65 text-white text-[10px] font-semibold">
+                    GIF
+                  </span>
+                )}
+              </a>
+            );
+          })}
+        </div>
+      )}
 
-        if (block.type === 'quote') {
-          return (
-            <blockquote
-              key={key}
-              className={`pl-2.5 border-l-2 space-y-0.5 ${
+      {/* Rich Link Preview Cards */}
+      {rich.links.length > 0 && (
+        <div className="flex flex-col gap-1.5 pt-0.5">
+          {rich.links.map((linkMeta, lIdx) => (
+            <a
+              key={`${messageId}_linkcard_${lIdx}`}
+              href={linkMeta.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              data-testid="chat-link-preview-card"
+              className={`block rounded-xl border overflow-hidden transition-colors ${
                 isFromMe
-                  ? 'border-white/55 text-white/90'
+                  ? 'bg-white/12 hover:bg-white/18 border-white/25 text-white'
                   : isDarkMode
-                    ? 'border-white/30 text-white/80'
-                    : 'border-black/25 text-black/75'
+                    ? 'bg-[#131822] hover:bg-[#19202d] border-white/12 text-white'
+                    : 'bg-[#f8f9fa] hover:bg-[#eef1f5] border-black/10 text-[#1f1f1f]'
               }`}
             >
-              {block.lines.map((tokens, lIdx) => (
-                <div key={`${key}_ql_${lIdx}`}>
-                  {tokens.length > 0
-                    ? renderChatInlineTokens(tokens, `${key}_ql_${lIdx}`, { isFromMe, isDarkMode })
-                    : '\u00A0'}
+              {linkMeta.thumbnailUrl && (
+                <img
+                  src={linkMeta.thumbnailUrl}
+                  alt={linkMeta.title}
+                  loading="lazy"
+                  referrerPolicy="no-referrer"
+                  className="w-full max-h-[150px] object-cover block border-b border-black/10 dark:border-white/10"
+                />
+              )}
+              <div className="px-3 py-2 flex items-center gap-2.5 min-w-0">
+                <img
+                  src={linkMeta.faviconUrl}
+                  alt=""
+                  referrerPolicy="no-referrer"
+                  className="w-4 h-4 rounded-sm shrink-0"
+                />
+                <div className="min-w-0 flex-1">
+                  <div className="text-[11px] font-semibold truncate">{linkMeta.title}</div>
+                  <div
+                    className={`text-[10px] truncate flex items-center gap-1.5 ${
+                      isFromMe ? 'text-white/75' : 'text-[#5f6368] dark:text-[#9aa0a6]'
+                    }`}
+                  >
+                    <span
+                      className="w-1.5 h-1.5 rounded-full shrink-0"
+                      style={{ backgroundColor: linkMeta.accentColor }}
+                      aria-hidden="true"
+                    />
+                    <span className="truncate">{linkMeta.provider}</span>
+                  </div>
                 </div>
-              ))}
-            </blockquote>
-          );
-        }
-
-        if (block.type === 'ul') {
-          return (
-            <ul key={key} className="list-disc pl-5 space-y-0.5">
-              {block.items.map((tokens, iIdx) => (
-                <li key={`${key}_li_${iIdx}`}>
-                  {renderChatInlineTokens(tokens, `${key}_li_${iIdx}`, { isFromMe, isDarkMode })}
-                </li>
-              ))}
-            </ul>
-          );
-        }
-
-        if (block.type === 'ol') {
-          return (
-            <ol key={key} className="list-decimal pl-5 space-y-0.5">
-              {block.items.map((tokens, iIdx) => (
-                <li key={`${key}_oli_${iIdx}`}>
-                  {renderChatInlineTokens(tokens, `${key}_oli_${iIdx}`, { isFromMe, isDarkMode })}
-                </li>
-              ))}
-            </ol>
-          );
-        }
-
-        return (
-          <div key={key} className="space-y-0.5">
-            {block.lines.map((tokens, lIdx) => (
-              <p key={`${key}_pl_${lIdx}`} className="whitespace-pre-wrap break-words">
-                {renderChatInlineTokens(tokens, `${key}_pl_${lIdx}`, { isFromMe, isDarkMode })}
-              </p>
-            ))}
-          </div>
-        );
-      })}
+                <ExternalLink className="w-3.5 h-3.5 shrink-0 opacity-70" aria-hidden="true" />
+              </div>
+            </a>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
@@ -379,6 +553,11 @@ export default function ChatApp({
   const [loadingMembers, setLoadingMembers] = useState(false);
   const [showSettingsPopover, setShowSettingsPopover] = useState(false);
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
+  const [showGifPicker, setShowGifPicker] = useState(false);
+  const [gifSearchQuery, setGifSearchQuery] = useState('');
+  const [gifCategory, setGifCategory] = useState<'Todas' | 'Aprovado' | 'Festa' | 'Obrigado' | 'Rindo' | 'Foco'>('Todas');
+  const [customGifUrl, setCustomGifUrl] = useState('');
+  const [gifUrlError, setGifUrlError] = useState('');
   const [showFormatToolbar, setShowFormatToolbar] = useState(true);
   const [showDraftPreview, setShowDraftPreview] = useState(false);
   const [showLinkPopover, setShowLinkPopover] = useState(false);
@@ -408,6 +587,7 @@ export default function ChatApp({
   const settingsPopoverRef = useRef<HTMLDivElement>(null);
   const membersPopoverRef = useRef<HTMLDivElement>(null);
   const emojiPopoverRef = useRef<HTMLDivElement>(null);
+  const gifPopoverRef = useRef<HTMLDivElement>(null);
   const linkPopoverRef = useRef<HTMLDivElement>(null);
   const mentionPopoverRef = useRef<HTMLDivElement>(null);
   const initialSpacesFetchedRef = useRef(false);
@@ -433,6 +613,9 @@ export default function ChatApp({
       }
       if (emojiPopoverRef.current && !emojiPopoverRef.current.contains(target)) {
         setShowEmojiPicker(false);
+      }
+      if (gifPopoverRef.current && !gifPopoverRef.current.contains(target)) {
+        setShowGifPicker(false);
       }
       if (linkPopoverRef.current && !linkPopoverRef.current.contains(target)) {
         setShowLinkPopover(false);
@@ -526,6 +709,7 @@ export default function ChatApp({
     setShowLinkPopover(false);
     setShowMentionPopover(false);
     setShowEmojiPicker(false);
+    setShowGifPicker(false);
     setThreadSearchOpen(false);
     setThreadSearchQuery('');
     setEditingMessageId(null);
@@ -598,8 +782,13 @@ export default function ChatApp({
   const mutedSet = useMemo(() => new Set(spacePrefs.mutedIds), [spacePrefs.mutedIds]);
 
   const totalUnreadChats = useMemo(
-    () => spaces.reduce((sum, sp) => sum + Math.max(0, sp.unreadCount || 0), 0),
-    [spaces],
+    () =>
+      spaces.filter(
+        (sp) =>
+          (sp.unreadCount || 0) > 0 &&
+          (selectedAccountId === 'all' || normalizeAccountId(sp.accountId) === normalizeAccountId(selectedAccountId)),
+      ).length,
+    [spaces, selectedAccountId],
   );
 
   const accountById = useMemo(() => {
@@ -609,6 +798,57 @@ export default function ChatApp({
     }
     return map;
   }, [effectiveAccounts]);
+
+  const contactAvatarMap = useMemo(() => {
+    const map = new Map<string, string>();
+    const add = (key?: string | null, avatar?: string | null) => {
+      const cleanKey = (key || '').trim().toLowerCase();
+      const cleanAvatar = (avatar || '').trim();
+      if (cleanKey && isPhotoUrl(cleanAvatar) && !map.has(cleanKey)) {
+        map.set(cleanKey, cleanAvatar);
+      }
+    };
+    if (data.user) {
+      add(data.user.email, data.user.avatar);
+      add(data.user.name, data.user.avatar);
+    }
+    for (const acc of effectiveAccounts) {
+      add(acc.email, acc.avatar);
+      add(acc.id, acc.avatar);
+      add(acc.name, acc.avatar);
+    }
+    for (const sp of spaces) {
+      if (sp.spaceType === 'DIRECT_MESSAGE') {
+        add(sp.displayName, sp.avatar);
+      }
+    }
+    for (const m of spaceMembers) {
+      add(m.displayName, m.avatar);
+      add(m.id, m.avatar);
+    }
+    for (const msgs of Object.values(messagesBySpace)) {
+      for (const m of msgs) {
+        add(m.senderName, m.senderAvatar);
+        add(m.senderEmail, m.senderAvatar);
+        add(m.senderUserId, m.senderAvatar);
+      }
+    }
+    return map;
+  }, [data.user, effectiveAccounts, spaceMembers, spaces, messagesBySpace]);
+
+  const resolveAvatarFor = useCallback(
+    (...candidates: Array<string | null | undefined>): string | undefined => {
+      for (const c of candidates) {
+        const clean = (c || '').trim();
+        if (!clean) continue;
+        if (isPhotoUrl(clean)) return clean;
+        const found = contactAvatarMap.get(clean.toLowerCase());
+        if (found) return found;
+      }
+      return undefined;
+    },
+    [contactAvatarMap],
+  );
 
   const formatCorporateAccountLabel = useCallback(
     (
@@ -636,7 +876,9 @@ export default function ChatApp({
     for (const sp of spaces) {
       const key = normalizeAccountId(sp.accountId || sp.accountEmail);
       if (!key) continue;
-      map[key] = (map[key] || 0) + Math.max(0, sp.unreadCount || 0);
+      if ((sp.unreadCount || 0) > 0) {
+        map[key] = (map[key] || 0) + 1;
+      }
     }
     return map;
   }, [spaces]);
@@ -786,10 +1028,10 @@ export default function ChatApp({
     }
   };
 
-  const handleAddAccount = async (loginHint?: string) => {
+  const handleAddAccount = async (loginHint?: string, options?: { forceConsent?: boolean }) => {
     setIsAddingAccount(true);
     try {
-      const res = await bridge.addGoogleAccount(loginHint);
+      const res = await bridge.addGoogleAccount(loginHint, options);
       const chatResult = await bridge.syncChatNow();
       setSpaces(chatResult.spaces);
       setMessagesBySpace(chatResult.messagesBySpace);
@@ -824,6 +1066,29 @@ export default function ChatApp({
     showToast?.('Conta removida da visão unificada.');
   };
 
+  const submitDirectMessageText = async (rawText: string) => {
+    if (!activeSpace || !rawText.trim() || isSending) return;
+    const targetSpaceId = activeSpace.id;
+    const targetThreadName = replyThread?.threadName;
+    setIsSending(true);
+    try {
+      const result = await bridge.sendChatMessage(targetSpaceId, rawText, {
+        threadName: targetThreadName,
+      });
+      if (result.success) {
+        setReplyThread(null);
+        setShowGifPicker(false);
+        setSpaces(result.spaces);
+        setMessagesBySpace((prev) => ({ ...prev, [targetSpaceId]: result.messages }));
+        onUpdateChatSpaces?.(result.spaces);
+      }
+    } catch (err) {
+      showToast?.(err instanceof Error ? err.message : 'Não foi possível enviar a mensagem.');
+    } finally {
+      setIsSending(false);
+    }
+  };
+
   const submitChatMessage = async () => {
     if (!activeSpace || !activeDraftText.trim() || isSending) return;
     const targetSpaceId = activeSpace.id;
@@ -845,6 +1110,7 @@ export default function ChatApp({
         setShowLinkPopover(false);
         setShowMentionPopover(false);
         setShowEmojiPicker(false);
+        setShowGifPicker(false);
         setSpaces(result.spaces);
         setMessagesBySpace((prev) => ({ ...prev, [targetSpaceId]: result.messages }));
         onUpdateChatSpaces?.(result.spaces);
@@ -1190,7 +1456,13 @@ export default function ChatApp({
     () =>
       syncMeta.accountDiagnostics.filter((d) => {
         if (selectedAccountId !== 'all' && d.accountId !== selectedAccountId) return false;
-        if (d.status === 'needs_chat_config' || d.status === 'needs_chat_permission') return true;
+        if (
+          d.status === 'needs_chat_config' ||
+          d.status === 'needs_chat_permission' ||
+          d.status === 'needs_readstate_permission'
+        ) {
+          return true;
+        }
         if (d.status === 'consumer_account_unsupported') {
           return !hasWorkspaceCorporateAccount || selectedAccountId === d.accountId;
         }
@@ -1198,6 +1470,17 @@ export default function ChatApp({
       }),
     [syncMeta.accountDiagnostics, selectedAccountId, hasWorkspaceCorporateAccount],
   );
+
+  const filteredReactionGifs = useMemo(() => {
+    const q = gifSearchQuery.trim().toLowerCase();
+    return CHAT_REACTION_GIFS.filter((gif) => {
+      if (gifCategory !== 'Todas' && gif.category !== gifCategory) return false;
+      if (q) {
+        return `${gif.title} ${gif.tags} ${gif.category}`.toLowerCase().includes(q);
+      }
+      return true;
+    });
+  }, [gifSearchQuery, gifCategory]);
 
   const mentionCandidates = useMemo(() => {
     const items: Array<{ label: string; handle: string; role?: string }> = [
@@ -1369,7 +1652,9 @@ export default function ChatApp({
                     ? 'A API do Google Chat exige uma configuração única do app de Chat no Google Cloud Console.'
                     : alert.status === 'needs_chat_permission'
                       ? alert.message || 'Reconecte esta conta corporativa autorizando as permissões do Google Chat.'
-                      : 'Contas pessoais @gmail.com não têm acesso à API do Google Chat. Sua conta pessoal continua conectada; adicione sua conta corporativa do Google Workspace para usar o Chat.'}
+                      : alert.status === 'needs_readstate_permission'
+                        ? alert.message || 'Autorize o acesso de leitura para sincronizar conversas não lidas direto do Google Chat.'
+                        : 'Contas pessoais @gmail.com não têm acesso à API do Google Chat. Sua conta pessoal continua conectada; adicione sua conta corporativa do Google Workspace para usar o Chat.'}
                 </p>
               </div>
               <div className="flex items-center gap-2 shrink-0 ml-auto">
@@ -1394,6 +1679,18 @@ export default function ChatApp({
                   >
                     <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
                     Reconectar permissões
+                  </button>
+                )}
+                {alert.status === 'needs_readstate_permission' && (
+                  <button
+                    type="button"
+                    disabled={isAddingAccount}
+                    onClick={() => handleAddAccount(alert.accountEmail, { forceConsent: true })}
+                    data-testid="chat-alert-authorize-readstate-btn"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[36px] rounded-full bg-[#1a73e8] hover:bg-[#1557b0] text-white text-xs font-medium cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                    Autorizar status de leitura
                   </button>
                 )}
                 {alert.status === 'needs_chat_config' && (
@@ -1629,21 +1926,22 @@ export default function ChatApp({
                     onClick={() => void handleSelectSpace(space)}
                     className="flex-1 min-w-0 text-left flex items-center gap-3 cursor-pointer"
                   >
-                    <div
-                      className="w-10 h-10 rounded-full flex items-center justify-center shrink-0 font-semibold text-sm"
-                      style={
-                        space.spaceType === 'DIRECT_MESSAGE'
-                          ? { backgroundColor: corp.color, color: '#ffffff' }
-                          : { backgroundColor: `${corp.color}22`, color: corp.color }
-                      }
-                      aria-hidden="true"
-                    >
-                      {space.spaceType === 'DIRECT_MESSAGE' ? (
-                        space.displayName.charAt(0).toUpperCase()
-                      ) : (
+                    {space.spaceType === 'DIRECT_MESSAGE' ? (
+                      <ChatAvatar
+                        src={resolveAvatarFor(space.avatar, space.displayName)}
+                        name={space.displayName}
+                        color={corp.color}
+                        sizeClass="w-10 h-10 text-sm"
+                      />
+                    ) : (
+                      <div
+                        className="w-10 h-10 rounded-full flex items-center justify-center shrink-0 font-semibold text-sm"
+                        style={{ backgroundColor: `${corp.color}22`, color: corp.color }}
+                        aria-hidden="true"
+                      >
                         <Hash className="w-4 h-4" />
-                      )}
-                    </div>
+                      </div>
+                    )}
 
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center justify-between gap-2">
@@ -1776,24 +2074,22 @@ export default function ChatApp({
                 }`}
               >
                 <div className="flex items-center gap-3 min-w-0">
-                  <div
-                    className="w-9 h-9 rounded-full flex items-center justify-center shrink-0 font-semibold text-xs"
-                    style={
-                      activeSpace.spaceType === 'DIRECT_MESSAGE'
-                        ? { backgroundColor: activeSpaceColor, color: '#ffffff' }
-                        : {
-                            backgroundColor: `${activeSpaceColor}20`,
-                            color: activeSpaceColor,
-                          }
-                    }
-                    aria-hidden="true"
-                  >
-                    {activeSpace.spaceType === 'DIRECT_MESSAGE' ? (
-                      activeSpace.displayName.charAt(0).toUpperCase()
-                    ) : (
+                  {activeSpace.spaceType === 'DIRECT_MESSAGE' ? (
+                    <ChatAvatar
+                      src={resolveAvatarFor(activeSpace.avatar, activeSpace.displayName)}
+                      name={activeSpace.displayName}
+                      color={activeSpaceColor}
+                      sizeClass="w-9 h-9 text-xs"
+                    />
+                  ) : (
+                    <div
+                      className="w-9 h-9 rounded-full flex items-center justify-center shrink-0 font-semibold text-xs"
+                      style={{ backgroundColor: `${activeSpaceColor}20`, color: activeSpaceColor }}
+                      aria-hidden="true"
+                    >
                       <Hash className="w-4 h-4" />
-                    )}
-                  </div>
+                    </div>
+                  )}
                   <div className="min-w-0">
                     <h2 className="text-sm sm:text-base font-semibold truncate">
                       {activeSpace.displayName}
@@ -1955,12 +2251,12 @@ export default function ChatApp({
                                 key={m.id}
                                 className="flex items-center gap-2 px-2 py-1 rounded-full text-xs"
                               >
-                                <span
-                                  className="w-6 h-6 rounded-full font-semibold flex items-center justify-center shrink-0 text-[10px] text-white"
-                                  style={{ backgroundColor: activeSpaceColor }}
-                                >
-                                  {m.displayName.charAt(0).toUpperCase()}
-                                </span>
+                                <ChatAvatar
+                                  src={resolveAvatarFor(m.avatar, m.displayName, m.id)}
+                                  name={m.displayName}
+                                  color={activeSpaceColor}
+                                  sizeClass="w-6 h-6 text-[10px]"
+                                />
                                 <span className="truncate flex-1">{m.displayName}</span>
                               </div>
                             ))}
@@ -2090,13 +2386,13 @@ export default function ChatApp({
                             isGroupedWithPrev ? (
                               <div className="w-8 shrink-0" aria-hidden="true" />
                             ) : (
-                              <div
-                                className="w-8 h-8 rounded-full flex items-center justify-center text-xs font-semibold text-white shrink-0"
-                                style={{ backgroundColor: msgColor }}
-                                aria-hidden="true"
-                              >
-                                {msg.senderInit}
-                              </div>
+                              <ChatAvatar
+                                src={resolveAvatarFor(msg.senderAvatar, msg.senderName, msg.senderUserId)}
+                                name={msg.senderName}
+                                initials={msg.senderInit}
+                                color={msgColor}
+                                sizeClass="w-8 h-8 text-xs"
+                              />
                             )
                           )}
 
@@ -2215,6 +2511,7 @@ export default function ChatApp({
                               msg.text && (
                                 <ChatFormattedMessageBody
                                   text={msg.text}
+                                  attachments={msg.attachments}
                                   messageId={msg.id}
                                   isFromMe={msg.isFromMe}
                                   isDarkMode={isDarkMode}
@@ -2397,6 +2694,28 @@ export default function ChatApp({
                               </span>
                             </div>
                           </div>
+
+                          {msg.isFromMe && (
+                            isGroupedWithPrev ? (
+                              <div className="w-8 shrink-0" aria-hidden="true" />
+                            ) : (
+                              <div data-testid="chat-own-avatar">
+                                <ChatAvatar
+                                  src={resolveAvatarFor(
+                                    msg.senderAvatar,
+                                    msg.accountEmail,
+                                    msg.accountId,
+                                    data.user?.avatar,
+                                    data.user?.email,
+                                  )}
+                                  name={data.user?.name || msg.accountEmail || 'Você'}
+                                  initials={msg.senderInit || 'VC'}
+                                  color={msgColor}
+                                  sizeClass="w-8 h-8 text-xs"
+                                />
+                              </div>
+                            )
+                          )}
                         </div>
                       </React.Fragment>
                     );
@@ -2803,6 +3122,139 @@ export default function ChatApp({
                                 {emo}
                               </button>
                             ))}
+                          </div>
+                        )}
+                      </div>
+
+                      <div ref={gifPopoverRef} className="relative">
+                        <button
+                          type="button"
+                          data-testid="chat-gif-toggle"
+                          onClick={() => {
+                            setShowGifPicker((v) => !v);
+                            setShowEmojiPicker(false);
+                            setShowLinkPopover(false);
+                            setShowMentionPopover(false);
+                            setGifUrlError('');
+                          }}
+                          title="Enviar GIF"
+                          aria-label="Enviar GIF"
+                          className={`min-w-[34px] h-7 px-2 rounded-full text-[11px] font-bold flex items-center justify-center transition-colors cursor-pointer ${
+                            showGifPicker
+                              ? isDarkMode
+                                ? 'bg-[#8ab4f8]/20 text-[#8ab4f8]'
+                                : 'bg-[#e8f0fe] text-[#1967d2]'
+                              : isDarkMode
+                                ? 'hover:bg-white/10 text-white/75'
+                                : 'hover:bg-black/5 text-gray-600'
+                          }`}
+                        >
+                          GIF
+                        </button>
+                        {showGifPicker && (
+                          <div
+                            data-testid="chat-gif-picker"
+                            className={`absolute left-0 bottom-full mb-2 w-80 max-w-[calc(100vw-2rem)] rounded-2xl border shadow-2xl z-50 p-3 space-y-2.5 ${
+                              isDarkMode ? 'bg-[#191f2a] border-white/15 text-white' : 'bg-white border-black/10 text-[#1f1f1f]'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-semibold">Enviar GIF</span>
+                              <button
+                                type="button"
+                                aria-label="Fechar seletor de GIF"
+                                onClick={() => setShowGifPicker(false)}
+                                className="w-7 h-7 rounded-full flex items-center justify-center opacity-60 hover:opacity-100 cursor-pointer"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+
+                            <input
+                              type="search"
+                              value={gifSearchQuery}
+                              onChange={(e) => setGifSearchQuery(e.target.value)}
+                              placeholder="Buscar GIF de reação..."
+                              aria-label="Buscar GIF"
+                              autoFocus
+                              className={`w-full px-3 py-1.5 rounded-full border text-xs outline-none ${
+                                isDarkMode ? 'bg-white/5 border-white/15 text-white' : 'bg-gray-50 border-gray-200 text-[#1f1f1f]'
+                              }`}
+                            />
+
+                            <div className="flex flex-wrap gap-1">
+                              {(['Todas', 'Aprovado', 'Festa', 'Obrigado', 'Rindo', 'Foco'] as const).map((cat) => (
+                                <button
+                                  key={cat}
+                                  type="button"
+                                  onClick={() => setGifCategory(cat)}
+                                  className={`px-2.5 py-0.5 rounded-full text-[11px] font-medium cursor-pointer transition-colors ${
+                                    gifCategory === cat
+                                      ? 'bg-[#1a73e8] text-white'
+                                      : isDarkMode
+                                        ? 'bg-white/10 text-white/75 hover:bg-white/15'
+                                        : 'bg-gray-100 text-gray-700 hover:bg-gray-200'
+                                  }`}
+                                >
+                                  {cat}
+                                </button>
+                              ))}
+                            </div>
+
+                            <div className="grid grid-cols-3 gap-1.5 max-h-48 overflow-y-auto pr-0.5">
+                              {filteredReactionGifs.map((gif) => (
+                                <button
+                                  key={gif.id}
+                                  type="button"
+                                  data-testid={`chat-gif-item-${gif.id}`}
+                                  onClick={() => void submitDirectMessageText(gif.url)}
+                                  title={gif.title}
+                                  className="relative aspect-square rounded-xl overflow-hidden border border-black/10 dark:border-white/10 hover:ring-2 hover:ring-[#1a73e8] transition-all cursor-pointer bg-black/5 dark:bg-white/5"
+                                >
+                                  <img
+                                    src={gif.url}
+                                    alt={gif.title}
+                                    loading="lazy"
+                                    referrerPolicy="no-referrer"
+                                    className="w-full h-full object-cover"
+                                  />
+                                </button>
+                              ))}
+                            </div>
+
+                            <div className="pt-1.5 border-t border-black/10 dark:border-white/10 space-y-1">
+                              <div className="flex items-center gap-1.5">
+                                <input
+                                  type="url"
+                                  value={customGifUrl}
+                                  onChange={(e) => {
+                                    setCustomGifUrl(e.target.value);
+                                    setGifUrlError('');
+                                  }}
+                                  placeholder="Ou cole o link do GIF..."
+                                  aria-label="Link direto de GIF"
+                                  className={`flex-1 min-w-0 px-2.5 py-1.5 rounded-full border text-[11px] outline-none ${
+                                    isDarkMode ? 'bg-white/5 border-white/15 text-white' : 'bg-gray-50 border-gray-200 text-[#1f1f1f]'
+                                  }`}
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const resolved = resolveDirectGifOrImageUrl(customGifUrl);
+                                    if (!resolved) {
+                                      setGifUrlError('Link de GIF inválido.');
+                                      return;
+                                    }
+                                    setCustomGifUrl('');
+                                    void submitDirectMessageText(resolved.url);
+                                  }}
+                                  className="px-3 py-1.5 min-h-[28px] rounded-full bg-[#1a73e8] hover:bg-[#1557b0] text-white text-[11px] font-semibold shrink-0 cursor-pointer"
+                                >
+                                  Enviar
+                                </button>
+                              </div>
+                              {gifUrlError && <p className="text-[11px] text-rose-500">{gifUrlError}</p>}
+                            </div>
                           </div>
                         )}
                       </div>

@@ -6,6 +6,7 @@ export type ChatAccountStatusKind =
   | 'connected'
   | 'needs_chat_config'
   | 'needs_chat_permission'
+  | 'needs_readstate_permission'
   | 'consumer_account_unsupported'
   | 'disconnected';
 
@@ -17,10 +18,12 @@ export interface ChatSpace {
   accountId: string;
   accountEmail: string;
   accountColor: string;
+  avatar?: string;
   memberCount?: number;
   lastMessageText?: string;
   lastMessageSender?: string;
   lastMessageTimeMs: number;
+  lastReadTimeMs?: number;
   unreadCount: number;
   isDemo?: boolean;
 }
@@ -41,6 +44,7 @@ export interface ChatReactionSummary {
 export interface ChatSpaceMember {
   id: string;
   displayName: string;
+  avatar?: string;
   type?: string;
   role?: string;
 }
@@ -54,6 +58,8 @@ export interface ChatMessage {
   accountColor: string;
   senderName: string;
   senderEmail?: string;
+  senderUserId?: string;
+  senderAvatar?: string;
   senderInit: string;
   isFromMe: boolean;
   text: string;
@@ -209,9 +215,21 @@ export function normalizeGoogleChatMessage(
   raw: RawGoogleChatMessage,
   spaceId: string,
   spaceName: string,
-  account: { accountId: string; accountEmail: string; accountColor: string; currentUserName?: string },
+  account: {
+    accountId: string;
+    accountEmail: string;
+    accountColor: string;
+    currentUserName?: string;
+    currentUserAvatar?: string;
+    memberNameByUserId?: Map<string, string>;
+    avatarLookup?: (nameOrId?: string) => string | undefined;
+  },
 ): ChatMessage {
-  const senderName = raw.sender?.displayName?.trim() || 'Participante';
+  const senderUserId = raw.sender?.name?.trim() || undefined;
+  const senderName =
+    raw.sender?.displayName?.trim() ||
+    (senderUserId ? account.memberNameByUserId?.get(senderUserId)?.trim() : undefined) ||
+    'Participante';
   const createTimeIso = raw.createTime || new Date().toISOString();
   const parsedMs = Date.parse(createTimeIso);
   const timestampMs = Number.isFinite(parsedMs) ? parsedMs : Date.now();
@@ -219,6 +237,9 @@ export function normalizeGoogleChatMessage(
   const lowerSender = senderName.toLowerCase();
   const lowerMe = (account.currentUserName || '').trim().toLowerCase();
   const isFromMe = Boolean(lowerMe && lowerSender === lowerMe);
+  const senderAvatar = isFromMe
+    ? account.currentUserAvatar || account.avatarLookup?.(senderName) || account.avatarLookup?.(account.accountEmail)
+    : account.avatarLookup?.(senderName) || account.avatarLookup?.(senderUserId);
   const threadName = raw.thread?.name?.trim() || undefined;
   const reactions: ChatReactionSummary[] | undefined =
     raw.emojiReactionSummaries && raw.emojiReactionSummaries.length > 0
@@ -249,6 +270,8 @@ export function normalizeGoogleChatMessage(
     accountEmail: account.accountEmail,
     accountColor: account.accountColor,
     senderName,
+    ...(senderUserId ? { senderUserId } : {}),
+    ...(senderAvatar ? { senderAvatar } : {}),
     senderInit: computeInitials(senderName),
     isFromMe,
     text,
@@ -259,6 +282,63 @@ export function normalizeGoogleChatMessage(
     timestampMs,
     isDemo: false,
   };
+}
+
+export function computeChatSpaceUnreadCount(params: {
+  messages: ChatMessage[];
+  spaceLastActiveMs: number;
+  remoteLastReadTimeIso?: string | null;
+  hasRemoteReadState: boolean;
+  existingUnreadCount?: number;
+  existingLastMessageMs?: number;
+}): { unreadCount: number; lastReadTimeMs?: number } {
+  const {
+    messages,
+    spaceLastActiveMs,
+    remoteLastReadTimeIso,
+    hasRemoteReadState,
+    existingUnreadCount = 0,
+    existingLastMessageMs = 0,
+  } = params;
+
+  if (hasRemoteReadState) {
+    const parsedLastReadMs = remoteLastReadTimeIso ? Date.parse(remoteLastReadTimeIso) : NaN;
+    if (Number.isFinite(parsedLastReadMs)) {
+      const incomingUnread = messages.filter(
+        (m) => m.timestampMs > parsedLastReadMs && !m.isFromMe,
+      ).length;
+      if (messages.length > 0) {
+        if (incomingUnread > 0) {
+          return { unreadCount: incomingUnread, lastReadTimeMs: parsedLastReadMs };
+        }
+        const latest = messages[messages.length - 1];
+        if (!latest.isFromMe && latest.timestampMs > parsedLastReadMs) {
+          return { unreadCount: 1, lastReadTimeMs: parsedLastReadMs };
+        }
+        return { unreadCount: 0, lastReadTimeMs: parsedLastReadMs };
+      }
+      if (spaceLastActiveMs > parsedLastReadMs + 1000) {
+        return { unreadCount: 1, lastReadTimeMs: parsedLastReadMs };
+      }
+      return { unreadCount: 0, lastReadTimeMs: parsedLastReadMs };
+    }
+
+    // Space has never been read by this user yet
+    if (messages.length > 0) {
+      const incoming = messages.filter((m) => !m.isFromMe).length;
+      return { unreadCount: incoming };
+    }
+    return { unreadCount: spaceLastActiveMs > 0 ? 1 : 0 };
+  }
+
+  // Fallback when readState scope isn't granted: preserve local unread count and add newly arrived incoming messages
+  if (existingLastMessageMs > 0 && messages.length > 0) {
+    const newIncoming = messages.filter(
+      (m) => m.timestampMs > existingLastMessageMs && !m.isFromMe,
+    ).length;
+    return { unreadCount: Math.max(0, existingUnreadCount) + newIncoming };
+  }
+  return { unreadCount: Math.max(0, existingUnreadCount) };
 }
 
 export function deduplicateChatSpaces(spaces: ChatSpace[]): ChatSpace[] {

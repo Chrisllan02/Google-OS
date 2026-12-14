@@ -101,7 +101,14 @@ export const WORKSPACE_SCOPES = [
   'https://www.googleapis.com/auth/chat.messages.readonly',
   'https://www.googleapis.com/auth/chat.messages.create',
   'https://www.googleapis.com/auth/chat.memberships.readonly',
+  'https://www.googleapis.com/auth/chat.users.readstate',
 ] as const;
+
+export function isScopeOrPermission401Error(errText: string): boolean {
+  return /ACCESS_TOKEN_SCOPE_INSUFFICIENT|insufficient.*scope|insufficientPermissions|insufficient authentication scopes|not authorized for|Chat app not found/i.test(
+    errText || '',
+  );
+}
 
 export function encodeBase64UrlUtf8(input: string): string {
   const bytes = new TextEncoder().encode(input);
@@ -1799,6 +1806,10 @@ async function googleFetch<T>(accessToken: string, url: string, init?: RequestIn
     GOOGLE_API_TIMEOUT_MS,
   );
   if (res.status === 401) {
+    const errText = await res.text().catch(() => '');
+    if (isScopeOrPermission401Error(errText)) {
+      throw new Error(`Permissão insuficiente para este serviço Google (401): ${errText.slice(0, 160)}`);
+    }
     unauthorizedListener?.(accessToken);
     throw new GoogleApiAuthError();
   }
@@ -3583,6 +3594,10 @@ export async function downloadDriveFileBlobRemote(
     GOOGLE_API_TIMEOUT_MS,
   );
   if (res.status === 401) {
+    const errText = await res.text().catch(() => '');
+    if (isScopeOrPermission401Error(errText)) {
+      throw new Error(`Permissão insuficiente para baixar arquivo (401): ${errText.slice(0, 160)}`);
+    }
     unauthorizedListener?.(accessToken);
     throw new GoogleApiAuthError();
   }
@@ -4381,7 +4396,7 @@ export async function deleteTaskRemote(accessToken: string, listId: string, task
 interface RawGooglePerson {
   names?: Array<{ displayName?: string }>;
   emailAddresses?: Array<{ value?: string }>;
-  photos?: Array<{ url?: string }>;
+  photos?: Array<{ url?: string; default?: boolean }>;
   organizations?: Array<{ title?: string; name?: string }>;
 }
 
@@ -4390,10 +4405,16 @@ function mapPersonToContact(person: RawGooglePerson): ContactItem | null {
   if (!email || !email.includes('@')) return null;
   const name = person.names?.[0]?.displayName?.trim() || email.split('@')[0];
   const role = person.organizations?.[0]?.title || person.organizations?.[0]?.name;
+  const realPhoto = person.photos?.find(
+    (p) => !p.default && typeof p.url === 'string' && /^https:\/\//i.test(p.url.trim()),
+  )?.url?.trim() ||
+    person.photos?.find(
+      (p) => typeof p.url === 'string' && /^https:\/\//i.test(p.url.trim()),
+    )?.url?.trim();
   return {
     name,
     email,
-    avatar: name[0]?.toUpperCase() || email[0]?.toUpperCase() || 'C',
+    avatar: realPhoto || name[0]?.toUpperCase() || email[0]?.toUpperCase() || 'C',
     role,
   };
 }
@@ -4765,6 +4786,69 @@ export async function createChatReactionRemote(
       body: JSON.stringify({ emoji: { unicode: unicodeEmoji } }),
     },
   );
+}
+
+export interface RemoteChatSpaceReadState {
+  name?: string;
+  lastReadTime?: string;
+}
+
+export async function fetchChatSpaceReadStateRemote(
+  accessToken: string,
+  spaceName: string,
+): Promise<RemoteChatSpaceReadState | null> {
+  const cleanSpace = spaceName.replace(/^\/+/, '');
+  if (!cleanSpace || cleanSpace.includes('demo_') || cleanSpace.includes('local_')) return null;
+  const url = `https://chat.googleapis.com/v1/users/me/${cleanSpace}/spaceReadState`;
+  const res = await fetchWithTimeout(
+    url,
+    {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    },
+    GOOGLE_API_TIMEOUT_MS,
+  );
+  if (res.status === 404) {
+    return { name: `users/me/${cleanSpace}/spaceReadState`, lastReadTime: undefined };
+  }
+  if (res.status === 401 || res.status === 403) {
+    const errText = await res.text().catch(() => '');
+    if (isScopeOrPermission401Error(errText) || res.status === 403) {
+      throw new GoogleChatPermissionError();
+    }
+    unauthorizedListener?.(accessToken);
+    throw new GoogleApiAuthError();
+  }
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Google Chat ReadState API (${res.status}): ${errText.slice(0, 180)}`);
+  }
+  return (await res.json()) as RemoteChatSpaceReadState;
+}
+
+export async function updateChatSpaceReadStateRemote(
+  accessToken: string,
+  spaceName: string,
+  lastReadTimeIso: string,
+): Promise<boolean> {
+  const cleanSpace = spaceName.replace(/^\/+/, '');
+  if (!cleanSpace || cleanSpace.includes('demo_') || cleanSpace.includes('local_')) return false;
+  const resourceName = `users/me/${cleanSpace}/spaceReadState`;
+  try {
+    await googleChatFetch<RemoteChatSpaceReadState>(
+      accessToken,
+      `https://chat.googleapis.com/v1/${resourceName}?updateMask=lastReadTime`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({
+          name: resourceName,
+          lastReadTime: lastReadTimeIso,
+        }),
+      },
+    );
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 // ============================================================================

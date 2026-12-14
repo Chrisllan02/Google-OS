@@ -5,9 +5,11 @@ import {
   applyInlineWrap,
   applyLinePrefix,
   clearChatFormatting,
+  extractChatRichPreviews,
   insertFormattedLink,
   insertTextAtCursor,
   parseChatMessageBlocks,
+  resolveDirectGifOrImageUrl,
   sanitizeChatHttpUrl,
   stripChatMarkupForPreview,
 } from './chatFormat';
@@ -101,4 +103,32 @@ test('parseChatMessageBlocks produces XSS-safe AST blocks and stripChatMarkupFor
 
   const preview = stripChatMarkupForPreview('*Oi* ~tudo~ <https://x.com|Doc>');
   assert.equal(preview, 'Oi tudo Doc');
+});
+
+test('resolveDirectGifOrImageUrl and extractChatRichPreviews support GIFs, YouTube thumbnails, Docs/GitHub cards, and XSS URL rejection', () => {
+  assert.deepEqual(resolveDirectGifOrImageUrl('https://cdn.example.com/party.gif?size=sm'), {
+    url: 'https://cdn.example.com/party.gif?size=sm',
+    kind: 'gif',
+  });
+  assert.deepEqual(resolveDirectGifOrImageUrl('https://giphy.com/gifs/happy-dance-3o7abB06u9bNzA8lu8'), {
+    url: 'https://media.giphy.com/media/3o7abB06u9bNzA8lu8/giphy.gif',
+    kind: 'gif',
+  });
+  assert.equal(resolveDirectGifOrImageUrl('javascript:alert(1)'), null);
+
+  const gifOnly = extractChatRichPreviews('https://media.giphy.com/media/abc123/giphy.gif');
+  assert.equal(gifOnly.media.length, 1);
+  assert.equal(gifOnly.media[0].kind, 'gif');
+  assert.equal(gifOnly.links.length, 0);
+  assert.equal(gifOnly.isMediaOnlyMessage, true);
+
+  const richLinks = extractChatRichPreviews(
+    'Confira https://www.youtube.com/watch?v=dQw4w9WgXcQ e https://docs.google.com/document/d/demo e https://github.com/Chrisllan02/Google-OS',
+  );
+  assert.equal(richLinks.isMediaOnlyMessage, false);
+  assert.equal(richLinks.links.length, 3);
+  assert.equal(richLinks.links[0].thumbnailUrl, 'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg');
+  assert.equal(richLinks.links[0].provider, 'YouTube');
+  assert.equal(richLinks.links[1].provider, 'Google Docs');
+  assert.equal(richLinks.links[2].provider, 'GitHub');
 });
