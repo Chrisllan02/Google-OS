@@ -596,7 +596,7 @@ export default function PermissionsApp({
                           <button
                             type="button"
                             onClick={() => openDriveItem(row.fileId)}
-                            className="font-semibold text-[#1A73E8] hover:underline truncate flex items-center gap-1 max-w-full"
+                            className="font-semibold text-[#1A73E8] hover:underline truncate flex items-center gap-1 max-w-full min-h-[26px]"
                           >
                             <span className="truncate">{row.fileName}</span>
                             <ExternalLink size={11} className="shrink-0" />
@@ -621,7 +621,7 @@ export default function PermissionsApp({
                           onClick={() => handleCopyDriveLink(row.fileId, row.fileName)}
                           aria-label={`Copiar link de ${row.fileName}`}
                           title="Copiar link"
-                          className={`p-1.5 rounded-lg transition-colors ${
+                          className={`w-7 h-7 rounded-full flex items-center justify-center transition-colors ${
                             isDarkMode ? 'hover:bg-white/10 text-white/70' : 'hover:bg-gray-200 text-gray-500'
                           }`}
                         >

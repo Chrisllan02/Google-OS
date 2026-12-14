@@ -695,11 +695,22 @@ export default function PostItBoard({
             ({notes.length})
           </span>
         </div>
+        {stackGroups.size > 1 && (
+          <button
+            type="button"
+            onClick={handleStackAll}
+            className={`min-h-[26px] inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-medium glass-control transition-colors ${textColor} hover:scale-[1.02] cursor-pointer shrink-0`}
+            title="Recolher todas as notas na pilha"
+          >
+            <Layers size={11} className="text-[#1A73E8]" />
+            <span>Recolher pilha</span>
+          </button>
+        )}
       </div>
       <div
         ref={boardRef}
         className="relative w-full h-full flex-1 overflow-visible transition-all duration-300 select-none"
-        style={{ minHeight: `${Math.max(hasNotes ? 240 : 64, Math.min(540, maxBottomY))}px` }}
+        style={{ minHeight: `${Math.max(hasNotes ? 240 : 64, maxBottomY + 28)}px` }}
       >
         {/* Companion "+" Control Dock */}
         <div

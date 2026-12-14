@@ -42,6 +42,8 @@ import {
   batchModifyGmailMessagesRemote,
   copyDriveFileRemote,
   createCalendarEventRemote,
+  createChatReactionRemote,
+  createChatSpaceRemote,
   createDriveCommentRemote,
   createDriveFileRemote,
   createDrivePermissionRemote,
@@ -51,6 +53,7 @@ import {
   createTaskListRemote,
   createTaskRemote,
   deleteCalendarEventRemote,
+  deleteChatMessageRemote,
   deleteDriveFileRemote,
   deleteDrivePermissionRemote,
   deleteGmailDraftRemote,
@@ -122,6 +125,7 @@ import {
   untrashGmailMessageRemote,
   untrashGmailThreadRemote,
   updateCalendarEventRemote,
+  updateChatMessageRemote,
   updateDriveFileMetadataRemote,
   updateGmailLabelRemote,
   updateGmailSendAsSignatureRemote,
@@ -198,13 +202,18 @@ import {
 } from './calendarLogic';
 
 import {
+  buildNamespacedChatSpaceId,
   createDemoChatBundle,
   deduplicateChatSpaces,
+  deleteChatMessageFromList,
+  editChatMessageInList,
+  getDemoChatSpaceMembers,
   isConsumerGmailAddress,
   mergeChatMessages,
   normalizeGoogleChatMessage,
   normalizeGoogleChatSpace,
   parseNamespacedChatSpaceId,
+  toggleChatMessageReaction,
   type ChatAccountDiagnostics,
   type ChatMessage as GoogleChatMessage,
   type ChatSpace,
@@ -381,7 +390,7 @@ const USER_SESSION_KEY_PREFIXES = [
 function createEmptyWorkspaceData(user: CloudUserProfile | null): DashboardData {
   const displayName = user?.name || 'Visitante';
   const email = user?.email || '';
-  const avatar = user?.avatar || makeInitialsAvatar(user ? displayName : 'Você', '#5F6368');
+  const avatar = user?.avatar || makeInitialsAvatar(user ? displayName : 'Visitante', '#5F6368');
   return {
     user: {
       name: displayName,
@@ -2403,21 +2412,26 @@ class GASBridge {
   }
 
   async getChatSpaceMembers(spaceId: string): Promise<ChatSpaceMember[]> {
+    const spaces = await this.getChatSpaces();
+    const targetSpace = spaces.find((s) => s.id === spaceId);
     const parsed = parseNamespacedChatSpaceId(spaceId);
     const token = parsed.accountId ? getWorkspaceAccessToken(parsed.accountId) : null;
-    if (!token || !parsed.spaceName || parsed.spaceName.includes('demo_')) {
-      return [];
+    if (!token || !parsed.spaceName || parsed.spaceName.includes('demo_') || parsed.spaceName.includes('local_')) {
+      return targetSpace ? getDemoChatSpaceMembers(targetSpace) : [];
     }
     try {
       const remote = await fetchChatMembersRemote(token, parsed.spaceName, 50);
-      return remote.map((m, idx) => ({
-        id: m.member?.name || m.name || `member_${idx}`,
-        displayName: m.member?.displayName?.trim() || 'Participante Workspace',
-        type: m.member?.type,
-        role: m.role,
-      }));
+      if (remote.length > 0) {
+        return remote.map((m, idx) => ({
+          id: m.member?.name || m.name || `member_${idx}`,
+          displayName: m.member?.displayName?.trim() || 'Participante Workspace',
+          type: m.member?.type,
+          role: m.role,
+        }));
+      }
+      return targetSpace ? getDemoChatSpaceMembers(targetSpace) : [];
     } catch {
-      return [];
+      return targetSpace ? getDemoChatSpaceMembers(targetSpace) : [];
     }
   }
 
@@ -2426,6 +2440,94 @@ class GASBridge {
     const next = spaces.map((sp) => (sp.id === spaceId ? { ...sp, unreadCount: 0 } : sp));
     this.writeStoreLocalOnly('workspace_chat_spaces_v1', next);
     return next;
+  }
+
+  async toggleChatSpaceUnread(spaceId: string): Promise<ChatSpace[]> {
+    const spaces = await this.getChatSpaces();
+    const next = spaces.map((sp) =>
+      sp.id === spaceId ? { ...sp, unreadCount: sp.unreadCount > 0 ? 0 : 1 } : sp,
+    );
+    this.writeStoreLocalOnly('workspace_chat_spaces_v1', next);
+    return next;
+  }
+
+  async createChatSpace(input: {
+    displayName: string;
+    spaceType: 'SPACE' | 'DIRECT_MESSAGE';
+    accountId?: string;
+    recipientEmail?: string;
+  }): Promise<{ space: ChatSpace; spaces: ChatSpace[] }> {
+    const cleanName = (input.displayName || input.recipientEmail || '').trim();
+    const existingSpaces = await this.getChatSpaces();
+    const accounts = this.getConnectedAccounts();
+    const chosenAcc =
+      (input.accountId && accounts.find((a) => normalizeAccountId(a.id || a.email) === normalizeAccountId(input.accountId))) ||
+      accounts.find((a) => !isConsumerGmailAddress(a.email)) ||
+      accounts[0] || {
+        id: 'consultoria@studio.dev',
+        provider: 'local' as const,
+        email: 'consultoria@studio.dev',
+        color: '#059669',
+      };
+    const accountId = normalizeAccountId(chosenAcc.id || chosenAcc.email);
+    const token =
+      chosenAcc.provider === 'google' && !isConsumerGmailAddress(chosenAcc.email)
+        ? getWorkspaceAccessToken(accountId)
+        : null;
+
+    let createdSpace: ChatSpace;
+    const now = Date.now();
+    const rawSpaceName = `spaces/local_${now}_${Math.random().toString(36).slice(2, 6)}`;
+    if (token && input.spaceType === 'SPACE' && cleanName) {
+      try {
+        const remote = await createChatSpaceRemote(token, {
+          displayName: cleanName,
+          spaceType: 'SPACE',
+        });
+        createdSpace = normalizeGoogleChatSpace(
+          remote,
+          { accountId, accountEmail: chosenAcc.email, accountColor: chosenAcc.color },
+          cleanName,
+        );
+      } catch {
+        createdSpace = {
+          id: buildNamespacedChatSpaceId(accountId, rawSpaceName),
+          spaceName: rawSpaceName,
+          displayName: cleanName || 'Novo espaço',
+          spaceType: input.spaceType,
+          accountId,
+          accountEmail: chosenAcc.email,
+          accountColor: chosenAcc.color,
+          memberCount: 1,
+          lastMessageTimeMs: now,
+          unreadCount: 0,
+          isDemo: !token,
+        };
+      }
+    } else {
+      createdSpace = {
+        id: buildNamespacedChatSpaceId(accountId, rawSpaceName),
+        spaceName: rawSpaceName,
+        displayName: cleanName || (input.spaceType === 'DIRECT_MESSAGE' ? 'Mensagem direta' : 'Novo espaço'),
+        spaceType: input.spaceType,
+        accountId,
+        accountEmail: chosenAcc.email,
+        accountColor: chosenAcc.color,
+        memberCount: input.spaceType === 'DIRECT_MESSAGE' ? 2 : 1,
+        lastMessageTimeMs: now,
+        unreadCount: 0,
+        isDemo: !token,
+      };
+    }
+
+    const nextSpaces = deduplicateChatSpaces([createdSpace, ...existingSpaces]);
+    const messagesMap = this.getStoredChatMessagesMap();
+    if (!messagesMap[createdSpace.id]) {
+      messagesMap[createdSpace.id] = [];
+      this.writeStoreLocalOnly('workspace_chat_messages_v1', messagesMap);
+    }
+    this.writeStoreLocalOnly('workspace_chat_spaces_v1', nextSpaces);
+    return { space: createdSpace, spaces: nextSpaces };
   }
 
   async syncChatNow(targetAccountId?: string): Promise<{
@@ -2639,6 +2741,93 @@ class GASBridge {
     this.writeStoreLocalOnly('workspace_chat_messages_v1', messagesMap);
     this.writeStoreLocalOnly('workspace_chat_spaces_v1', nextSpaces);
     return { success: true, message: createdMessage, spaces: nextSpaces, messages: nextMessages };
+  }
+
+  async toggleChatReaction(
+    spaceId: string,
+    messageId: string,
+    emoji: string,
+  ): Promise<GoogleChatMessage[]> {
+    const messagesMap = this.getStoredChatMessagesMap();
+    const current = messagesMap[spaceId] || [];
+    const next = toggleChatMessageReaction(current, messageId, emoji);
+    messagesMap[spaceId] = next;
+    this.writeStoreLocalOnly('workspace_chat_messages_v1', messagesMap);
+
+    const parsed = parseNamespacedChatSpaceId(spaceId);
+    const token = parsed.accountId ? getWorkspaceAccessToken(parsed.accountId) : null;
+    if (token && messageId.startsWith('spaces/')) {
+      void createChatReactionRemote(token, messageId, emoji).catch(() => {});
+    }
+    return next;
+  }
+
+  async editChatMessage(
+    spaceId: string,
+    messageId: string,
+    newText: string,
+  ): Promise<{ success: boolean; spaces: ChatSpace[]; messages: GoogleChatMessage[] }> {
+    const cleanText = (newText || '').trim();
+    const spaces = await this.getChatSpaces();
+    const messagesMap = this.getStoredChatMessagesMap();
+    const current = messagesMap[spaceId] || [];
+    if (!cleanText) return { success: false, spaces, messages: current };
+
+    const parsed = parseNamespacedChatSpaceId(spaceId);
+    const token = parsed.accountId ? getWorkspaceAccessToken(parsed.accountId) : null;
+    if (token && messageId.startsWith('spaces/')) {
+      await updateChatMessageRemote(token, messageId, cleanText);
+    }
+
+    const nextMessages = editChatMessageInList(current, messageId, cleanText);
+    messagesMap[spaceId] = nextMessages;
+    this.writeStoreLocalOnly('workspace_chat_messages_v1', messagesMap);
+
+    const latest = nextMessages[nextMessages.length - 1];
+    const nextSpaces = spaces.map((sp) =>
+      sp.id === spaceId && latest
+        ? { ...sp, lastMessageText: latest.text, lastMessageSender: latest.isFromMe ? 'Você' : latest.senderName }
+        : sp,
+    );
+    this.writeStoreLocalOnly('workspace_chat_spaces_v1', nextSpaces);
+    return { success: true, spaces: nextSpaces, messages: nextMessages };
+  }
+
+  async deleteChatMessage(
+    spaceId: string,
+    messageId: string,
+  ): Promise<{ success: boolean; spaces: ChatSpace[]; messages: GoogleChatMessage[] }> {
+    const spaces = await this.getChatSpaces();
+    const messagesMap = this.getStoredChatMessagesMap();
+    const current = messagesMap[spaceId] || [];
+    const parsed = parseNamespacedChatSpaceId(spaceId);
+    const token = parsed.accountId ? getWorkspaceAccessToken(parsed.accountId) : null;
+    if (token && messageId.startsWith('spaces/')) {
+      const ok = await confirmWorkspaceAction({
+        title: 'Excluir mensagem no Google Chat?',
+        description: 'A mensagem será removida permanentemente da conversa no Google Chat.',
+        confirmLabel: 'Excluir mensagem',
+      });
+      if (!ok) return { success: false, spaces, messages: current };
+      await deleteChatMessageRemote(token, messageId);
+    }
+
+    const nextMessages = deleteChatMessageFromList(current, messageId);
+    messagesMap[spaceId] = nextMessages;
+    this.writeStoreLocalOnly('workspace_chat_messages_v1', messagesMap);
+
+    const latest = nextMessages[nextMessages.length - 1];
+    const nextSpaces = spaces.map((sp) =>
+      sp.id === spaceId
+        ? {
+            ...sp,
+            lastMessageText: latest ? latest.text : 'Sem mensagens recentes',
+            lastMessageSender: latest ? (latest.isFromMe ? 'Você' : latest.senderName) : undefined,
+          }
+        : sp,
+    );
+    this.writeStoreLocalOnly('workspace_chat_spaces_v1', nextSpaces);
+    return { success: true, spaces: nextSpaces, messages: nextMessages };
   }
 
   async syncAllConnectedChannels(): Promise<DashboardData> {

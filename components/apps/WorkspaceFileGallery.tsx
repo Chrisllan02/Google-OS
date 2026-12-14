@@ -561,7 +561,7 @@ export default function WorkspaceFileGallery({
                               e.stopPropagation();
                               void onDeleteItem(item);
                             }}
-                            className="absolute top-2.5 right-2.5 p-1.5 rounded-full bg-black/50 text-white hover:bg-rose-600 opacity-0 group-hover:opacity-100 transition-opacity"
+                            className="absolute top-2.5 right-2.5 w-7 h-7 flex items-center justify-center rounded-full bg-black/50 text-white hover:bg-rose-600 opacity-0 group-hover:opacity-100 transition-opacity"
                           >
                             <Trash2 size={12} />
                           </button>

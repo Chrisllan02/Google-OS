@@ -465,8 +465,14 @@ export default function DocsApp({
   }, [selfName]);
 
   useEffect(() => {
-    loadDocumentById(data?.id || 'doc_local_new', data?.name || 'Documento sem título');
-  }, [data?.id, data?.name, loadDocumentById]);
+    if (hasInitialFileTarget) {
+      loadDocumentById(data?.id || 'doc_local_new', data?.name || 'Documento sem título');
+      return;
+    }
+    bridge.getAllDriveItems().then((allItems) => {
+      setDriveDocs(allItems.filter((i: EnrichedDriveItem) => i.type === 'doc' && !i.trashed));
+    });
+  }, [hasInitialFileTarget, data?.id, data?.name, loadDocumentById]);
 
   useEffect(() => {
     if (data?.id || (data?.activeFile as { id?: string } | undefined)?.id) {
@@ -495,7 +501,7 @@ export default function DocsApp({
     };
   }, []);
 
-  // Sync editor DOM when switching tabs or returning from gallery
+  // Sync editor DOM when switching doc, switching tabs, or returning from gallery
   useEffect(() => {
     if (galleryMode === 'editor' && editorRef.current && activeTab) {
       const safeHtml = sanitizeHtml(activeTab.html);
@@ -503,7 +509,7 @@ export default function DocsApp({
         editorRef.current.innerHTML = safeHtml;
       }
     }
-  }, [activeTabId, galleryMode]);
+  }, [activeDocId, activeTabId, galleryMode]);
 
   // Persist bundle to localStorage + GASBridge (debounced to avoid blocking every keystroke)
   const persistBundle = useCallback(
@@ -811,10 +817,16 @@ export default function DocsApp({
 
   // Create New Document in Drive
   const handleCreateNewDocument = async () => {
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    pendingPersistRef.current = null;
     const docName = `Documento sem título (${new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })})`;
     const blankHtml = '<p><br/></p>';
     const created = await bridge.createDriveDocument('doc', docName);
     const newBundle: PersistedDocBundle = {
+      title: created.name || docName,
       tabs: [{ id: 'tab-main', title: 'Documento', icon: '📄', html: blankHtml }],
       comments: [],
       versions: [
@@ -828,16 +840,37 @@ export default function DocsApp({
       ],
       pageSetup: { ...DEFAULT_PAGE_SETUP },
       showLiveWordCount: true,
+      lineSpacing: '1.5',
     };
     localStorage.setItem(`workspace_docs_bundle_v2_${created.id}`, JSON.stringify(newBundle));
+    activeDocIdRef.current = created.id;
+    setActiveDocId(created.id);
+    setTitle(created.name || docName);
+    lastSavedTitleRef.current = created.name || docName;
+    tabsRef.current = newBundle.tabs;
+    setTabs(newBundle.tabs);
+    setActiveTabId('tab-main');
+    setComments([]);
+    setVersions(newBundle.versions);
+    setPageSetup({ ...DEFAULT_PAGE_SETUP });
+    setShowLiveWordCount(true);
+    setLineSpacing('1.5');
+    setPermissions([]);
+    setIsStarred(false);
+    setSaveState('saved');
+    setDriveDocs((prev) => [created, ...prev.filter((d) => d.id !== created.id)]);
     setShowTemplateModal(false);
     setOpenMenu(null);
-    await loadDocumentById(created.id, created.name);
     setGalleryMode('editor');
     toast(`Novo documento "${docName}" criado no Drive`);
   };
 
   const handleCreateDocFromTemplate = async (tpl: WorkspaceTemplateOption) => {
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    pendingPersistRef.current = null;
     const templateHtml =
       tpl.id === 'meeting-notes'
         ? `<h1>Ata de Reunião</h1><p><strong>Data:</strong> ${new Date().toLocaleDateString('pt-BR')}</p><p><strong>Participantes:</strong> </p><h2>Pauta</h2><ul><li>Tópico 1</li><li>Tópico 2</li></ul><h2>Próximos passos</h2><ul><li>Ação / Responsável / Prazo</li></ul>`
@@ -846,6 +879,7 @@ export default function DocsApp({
         : `<h1>Relatório de Projeto</h1><p><strong>Resumo executivo:</strong> </p><h2>Métricas e Progresso</h2><ul><li>Marco 1 — Concluído</li><li>Marco 2 — Em andamento</li></ul><h2>Riscos e bloqueios</h2><p>Sem impeditivos críticos.</p>`;
     const created = await bridge.createDriveDocument('doc', tpl.title);
     const newBundle: PersistedDocBundle = {
+      title: created.name || tpl.title,
       tabs: [{ id: 'tab-main', title: 'Documento', icon: '📄', html: templateHtml }],
       comments: [],
       versions: [
@@ -859,9 +893,27 @@ export default function DocsApp({
       ],
       pageSetup: { ...DEFAULT_PAGE_SETUP },
       showLiveWordCount: true,
+      lineSpacing: '1.5',
     };
     localStorage.setItem(`workspace_docs_bundle_v2_${created.id}`, JSON.stringify(newBundle));
-    await loadDocumentById(created.id, created.name);
+    activeDocIdRef.current = created.id;
+    setActiveDocId(created.id);
+    setTitle(created.name || tpl.title);
+    lastSavedTitleRef.current = created.name || tpl.title;
+    tabsRef.current = newBundle.tabs;
+    setTabs(newBundle.tabs);
+    setActiveTabId('tab-main');
+    setComments([]);
+    setVersions(newBundle.versions);
+    setPageSetup({ ...DEFAULT_PAGE_SETUP });
+    setShowLiveWordCount(true);
+    setLineSpacing('1.5');
+    setPermissions([]);
+    setIsStarred(false);
+    setSaveState('saved');
+    setDriveDocs((prev) => [created, ...prev.filter((d) => d.id !== created.id)]);
+    setShowTemplateModal(false);
+    setOpenMenu(null);
     setGalleryMode('editor');
     toast(`Documento "${tpl.title}" criado`);
   };
@@ -2183,7 +2235,7 @@ export default function DocsApp({
               aria-label="Estilos de parágrafo"
               value={headingStyle}
               onChange={(e) => handleApplyHeading(e.target.value)}
-              className="text-xs bg-transparent px-2 py-1 rounded-lg outline-none cursor-pointer font-medium max-w-[120px]"
+              className="text-xs bg-transparent px-2 py-1 rounded-lg outline-none cursor-pointer font-medium whitespace-nowrap shrink-0"
               title="Estilos de parágrafo"
             >
               <option value="p" className="text-black">Texto normal</option>

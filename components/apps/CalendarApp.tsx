@@ -1865,9 +1865,10 @@ export default function CalendarApp({
                         <button
                           type="button"
                           data-testid={`delete-calendar-${cal.id}`}
+                          aria-label={`Remover agenda ${cal.name}`}
                           onClick={() => handleDeleteCalendar(cal.id)}
                           title={`Remover agenda ${cal.name}`}
-                          className="p-1 rounded-full opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 hover:bg-red-500/20 hover:text-red-400 transition-all shrink-0"
+                          className="w-6 h-6 flex items-center justify-center rounded-full opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 hover:bg-red-500/20 hover:text-red-400 transition-all shrink-0"
                         >
                           <Trash2 size={12} />
                         </button>
@@ -2049,7 +2050,18 @@ export default function CalendarApp({
                 : 'w-9 justify-center bg-black/[0.04] hover:bg-black/[0.08] border-black/10 text-[#5F6368] cursor-pointer'
             }`}
           >
-            <Search size={15} className="shrink-0 opacity-75" />
+            <button
+              type="button"
+              aria-label="Buscar eventos na agenda"
+              onClick={() => {
+                setShowCalSearch(true);
+                const inp = calSearchRef.current?.querySelector<HTMLInputElement>('input[data-cal-search="true"]');
+                setTimeout(() => inp?.focus(), 40);
+              }}
+              className="w-7 h-7 rounded-full flex items-center justify-center shrink-0 opacity-75 hover:opacity-100 cursor-pointer"
+            >
+              <Search size={15} />
+            </button>
             <input
               data-testid="calendar-search-input"
               data-cal-search="true"
@@ -2401,7 +2413,7 @@ export default function CalendarApp({
                             type="button"
                             onClick={() => cycleWorkingLocation(colDate)}
                             title="Alternar local de trabalho (Escritório / Casa / Remoto)"
-                            className={`mt-1 px-1.5 py-0.5 rounded-md text-[10px] font-medium flex items-center gap-1 opacity-60 hover:opacity-100 transition-opacity ${hoverItem}`}
+                            className={`mt-1 px-2 min-h-[26px] rounded-full text-[10px] font-medium flex items-center gap-1 opacity-70 hover:opacity-100 transition-opacity ${hoverItem}`}
                           >
                             <MapPin size={9} className="text-[#0071E3] dark:text-[#0A84FF] shrink-0" />
                             <span className="truncate">{workingLocations[formatToInputDate(colDate)] || 'Escritório'}</span>
@@ -2417,7 +2429,7 @@ export default function CalendarApp({
                                     e.stopPropagation();
                                     setSelectedEvent(ade);
                                   }}
-                                  className="w-full text-left px-2 py-0.5 rounded text-[11px] font-medium text-white truncate shadow-sm"
+                                  className="w-full text-left px-2 min-h-[24px] py-0.5 rounded-lg text-[11px] font-medium text-white truncate shadow-sm"
                                   style={{ backgroundColor: ade.color || '#039BE5' }}
                                 >
                                   {ade.entryType === 'outOfOffice' && '✈ '}
@@ -3006,6 +3018,57 @@ export default function CalendarApp({
                     </div>
                   ) : null}
 
+                  {/* Primary RSVP Bar placed above fold */}
+                  {selectedEvent.entryType !== 'task' && (
+                    <div className={`pb-3 border-b ${borderSubtle} flex flex-wrap items-center justify-between gap-2`}>
+                      <span className={textMuted}>Você vai participar?</span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          data-testid="rsvp-yes-btn"
+                          aria-pressed={selfRsvp === 'accepted'}
+                          onClick={() => handleRSVP(selectedEvent, 'accepted')}
+                          className={`px-3 py-1 rounded-full border font-semibold ${
+                            selfRsvp === 'accepted'
+                              ? 'bg-[#0F9D58] border-[#0F9D58] text-white shadow-sm'
+                              : isDarkMode
+                              ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
+                              : 'border-emerald-600/30 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                          }`}
+                        >
+                          Sim
+                        </button>
+                        <button
+                          data-testid="rsvp-no-btn"
+                          aria-pressed={selfRsvp === 'declined'}
+                          onClick={() => handleRSVP(selectedEvent, 'declined')}
+                          className={`px-3 py-1 rounded-full border font-semibold ${
+                            selfRsvp === 'declined'
+                              ? 'bg-[#D93025] border-[#D93025] text-white shadow-sm'
+                              : isDarkMode
+                              ? 'border-red-500/40 bg-red-500/15 text-red-300 hover:bg-red-500/25'
+                              : 'border-red-600/30 bg-red-50 text-red-800 hover:bg-red-100'
+                          }`}
+                        >
+                          Não
+                        </button>
+                        <button
+                          data-testid="rsvp-maybe-btn"
+                          aria-pressed={selfRsvp === 'tentative'}
+                          onClick={() => handleRSVP(selectedEvent, 'tentative')}
+                          className={`px-3 py-1 rounded-full border font-semibold ${
+                            selfRsvp === 'tentative'
+                              ? 'bg-[#E37400] border-[#E37400] text-white shadow-sm'
+                              : isDarkMode
+                              ? 'border-amber-500/40 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25'
+                              : 'border-amber-600/35 bg-amber-50 text-amber-900 hover:bg-amber-100'
+                          }`}
+                        >
+                          Talvez
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
                   {selectedEvent.description && (
                     <div className="flex items-start gap-3">
                       <AlignLeft size={15} className={`mt-0.5 shrink-0 ${textMuted}`} />
@@ -3244,55 +3307,6 @@ export default function CalendarApp({
                           })()}
                         </div>
                       )}
-
-                      {/* RSVP Bar */}
-                      <div className={`pt-3 border-t ${borderSubtle} flex flex-wrap items-center justify-between gap-2`}>
-                        <span className={textMuted}>Você vai participar?</span>
-                        <div className="flex items-center gap-1.5">
-                          <button
-                            data-testid="rsvp-yes-btn"
-                            aria-pressed={selfRsvp === 'accepted'}
-                            onClick={() => handleRSVP(selectedEvent, 'accepted')}
-                            className={`px-3 py-1 rounded-full border font-semibold ${
-                              selfRsvp === 'accepted'
-                                ? 'bg-[#0F9D58] border-[#0F9D58] text-white shadow-sm'
-                                : isDarkMode
-                                ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
-                                : 'border-emerald-600/30 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
-                            }`}
-                          >
-                            Sim
-                          </button>
-                          <button
-                            data-testid="rsvp-no-btn"
-                            aria-pressed={selfRsvp === 'declined'}
-                            onClick={() => handleRSVP(selectedEvent, 'declined')}
-                            className={`px-3 py-1 rounded-full border font-semibold ${
-                              selfRsvp === 'declined'
-                                ? 'bg-[#D93025] border-[#D93025] text-white shadow-sm'
-                                : isDarkMode
-                                ? 'border-red-500/40 bg-red-500/15 text-red-300 hover:bg-red-500/25'
-                                : 'border-red-600/30 bg-red-50 text-red-800 hover:bg-red-100'
-                            }`}
-                          >
-                            Não
-                          </button>
-                          <button
-                            data-testid="rsvp-maybe-btn"
-                            aria-pressed={selfRsvp === 'tentative'}
-                            onClick={() => handleRSVP(selectedEvent, 'tentative')}
-                            className={`px-3 py-1 rounded-full border font-semibold ${
-                              selfRsvp === 'tentative'
-                                ? 'bg-[#E37400] border-[#E37400] text-white shadow-sm'
-                                : isDarkMode
-                                ? 'border-amber-500/40 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25'
-                                : 'border-amber-600/35 bg-amber-50 text-amber-900 hover:bg-amber-100'
-                            }`}
-                          >
-                            Talvez
-                          </button>
-                        </div>
-                      </div>
                     </>
                   )}
                 </div>
@@ -3313,8 +3327,8 @@ export default function CalendarApp({
                 className={`w-full max-w-xl rounded-3xl border ${cardSurface} shadow-2xl overflow-hidden flex flex-col max-h-full`}
               >
                 {/* Modal Header */}
-                <div className={`px-4 sm:px-6 py-3.5 border-b ${borderSubtle} flex items-start justify-between gap-2`}>
-                  <div className="flex flex-wrap items-center gap-1.5">
+                <div className={`px-4 sm:px-6 py-3.5 border-b ${borderSubtle} flex items-center justify-between gap-2`}>
+                  <div className="flex items-center gap-1 overflow-x-auto no-scrollbar min-w-0">
                     {(Object.keys(ENTRY_TYPE_META) as CalendarEntryType[]).map((tKey) => (
                       <button
                         key={tKey}
@@ -3324,7 +3338,7 @@ export default function CalendarApp({
                           setEntryType(tKey);
                           setEvColor(ENTRY_TYPE_META[tKey].defaultColor);
                         }}
-                        className={`px-2.5 sm:px-3 py-1.5 rounded-xl text-xs font-medium flex items-center gap-1.5 transition-all ${
+                        className={`px-2.5 py-1.5 rounded-full text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-all ${
                           entryType === tKey
                             ? 'bg-[#1A73E8] text-white shadow-sm'
                             : `${textMuted} ${hoverItem}`

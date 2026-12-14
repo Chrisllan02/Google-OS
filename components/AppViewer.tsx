@@ -294,11 +294,30 @@ export default function AppViewer({
     }
   };
 
+  const APP_LOADER_LABELS: Record<string, string> = {
+    mail: 'Gmail',
+    calendar: 'Google Agenda',
+    chat: 'Google Chat',
+    drive: 'Google Drive',
+    meet: 'Google Meet',
+    keep: 'Google Keep',
+    tasks: 'Google Tarefas',
+    doc: 'Google Docs',
+    sheet: 'Google Planilhas',
+    slide: 'Google Apresentações',
+    forms: 'Google Forms',
+    search: 'Busca',
+    settings: 'Configurações',
+    security: 'Segurança',
+    permissions: 'Permissões',
+    unified: 'Central Multi-Contas',
+  };
+
   return (
     <div
-      className={`fixed top-2 left-2 right-2 bottom-24 sm:top-3.5 sm:left-3.5 sm:right-3.5 sm:bottom-[104px] z-50 flex flex-col ${glassContainer} rounded-[22px] sm:rounded-[26px] apple-window-enter font-sans overflow-hidden`}
+      className={`fixed top-2 left-2 right-2 bottom-24 sm:top-3.5 sm:right-3.5 sm:left-3.5 sm:bottom-[104px] z-50 flex flex-col ${glassContainer} rounded-[22px] sm:rounded-[26px] apple-window-enter font-sans overflow-hidden`}
     >
-      <Suspense fallback={<GoogleLoader darkMode={isDarkMode} />}>
+      <Suspense fallback={<GoogleLoader darkMode={isDarkMode} targetLabel={APP_LOADER_LABELS[type] || 'Google Workspace'} />}>
         {renderApp()}
       </Suspense>
     </div>

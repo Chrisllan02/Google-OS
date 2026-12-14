@@ -2520,7 +2520,7 @@ export default function DriveApp({
                             }`}
                           >
                             <div className="flex items-center gap-3 min-w-0">
-                              <div className="relative w-5 h-5 shrink-0 flex items-center justify-center">
+                              <div className="relative w-6 h-6 shrink-0 flex items-center justify-center">
                                 <span className={isSelected ? 'opacity-0' : 'group-hover:opacity-0 transition-opacity'}>
                                   {renderItemIcon(fld, 'w-5 h-5')}
                                 </span>
@@ -2528,7 +2528,7 @@ export default function DriveApp({
                                   type="button"
                                   onClick={(e) => handleToggleItemCheckbox(e, fld.id)}
                                   aria-label={`Selecionar pasta ${fld.name}`}
-                                  className={`absolute inset-0 w-5 h-5 rounded-md border flex items-center justify-center transition-opacity ${
+                                  className={`absolute inset-0 w-6 h-6 rounded-md border flex items-center justify-center transition-opacity ${
                                     isSelected
                                       ? 'bg-[#1A73E8] border-[#1A73E8] text-white opacity-100'
                                       : `${borderSubtle} bg-white/80 dark:bg-black/40 opacity-0 group-hover:opacity-100 focus:opacity-100`

@@ -59,6 +59,8 @@ export interface ChatMessage {
   text: string;
   threadName?: string;
   reactions?: ChatReactionSummary[];
+  myReactions?: string[];
+  edited?: boolean;
   attachments?: ChatAttachmentItem[];
   createTimeIso: string;
   timestampMs: number;
@@ -520,4 +522,92 @@ export function createDemoChatBundle(
   ];
 
   return { spaces, messagesBySpace };
+}
+
+export function toggleChatMessageReaction(
+  messages: ChatMessage[],
+  messageId: string,
+  emoji: string,
+): ChatMessage[] {
+  const cleanEmoji = (emoji || '').trim();
+  if (!cleanEmoji) return messages;
+  return messages.map((msg) => {
+    if (msg.id !== messageId) return msg;
+    const prevMine = new Set(msg.myReactions || []);
+    const hasReacted = prevMine.has(cleanEmoji);
+    if (hasReacted) {
+      prevMine.delete(cleanEmoji);
+    } else {
+      prevMine.add(cleanEmoji);
+    }
+    const existing = [...(msg.reactions || [])];
+    const idx = existing.findIndex((r) => r.emoji === cleanEmoji);
+    if (hasReacted) {
+      if (idx !== -1) {
+        const nextCount = existing[idx].count - 1;
+        if (nextCount <= 0) existing.splice(idx, 1);
+        else existing[idx] = { ...existing[idx], count: nextCount };
+      }
+    } else if (idx !== -1) {
+      existing[idx] = { ...existing[idx], count: existing[idx].count + 1 };
+    } else {
+      existing.push({ emoji: cleanEmoji, count: 1 });
+    }
+    const nextMine = Array.from(prevMine);
+    return {
+      ...msg,
+      reactions: existing.length > 0 ? existing : undefined,
+      myReactions: nextMine.length > 0 ? nextMine : undefined,
+    };
+  });
+}
+
+export function editChatMessageInList(
+  messages: ChatMessage[],
+  messageId: string,
+  newText: string,
+): ChatMessage[] {
+  const clean = (newText || '').trim();
+  if (!clean) return messages;
+  return messages.map((msg) =>
+    msg.id === messageId
+      ? { ...msg, text: clean, edited: true }
+      : msg,
+  );
+}
+
+export function deleteChatMessageFromList(
+  messages: ChatMessage[],
+  messageId: string,
+): ChatMessage[] {
+  return messages.filter((msg) => msg.id !== messageId);
+}
+
+export function filterChatMessagesByQuery(
+  messages: ChatMessage[],
+  query: string,
+): ChatMessage[] {
+  const q = (query || '').trim().toLowerCase();
+  if (!q) return messages;
+  return messages.filter((msg) => {
+    const hay = `${msg.text} ${msg.senderName} ${msg.senderEmail || ''}`.toLowerCase();
+    return hay.includes(q);
+  });
+}
+
+export function getDemoChatSpaceMembers(space: ChatSpace): ChatSpaceMember[] {
+  const baseName = space.displayName || 'Participante';
+  const domain = (space.accountEmail.split('@')[1] || 'empresa.com').trim();
+  if (space.spaceType === 'DIRECT_MESSAGE') {
+    return [
+      { id: `${space.id}_me`, displayName: `Você (${space.accountEmail})`, role: 'OWNER' },
+      { id: `${space.id}_peer`, displayName: baseName, role: 'MEMBER' },
+    ];
+  }
+  return [
+    { id: `${space.id}_m1`, displayName: `Você (${space.accountEmail})`, role: 'OWNER' },
+    { id: `${space.id}_m2`, displayName: 'Juliana Melo', role: 'MEMBER' },
+    { id: `${space.id}_m3`, displayName: `Marcos Silva · ${domain}`, role: 'MEMBER' },
+    { id: `${space.id}_m4`, displayName: `Ana Costa · ${domain}`, role: 'MEMBER' },
+  ];
 }

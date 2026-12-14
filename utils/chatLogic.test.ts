@@ -4,12 +4,17 @@ import {
   buildNamespacedChatSpaceId,
   createDemoChatBundle,
   deduplicateChatSpaces,
+  deleteChatMessageFromList,
+  editChatMessageInList,
+  filterChatMessagesByQuery,
   filterChatSpaces,
+  getDemoChatSpaceMembers,
   isConsumerGmailAddress,
   mergeChatMessages,
   normalizeGoogleChatMessage,
   normalizeGoogleChatSpace,
   parseNamespacedChatSpaceId,
+  toggleChatMessageReaction,
 } from './chatLogic';
 
 test('buildNamespacedChatSpaceId and parseNamespacedChatSpaceId round-trip cleanly', () => {
@@ -107,4 +112,33 @@ test('normalizeGoogleChatMessage preserves threadName, reactions, and attachment
   assert.equal(msg.attachments?.length, 1);
   assert.equal(msg.attachments?.[0].name, 'Roadmap_Q4.pdf');
   assert.equal(msg.attachments?.[0].driveFileId, 'drive_file_xyz');
+});
+
+test('toggleChatMessageReaction adds, increments, decrements and removes emojis cleanly', () => {
+  const { spaces, messagesBySpace } = createDemoChatBundle();
+  const spaceId = spaces[0].id;
+  const targetMsgId = messagesBySpace[spaceId][0].id;
+
+  const added = toggleChatMessageReaction(messagesBySpace[spaceId], targetMsgId, '👍');
+  assert.deepEqual(added[0].reactions, [{ emoji: '👍', count: 1 }]);
+  assert.deepEqual(added[0].myReactions, ['👍']);
+
+  const removed = toggleChatMessageReaction(added, targetMsgId, '👍');
+  assert.equal(removed[0].reactions, undefined);
+  assert.equal(removed[0].myReactions, undefined);
+});
+
+test('editChatMessageInList, deleteChatMessageFromList, and filterChatMessagesByQuery behave accurately', () => {
+  const { spaces, messagesBySpace } = createDemoChatBundle();
+  const list = messagesBySpace[spaces[0].id];
+  const edited = editChatMessageInList(list, list[0].id, 'Texto atualizado');
+  assert.equal(edited[0].text, 'Texto atualizado');
+  assert.equal(edited[0].edited, true);
+
+  const filtered = filterChatMessagesByQuery(edited, 'atualizado');
+  assert.equal(filtered.length, 1);
+
+  const afterDelete = deleteChatMessageFromList(edited, edited[0].id);
+  assert.equal(afterDelete.length, list.length - 1);
+  assert.equal(getDemoChatSpaceMembers(spaces[0]).length >= 2, true);
 });

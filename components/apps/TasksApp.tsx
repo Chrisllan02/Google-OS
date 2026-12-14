@@ -606,7 +606,7 @@ export default function TasksApp({
             e.stopPropagation();
             handleToggleTask(task.id);
           }}
-          className={`w-5 h-5 rounded-full border-2 flex items-center justify-center mt-0.5 transition-all shrink-0 ${
+          className={`w-6 h-6 rounded-full border-2 flex items-center justify-center mt-0.5 transition-all shrink-0 ${
             task.completed
               ? 'bg-[#34A853] border-[#34A853] text-white'
               : isDarkMode
@@ -1086,7 +1086,7 @@ export default function TasksApp({
               <button
                 type="button"
                 onClick={() => setSelectedView('board')}
-                className={`flex items-center gap-1.5 px-3 py-1 rounded-full transition-all whitespace-nowrap ${
+                className={`flex items-center gap-1.5 px-3 min-h-[28px] rounded-full transition-all whitespace-nowrap ${
                   selectedView === 'board'
                     ? 'bg-[#3B82F6] text-white shadow'
                     : isDarkMode
@@ -1100,7 +1100,7 @@ export default function TasksApp({
               <button
                 type="button"
                 onClick={() => setSelectedView('starred')}
-                className={`flex items-center gap-1.5 px-3 py-1 rounded-full transition-all whitespace-nowrap ${
+                className={`flex items-center gap-1.5 px-3 min-h-[28px] rounded-full transition-all whitespace-nowrap ${
                   selectedView === 'starred'
                     ? 'bg-[#FBBC04] text-black shadow'
                     : isDarkMode
@@ -1122,7 +1122,7 @@ export default function TasksApp({
                   key={list.id}
                   type="button"
                   onClick={() => setSelectedView(list.id)}
-                  className={`flex items-center gap-1.5 px-3 py-1 rounded-full transition-all whitespace-nowrap ${
+                  className={`flex items-center gap-1.5 px-3 min-h-[28px] rounded-full transition-all whitespace-nowrap ${
                     selectedView === list.id
                       ? isDarkMode
                         ? 'bg-white/15 text-white'
@@ -1173,7 +1173,7 @@ export default function TasksApp({
                 key={f.id}
                 type="button"
                 onClick={() => setDueFilter(f.id)}
-                className={`px-3 py-1 rounded-full font-medium whitespace-nowrap transition-colors ${
+                className={`px-3 min-h-[28px] rounded-full font-medium whitespace-nowrap transition-colors ${
                   dueFilter === f.id
                     ? f.id === 'overdue'
                       ? 'bg-red-500/15 text-red-600 border border-red-500/30'
@@ -1403,22 +1403,6 @@ export default function TasksApp({
                 </div>
               );
             })}
-
-            {/* Dashed Quick Create New List Card */}
-            <button
-              type="button"
-              onClick={() => setIsCreatingList(true)}
-              className={`w-[250px] shrink-0 rounded-[20px] border-2 border-dashed p-5 flex flex-col items-center justify-center gap-2 transition-colors ${
-                isDarkMode
-                  ? 'border-white/10 hover:border-[#3B82F6]/50 hover:bg-white/[0.02] text-white/55 hover:text-white'
-                  : 'border-gray-200 hover:border-[#3B82F6]/50 hover:bg-white/60 text-gray-500 hover:text-[#1A73E8]'
-              }`}
-            >
-              <div className="w-10 h-10 rounded-full bg-[#3B82F6]/10 text-[#3B82F6] flex items-center justify-center">
-                <Plus size={18} />
-              </div>
-              <span className="text-xs font-semibold">Nova lista</span>
-            </button>
           </div>
         ) : (
           /* SINGLE LIST OR STARRED VIEW */

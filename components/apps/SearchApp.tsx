@@ -514,7 +514,7 @@ export default function SearchApp({
                 aria-label="Pesquisar no Workspace ou na Web"
                 placeholder={
                   mode === 'workspace'
-                    ? 'Pesquisar arquivos, e-mails, eventos, tarefas... (ex: type:doc, is:starred)'
+                    ? 'Buscar arquivos, e-mails, tarefas...'
                     : 'Perguntar ao Google...'
                 }
                 className="bg-transparent border-none outline-none ml-2.5 w-full min-w-0 text-sm"
@@ -715,19 +715,31 @@ export default function SearchApp({
               </select>
             )}
 
-            <select
-              aria-label="Filtrar por data"
-              value={dateFilter}
-              onChange={(e) => setDateFilter(e.target.value as SearchDateFilter)}
-              className={`px-2.5 py-1 rounded-lg border text-xs outline-none ${
-                isDarkMode ? 'bg-[#303134] border-white/15 text-white' : 'bg-white border-gray-200 text-gray-800'
-              }`}
-            >
-              <option value="any">Qualquer data</option>
-              <option value="today">Hoje</option>
-              <option value="7d">Últimos 7 dias</option>
-              <option value="30d">Últimos 30 dias</option>
-            </select>
+            <div className="flex items-center gap-1 flex-wrap">
+              {(
+                [
+                  { id: 'any', label: 'Qualquer data' },
+                  { id: 'today', label: 'Hoje' },
+                  { id: '7d', label: '7 dias' },
+                  { id: '30d', label: '30 dias' },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setDateFilter(opt.id)}
+                  className={`px-2.5 py-1 min-h-[26px] rounded-full text-xs font-medium border transition-colors whitespace-nowrap ${
+                    dateFilter === opt.id
+                      ? 'bg-[#1A73E8] border-[#1A73E8] text-white'
+                      : isDarkMode
+                      ? 'border-white/15 bg-white/5 text-white/80 hover:bg-white/10'
+                      : 'border-gray-200 bg-white text-gray-700 hover:bg-gray-100'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
 
             {hasQueryOrActiveFilter && (
               <button

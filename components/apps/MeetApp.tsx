@@ -56,6 +56,7 @@ import { formatShortAccountTag, normalizeAccountId, pickAccountColor } from '../
 import type { EnrichedDriveItem } from '../../utils/driveLogic';
 import Peer, { MediaConnection, DataConnection } from 'peerjs';
 import {
+  generateDeterministicMeetCode,
   generateMeetingCode,
   formatLocalDateInput,
   normalizeMeetingCode,
@@ -485,6 +486,26 @@ export default function MeetApp({
     () => filterUpcomingMeetMeetings(data?.events || [], currentTime),
     [data?.events, currentTime]
   );
+
+  const scheduledDisplayMeetings = useMemo(() => {
+    if (upcomingMeetings.length > 0) return upcomingMeetings;
+    const nowMs = currentTime.getTime();
+    const candidates = (data?.events || []).filter((ev) => ev.entryType !== 'task');
+    const sorted = [...candidates].sort((a, b) => {
+      const aDiff = new Date(a.start).getTime() - nowMs;
+      const bDiff = new Date(b.start).getTime() - nowMs;
+      const aFuture = aDiff >= -3600_000;
+      const bFuture = bDiff >= -3600_000;
+      if (aFuture !== bFuture) return aFuture ? -1 : 1;
+      return aFuture
+        ? new Date(a.start).getTime() - new Date(b.start).getTime()
+        : new Date(b.start).getTime() - new Date(a.start).getTime();
+    });
+    return sorted.slice(0, 4).map((ev) => ({
+      ...ev,
+      meetCode: ev.meetLink ? normalizeMeetingCode(ev.meetLink) : generateDeterministicMeetCode(ev.id || ev.title),
+    }));
+  }, [upcomingMeetings, data?.events, currentTime]);
 
   const enqueueWaitingPeer = (peerId: string, displayName?: string) => {
     const requestedAt = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
@@ -2371,12 +2392,12 @@ export default function MeetApp({
                 )}
               </div>
 
-              {upcomingMeetings.length === 0 ? (
+              {scheduledDisplayMeetings.length === 0 ? (
                 <div className="flex-1 py-10 text-center flex flex-col items-center justify-center space-y-3">
                   <div className="w-12 h-12 rounded-full bg-[#1A73E8]/10 text-[#1A73E8] flex items-center justify-center">
                     <Calendar size={22} />
                   </div>
-                  <p className="text-sm font-medium">Nenhuma reunião com Google Meet pendente</p>
+                  <p className="text-sm font-medium">Nenhuma reunião agendada</p>
                   <button
                     type="button"
                     onClick={() => setShowScheduleModal(true)}
@@ -2387,7 +2408,7 @@ export default function MeetApp({
                 </div>
               ) : (
                 <div className="space-y-3 max-h-[360px] overflow-y-auto pr-1">
-                  {upcomingMeetings.slice(0, 5).map((ev) => {
+                  {scheduledDisplayMeetings.slice(0, 5).map((ev) => {
                     const startDate = new Date(ev.start);
                     const timeLabel = startDate.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
                     const dayLabel = startDate.toLocaleDateString('pt-BR', { day: '2-digit', month: 'short' });

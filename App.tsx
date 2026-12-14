@@ -1098,7 +1098,7 @@ export default function App() {
     { id: 'slide', label: "Slides", icon: <GoogleIcons.Slides className="w-6 h-6 glass-icon-svg" />, color: '#FBBC04' },
     { id: 'forms', label: "Forms", icon: <GoogleIcons.Forms className="w-6 h-6 glass-icon-svg" />, color: '#7248B9' },
     { id: 'unified', label: "Central", icon: <GoogleIcons.UnifiedHub className="w-6 h-6 glass-icon-svg" />, color: '#1A73E8' },
-    { id: 'search', label: "Pesquisar", icon: <GeminiLogo className="w-6 h-6 glass-icon-svg" />, color: '#4285F4' },
+    { id: 'search', label: "Pesquisar", icon: <GoogleIcons.Search className="w-6 h-6 glass-icon-svg" />, color: '#4285F4' },
     { id: 'security', label: "Segurança", icon: <GoogleIcons.Security className="w-6 h-6 glass-icon-svg" />, color: '#34A853' },
     { id: 'permissions', label: "Permissões", icon: <GoogleIcons.Contacts className="w-6 h-6 glass-icon-svg" />, color: '#1A73E8' },
     { id: 'settings', label: "Configurações", icon: <GoogleIcons.Settings className="w-6 h-6 glass-icon-svg" />, color: '#5F6368' },
@@ -1573,7 +1573,7 @@ export default function App() {
             <div className="flex flex-col justify-center animate-in fade-in duration-300 relative z-10 min-w-0">
                 <h1
                   className={`text-2xl sm:text-3xl md:text-[34px] font-semibold tracking-[-0.03em] leading-tight truncate ${
-                    showAurora || darkMode
+                    darkMode
                       ? 'text-white drop-shadow-[0_2px_12px_rgba(15,23,42,0.38)]'
                       : 'text-[#1F1F1F]'
                   }`}
@@ -1893,10 +1893,11 @@ export default function App() {
                 const activeEventHour = activeEventObj ? new Date(activeEventObj.start).getHours() : todayDate.getHours();
                 const highlightedHour = selectedAgendaHour !== null ? selectedAgendaHour : activeEventHour;
 
-                // Build 24-hour slots in 24h format (starting at 07:00..23:00 then 00:00..06:00 so active hours are immediately visible)
-                const hours24Slots = Array.from({ length: 24 }, (_, idx) => {
-                    const hour = (idx + 7) % 24;
-                    const label24 = `${String(hour).padStart(2, '0')}:00`;
+                // Build fitted 7-hour window around highlightedHour to avoid horizontal DOM overflow
+                const startWindowHour = ((highlightedHour - 3) % 24 + 24) % 24;
+                const hoursVisibleSlots = Array.from({ length: 7 }, (_, idx) => {
+                    const hour = (startWindowHour + idx) % 24;
+                    const label24 = `${String(hour).padStart(2, '0')}h`;
                     const matchingEvent = timelineEvents.find((ev: CalendarEvent) => new Date(ev.start).getHours() === hour);
                     return {
                         hour,
@@ -1908,10 +1909,13 @@ export default function App() {
                 });
 
                 const isSelectedToday = selectedAgendaDate.toDateString() === todayDate.toDateString();
+                const isShowingUpcomingFallback = isSelectedToday && eventsForSelectedDay.length === 0 && sortedEvents.length > 0;
                 const agendaHeading = isSelectedToday
                     ? 'Hoje'
                     : new Intl.DateTimeFormat('pt-BR', { weekday: 'long' }).format(selectedAgendaDate).replace(/^\w/, c => c.toUpperCase());
-                const agendaDateSubtitle = new Intl.DateTimeFormat('pt-BR', { day: 'numeric', month: 'short', year: 'numeric' }).format(selectedAgendaDate);
+                const agendaDateSubtitle = isShowingUpcomingFallback
+                    ? 'Próximos compromissos'
+                    : new Intl.DateTimeFormat('pt-BR', { day: 'numeric', month: 'short', year: 'numeric' }).format(selectedAgendaDate);
 
                 const allEmails = deduplicateAndGroupEmailsByThread(data.emails || []).filter(
                     (e: EmailItem) => emailBelongsToFolder(e, 'inbox') && !e.isMuted,
@@ -1935,28 +1939,37 @@ export default function App() {
                     (ev: CalendarEvent) => new Date(ev.start).toDateString() === todayDate.toDateString(),
                 );
                 const todayEventsCount = todayEvents.length;
+                const upcomingFallbackEvent =
+                    sortedEvents.find((ev: CalendarEvent) => new Date(ev.end).getTime() >= nowMs) || sortedEvents[0] || null;
                 const nextUpcomingEvent =
-                    todayEvents.find((ev: CalendarEvent) => new Date(ev.end).getTime() >= nowMs) || todayEvents[0] || null;
+                    todayEvents.find((ev: CalendarEvent) => new Date(ev.end).getTime() >= nowMs) ||
+                    todayEvents[0] ||
+                    upcomingFallbackEvent;
 
+                const accountIdToEmail = new Map<string, string>();
                 const mailAccountCounts = new Map<string, { email: string; color: string; unread: number }>();
                 for (const acc of connectedAccounts) {
-                    const key = normalizeAccountId(acc.id || acc.email);
-                    mailAccountCounts.set(key, {
+                    const emailKey = normalizeAccountId(acc.email || acc.id);
+                    const idKey = normalizeAccountId(acc.id || acc.email);
+                    if (idKey) accountIdToEmail.set(idKey, emailKey);
+                    if (!emailKey) continue;
+                    mailAccountCounts.set(emailKey, {
                         email: acc.email,
                         color: acc.color || pickAccountColor(acc.email, connectedAccounts),
                         unread: 0,
                     });
                 }
                 for (const em of allEmails) {
-                    const key = normalizeAccountId(em.accountId || em.accountEmail || '');
-                    if (!key) continue;
-                    const prev = mailAccountCounts.get(key) || {
-                        email: em.accountEmail || key,
-                        color: pickAccountColor(em.accountEmail || key, connectedAccounts),
+                    const rawKey = normalizeAccountId(em.accountEmail || em.accountId || '');
+                    const emailKey = accountIdToEmail.get(rawKey) || rawKey;
+                    if (!emailKey) continue;
+                    const prev = mailAccountCounts.get(emailKey) || {
+                        email: em.accountEmail || emailKey,
+                        color: pickAccountColor(em.accountEmail || emailKey, connectedAccounts),
                         unread: 0,
                     };
                     if (!em.read) prev.unread += 1;
-                    mailAccountCounts.set(key, prev);
+                    mailAccountCounts.set(emailKey, prev);
                 }
                 const kpiMailAccounts = Array.from(mailAccountCounts.values()).slice(0, 3);
 
@@ -2288,39 +2301,67 @@ export default function App() {
                                             </div>
                                         )}
 
-                                        {/* Interactive 24h Format Hours Strip (00:00 .. 23:00) */}
-                                        <div className={`flex items-center gap-1 py-1.5 my-1.5 border-b ${cardHeaderBorder} shrink-0 overflow-x-auto custom-scrollbar`}>
-                                            {hours24Slots.map((hs) => (
-                                                <button
-                                                    key={hs.hour}
-                                                    type="button"
-                                                    onClick={() => {
-                                                        playAgendaSound('tick');
-                                                        setSelectedAgendaHour(hs.hour);
-                                                        if (hs.matchingEventId) {
-                                                            setSelectedEventId(hs.matchingEventId);
-                                                        }
-                                                    }}
-                                                    className={`group min-h-[28px] flex flex-col items-center justify-center px-2 py-1 rounded-xl shrink-0 transition-all duration-200 ${
-                                                        hs.isSelected
-                                                            ? (darkMode ? 'bg-blue-500/15' : 'bg-blue-500/10')
-                                                            : (darkMode ? 'hover:bg-white/[0.05]' : 'hover:bg-black/[0.04]')
-                                                    }`}
-                                                >
-                                                    <span className={`text-[11px] font-bold tracking-tight tabular-nums transition-colors ${
-                                                        hs.isSelected ? 'text-[#3B82F6]' : hs.hasEvents ? textColor : subTextColor
-                                                    }`}>
-                                                        {hs.label24}
-                                                    </span>
-                                                    <span className={`w-1 h-1 rounded-full mt-1 transition-all duration-300 ${
-                                                        hs.isSelected
-                                                            ? 'bg-[#3B82F6] scale-125 shadow-[0_0_6px_#3B82F6]'
-                                                            : hs.hasEvents
-                                                                ? 'bg-[#3B82F6]/70'
-                                                                : 'bg-transparent'
-                                                    }`} />
-                                                </button>
-                                            ))}
+                                        {/* Interactive Fitted Hours Strip (zero horizontal overflow) */}
+                                        <div className={`flex items-center justify-between gap-1 py-1.5 my-1.5 border-b ${cardHeaderBorder} shrink-0 overflow-hidden`}>
+                                            <button
+                                                type="button"
+                                                aria-label="Horas anteriores"
+                                                onClick={() => {
+                                                    playAgendaSound('tick');
+                                                    setSelectedAgendaHour(((highlightedHour - 4) % 24 + 24) % 24);
+                                                }}
+                                                className={`w-6 h-6 rounded-full flex items-center justify-center shrink-0 transition-colors ${
+                                                    darkMode ? 'hover:bg-white/10 text-white/65' : 'hover:bg-black/5 text-gray-500'
+                                                }`}
+                                            >
+                                                <ChevronLeft size={13} />
+                                            </button>
+                                            <div className="flex items-center justify-between gap-0.5 flex-1 min-w-0">
+                                                {hoursVisibleSlots.map((hs) => (
+                                                    <button
+                                                        key={hs.hour}
+                                                        type="button"
+                                                        onClick={() => {
+                                                            playAgendaSound('tick');
+                                                            setSelectedAgendaHour(hs.hour);
+                                                            if (hs.matchingEventId) {
+                                                                setSelectedEventId(hs.matchingEventId);
+                                                            }
+                                                        }}
+                                                        className={`group min-h-[28px] flex-1 min-w-0 flex flex-col items-center justify-center px-1 py-1 rounded-xl transition-all duration-200 ${
+                                                            hs.isSelected
+                                                                ? (darkMode ? 'bg-blue-500/15' : 'bg-blue-500/10')
+                                                                : (darkMode ? 'hover:bg-white/[0.05]' : 'hover:bg-black/[0.04]')
+                                                        }`}
+                                                    >
+                                                        <span className={`text-[11px] font-bold tracking-tight tabular-nums transition-colors ${
+                                                            hs.isSelected ? 'text-[#3B82F6]' : hs.hasEvents ? textColor : subTextColor
+                                                        }`}>
+                                                            {hs.label24}
+                                                        </span>
+                                                        <span className={`w-1 h-1 rounded-full mt-1 transition-all duration-300 ${
+                                                            hs.isSelected
+                                                                ? 'bg-[#3B82F6] scale-125 shadow-[0_0_6px_#3B82F6]'
+                                                                : hs.hasEvents
+                                                                    ? 'bg-[#3B82F6]/70'
+                                                                    : 'bg-transparent'
+                                                        }`} />
+                                                    </button>
+                                                ))}
+                                            </div>
+                                            <button
+                                                type="button"
+                                                aria-label="Próximas horas"
+                                                onClick={() => {
+                                                    playAgendaSound('tick');
+                                                    setSelectedAgendaHour((highlightedHour + 4) % 24);
+                                                }}
+                                                className={`w-6 h-6 rounded-full flex items-center justify-center shrink-0 transition-colors ${
+                                                    darkMode ? 'hover:bg-white/10 text-white/65' : 'hover:bg-black/5 text-gray-500'
+                                                }`}
+                                            >
+                                                <ChevronRight size={13} />
+                                            </button>
                                         </div>
                                     </div>
 
@@ -2646,19 +2687,19 @@ export default function App() {
                                         </div>
                                         <span className={`text-sm font-semibold ${textColor}`}>Atividades</span>
                                     </div>
-                                    <div className="relative w-9 h-9 flex items-center justify-center shrink-0">
-                                        <svg className="w-9 h-9 -rotate-90" viewBox="0 0 38 38">
+                                    <div className="relative w-10 h-10 flex items-center justify-center shrink-0">
+                                        <svg className="w-10 h-10 -rotate-90" viewBox="0 0 40 40">
                                             <circle
-                                                cx="19"
-                                                cy="19"
+                                                cx="20"
+                                                cy="20"
                                                 r={ringRadius}
                                                 fill="none"
                                                 strokeWidth="3"
                                                 className={darkMode ? 'stroke-white/10' : 'stroke-black/10'}
                                             />
                                             <circle
-                                                cx="19"
-                                                cy="19"
+                                                cx="20"
+                                                cy="20"
                                                 r={ringRadius}
                                                 fill="none"
                                                 strokeWidth="3"
@@ -2668,7 +2709,7 @@ export default function App() {
                                                 className="stroke-[#1A73E8] transition-all duration-500"
                                             />
                                         </svg>
-                                        <span className={`absolute text-[9px] font-bold tabular-nums ${textColor}`}>{completionPct}%</span>
+                                        <span className={`absolute text-[9px] font-bold tabular-nums leading-none ${textColor}`}>{completionPct}%</span>
                                     </div>
                                 </div>
 
@@ -2808,11 +2849,11 @@ export default function App() {
                                         <span className={`text-sm font-semibold ${textColor}`}>Seu dia</span>
                                     </div>
                                     <span
-                                        className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold tabular-nums ${
+                                        className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold tabular-nums whitespace-nowrap shrink-0 ${
                                             darkMode ? 'bg-white/10 text-white/85' : 'bg-black/[0.05] text-gray-700'
                                         }`}
                                     >
-                                        {todayEventsCount} {todayEventsCount === 1 ? 'compromisso' : 'compromissos'}
+                                        {todayEventsCount > 0 ? `${todayEventsCount} hoje` : 'Próximo'}
                                     </span>
                                 </div>
 
@@ -2821,7 +2862,9 @@ export default function App() {
                                         <span className={`text-3xl font-bold tracking-tight tabular-nums ${textColor}`}>
                                             {todayEventsCount}
                                         </span>
-                                        <span className={`text-xs font-medium ${subTextColor}`}>hoje</span>
+                                        <span className={`text-xs font-medium ${subTextColor}`}>
+                                            {todayEventsCount === 1 ? 'compromisso hoje' : 'compromissos hoje'}
+                                        </span>
                                     </div>
                                     {nextUpcomingEvent ? (
                                         <div className="flex items-center gap-1.5 mt-1.5 min-w-0">
@@ -2830,7 +2873,9 @@ export default function App() {
                                                 style={{ backgroundColor: nextMeetingColor }}
                                             />
                                             <span className={`text-xs font-semibold tabular-nums shrink-0 ${textColor}`}>
-                                                {nextMeetingTime}
+                                                {todayEventsCount === 0
+                                                    ? `${new Date(nextUpcomingEvent.start).toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' })} ${nextMeetingTime}`
+                                                    : nextMeetingTime}
                                             </span>
                                             <span className={`text-xs truncate ${subTextColor}`}>{nextUpcomingEvent.title}</span>
                                             {nextUpcomingEvent.meetLink && (
@@ -2840,7 +2885,7 @@ export default function App() {
                                             )}
                                         </div>
                                     ) : (
-                                        <p className={`text-xs mt-1 ${subTextColor}`}>Agenda livre pelo resto do dia</p>
+                                        <p className={`text-xs mt-1 ${subTextColor}`}>Agenda livre nos próximos dias</p>
                                     )}
                                 </div>
                             </button>

@@ -1030,7 +1030,7 @@ export default function KeepApp({
                 type="button"
                 aria-label="Visualização em Grade"
                 onClick={() => setViewMode('grid')}
-                className={`px-2.5 sm:px-3 py-1 rounded-full text-xs font-semibold flex items-center gap-1 transition-all ${
+                className={`px-2.5 sm:px-3 min-h-[26px] py-1 rounded-full text-xs font-semibold flex items-center gap-1 transition-all ${
                   viewMode === 'grid'
                     ? isDarkMode
                       ? 'bg-white/15 text-white shadow-xs'
@@ -1045,7 +1045,7 @@ export default function KeepApp({
                 type="button"
                 aria-label="Visualização em Lista"
                 onClick={() => setViewMode('list')}
-                className={`px-2.5 sm:px-3 py-1 rounded-full text-xs font-semibold flex items-center gap-1 transition-all ${
+                className={`px-2.5 sm:px-3 min-h-[26px] py-1 rounded-full text-xs font-semibold flex items-center gap-1 transition-all ${
                   viewMode === 'list'
                     ? isDarkMode
                       ? 'bg-white/15 text-white shadow-xs'
@@ -1060,7 +1060,7 @@ export default function KeepApp({
                 type="button"
                 aria-label="Visualização Canvas"
                 onClick={() => setViewMode('canvas')}
-                className={`px-2.5 sm:px-3 py-1 rounded-full text-xs font-semibold flex items-center gap-1 transition-all ${
+                className={`px-2.5 sm:px-3 min-h-[26px] py-1 rounded-full text-xs font-semibold flex items-center gap-1 transition-all ${
                   viewMode === 'canvas'
                     ? 'bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30'
                     : 'opacity-60 hover:opacity-100'
@@ -1190,7 +1190,7 @@ export default function KeepApp({
                 <button
                   type="button"
                   onClick={() => setIsCreatingLabel(!isCreatingLabel)}
-                  className="text-[10px] text-amber-600 dark:text-amber-400 font-semibold hover:underline"
+                  className="min-h-[26px] px-2 rounded-full text-[11px] text-amber-600 dark:text-amber-400 font-semibold hover:bg-amber-500/10"
                 >
                   + Novo
                 </button>
@@ -1342,7 +1342,7 @@ export default function KeepApp({
                     <button
                       type="button"
                       onClick={() => setIsQuickCaptureExpanded(true)}
-                      className="flex-1 text-left text-xs font-semibold opacity-70 hover:opacity-100"
+                      className="flex-1 min-h-[28px] text-left text-xs font-semibold opacity-70 hover:opacity-100"
                     >
                       Criar uma nota...
                     </button>
@@ -1529,16 +1529,16 @@ export default function KeepApp({
                     {/* Bottom Toolbar of Quick Capture */}
                     <div className="flex items-center justify-between pt-2 border-t border-black/10 dark:border-white/10 flex-wrap gap-2 relative">
                       <div className="flex items-center gap-1.5 flex-wrap">
-                        {/* Quick Colors */}
-                        <div className="flex items-center gap-1 mr-1">
-                          {KEEP_COLORS.slice(0, 8).map((c) => (
+                        {/* Quick Colors (full unified palette) */}
+                        <div className="flex items-center gap-1 mr-1 flex-wrap">
+                          {KEEP_COLORS.map((c) => (
                             <button
                               type="button"
                               key={c.id}
                               aria-label={`Cor ${c.label}`}
                               onClick={() => setQuickColor(c.id)}
                               title={c.label}
-                              className={`w-4 h-4 rounded-full border ${
+                              className={`w-5 h-5 rounded-full border ${
                                 isDarkMode ? c.darkBg : c.lightBg
                               } ${quickColor === c.id ? 'ring-2 ring-blue-500 scale-110' : ''}`}
                             />
@@ -2188,7 +2188,7 @@ export default function KeepApp({
                         onClick={() =>
                           setFormChecklist((prev) => prev.filter((c) => c.id !== item.id))
                         }
-                        className="p-1 opacity-50 hover:opacity-100"
+                        className="w-6 h-6 rounded-full flex items-center justify-center opacity-60 hover:opacity-100 hover:bg-black/5 dark:hover:bg-white/10"
                       >
                         <X size={13} />
                       </button>
@@ -2234,21 +2234,55 @@ export default function KeepApp({
               </div>
             </div>
 
-            <div className="flex items-center justify-end gap-2 mt-5">
-              <button
-                type="button"
-                onClick={() => setIsModalOpen(false)}
-                className="px-4 py-2 rounded-full text-xs font-semibold opacity-70 hover:opacity-100"
-              >
-                Cancelar
-              </button>
-              <button
-                type="button"
-                onClick={handleSaveNoteModal}
-                className="px-5 py-2 rounded-full text-xs font-bold bg-[#22C55E] text-white hover:bg-emerald-600"
-              >
-                Salvar
-              </button>
+            <div className="flex items-center justify-between gap-2 mt-5">
+              {editingNote ? (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    aria-label={editingNote.archived ? 'Desarquivar nota' : 'Arquivar nota'}
+                    onClick={() => {
+                      handleNoteAction(editingNote.id, editingNote.archived ? 'unarchive' : 'archive');
+                      setIsModalOpen(false);
+                    }}
+                    className={`px-3 py-1.5 rounded-full text-xs font-medium inline-flex items-center gap-1.5 ${
+                      isDarkMode ? 'bg-white/10 hover:bg-white/15 text-white' : 'bg-zinc-100 hover:bg-zinc-200 text-zinc-700'
+                    }`}
+                  >
+                    <Archive size={13} />
+                    <span>{editingNote.archived ? 'Desarquivar' : 'Arquivar'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Mover nota para a lixeira"
+                    onClick={() => {
+                      handleNoteAction(editingNote.id, 'trash');
+                      setIsModalOpen(false);
+                    }}
+                    className="px-3 py-1.5 rounded-full text-xs font-medium inline-flex items-center gap-1.5 bg-rose-500/15 hover:bg-rose-500/25 text-rose-600 dark:text-rose-400"
+                  >
+                    <Trash2 size={13} />
+                    <span>Excluir</span>
+                  </button>
+                </div>
+              ) : (
+                <span />
+              )}
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setIsModalOpen(false)}
+                  className="px-4 py-2 rounded-full text-xs font-semibold opacity-70 hover:opacity-100"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSaveNoteModal}
+                  className="px-5 py-2 rounded-full text-xs font-bold bg-[#22C55E] text-white hover:bg-emerald-600"
+                >
+                  Salvar
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -2742,11 +2776,12 @@ export default function KeepApp({
                 {/* 6. Archive / Unarchive */}
                 <button
                   type="button"
+                  aria-label={note.archived ? 'Desarquivar nota' : 'Arquivar nota'}
                   onClick={(e) => {
                     e.stopPropagation();
                     handleNoteAction(note.id, note.archived ? 'unarchive' : 'archive');
                   }}
-                  className="p-1.5 rounded-full hover:bg-black/10 dark:hover:bg-white/10"
+                  className="w-6 h-6 rounded-full flex items-center justify-center hover:bg-black/10 dark:hover:bg-white/10"
                   title={note.archived ? 'Desarquivar' : 'Arquivar nota'}
                 >
                   <Archive size={13} />

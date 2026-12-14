@@ -932,7 +932,7 @@ export default function SecurityApp({
                   <button
                     type="button"
                     onClick={handleRevokeAllOtherSessions}
-                    className="text-xs text-red-600 dark:text-red-400 hover:underline whitespace-nowrap"
+                    className="min-h-[26px] inline-flex items-center px-2 rounded-full text-xs text-red-600 dark:text-red-400 hover:bg-red-500/10 whitespace-nowrap"
                   >
                     Encerrar outras sessões
                   </button>
@@ -1004,7 +1004,7 @@ export default function SecurityApp({
                   href="https://myaccount.google.com/permissions"
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="text-xs text-[#1A73E8] hover:underline font-medium inline-flex items-center gap-1"
+                  className="min-h-[26px] px-2 rounded-full text-xs text-[#1A73E8] hover:bg-[#1A73E8]/10 font-medium inline-flex items-center gap-1"
                 >
                   Gerenciar na Conta Google <ExternalLink size={12} />
                 </a>
@@ -1144,7 +1144,7 @@ export default function SecurityApp({
                       key={tab.id}
                       type="button"
                       onClick={() => setLogStatusFilter(tab.id)}
-                      className={`px-2.5 py-1 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 tabular-nums transition-colors ${
+                      className={`px-3 min-h-[26px] py-1 rounded-full text-xs font-medium whitespace-nowrap shrink-0 tabular-nums transition-colors ${
                         logStatusFilter === tab.id
                           ? isDarkMode
                             ? 'bg-[#8AB4F8]/20 text-[#8AB4F8]'

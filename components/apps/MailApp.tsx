@@ -2633,7 +2633,18 @@ export default function MailApp({
                   : 'w-9 justify-center bg-gray-100 hover:bg-gray-200 border-gray-200/80 text-gray-700 cursor-pointer'
               }`}
             >
-              <Search size={15} className="shrink-0 opacity-75" />
+              <button
+                type="button"
+                aria-label="Buscar e-mails"
+                onClick={() => {
+                  setShowHeaderSearch(true);
+                  const inp = headerSearchRef.current?.querySelector<HTMLInputElement>('input[data-mail-search="true"]');
+                  setTimeout(() => inp?.focus(), 40);
+                }}
+                className="w-7 h-7 rounded-full flex items-center justify-center shrink-0 opacity-75 hover:opacity-100 cursor-pointer"
+              >
+                <Search size={15} />
+              </button>
               <input
                 type="text"
                 data-mail-search="true"
@@ -2689,19 +2700,21 @@ export default function MailApp({
 
             {showFilterPanel && (
               <div
+                data-testid="mail-filter-panel"
                 className={`absolute right-0 top-full mt-2 w-80 sm:w-96 p-3.5 rounded-2xl border shadow-2xl z-50 space-y-2.5 ${
                   isDarkMode ? 'bg-[#262729] border-white/15 text-white' : 'bg-white border-gray-200 text-gray-900'
                 }`}
               >
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-semibold opacity-80">Filtros avançados e regras</span>
-                  <button type="button" onClick={() => setShowFilterPanel(false)} aria-label="Fechar filtros">
+                  <button type="button" onClick={() => setShowFilterPanel(false)} aria-label="Fechar filtros" className="w-6 h-6 rounded-full flex items-center justify-center">
                     <X size={14} />
                   </button>
                 </div>
                 <div className="grid grid-cols-2 gap-2">
                   <input
                     type="text"
+                    aria-label="Filtrar por remetente (De)"
                     placeholder="De (Remetente)"
                     value={filterCriteria.from || ''}
                     onChange={(e) => setFilterCriteria({ ...filterCriteria, from: e.target.value })}
@@ -2711,6 +2724,7 @@ export default function MailApp({
                   />
                   <input
                     type="text"
+                    aria-label="Filtrar por destinatário (Para)"
                     placeholder="Para (Destinatário)"
                     value={filterCriteria.to || ''}
                     onChange={(e) => setFilterCriteria({ ...filterCriteria, to: e.target.value })}
@@ -2720,6 +2734,7 @@ export default function MailApp({
                   />
                   <input
                     type="text"
+                    aria-label="Filtrar por assunto"
                     placeholder="Assunto contém"
                     value={filterCriteria.subject || ''}
                     onChange={(e) => setFilterCriteria({ ...filterCriteria, subject: e.target.value })}
@@ -3450,7 +3465,16 @@ export default function MailApp({
                   String(activeEmailId) === String(email.id) ||
                   (Boolean(email.threadId) && String(activeEmailId) === String(email.threadId));
                 const visibleBadges = filterVisibleEmailLabels(email.labels, customLabels);
-                const accountBadge = resolveAccountBadge(email);
+                const resolvedAccountBadge = resolveAccountBadge(email);
+                const accountBadge =
+                  resolvedAccountBadge ||
+                  (email.accountEmail
+                    ? {
+                        fullEmail: email.accountEmail,
+                        shortLabel: formatShortAccountTag(email.accountEmail),
+                        color: pickAccountColor(email.accountEmail, accounts),
+                      }
+                    : null);
                 return (
                   <div
                     key={rowKey}
@@ -3470,20 +3494,24 @@ export default function MailApp({
                     }`}
                   >
                     {/* Left controls: Checkbox + Star + Important */}
-                    <div className="flex flex-col items-center gap-1.5 pt-0.5 shrink-0">
+                    <div className="flex flex-col items-center gap-0.5 pt-0.5 shrink-0">
                       <button
                         type="button"
                         aria-label={`Selecionar ${email.subject}`}
                         onClick={(e) => handleEmailSelection(e, String(email.id))}
-                        className={`w-4 h-4 rounded border flex items-center justify-center transition-colors ${
-                          isSelected
-                            ? 'bg-blue-500 border-blue-500 text-white'
-                            : isDarkMode
-                            ? 'border-white/25 hover:border-white/60'
-                            : 'border-gray-300 hover:border-gray-500'
-                        }`}
+                        className="w-6 h-6 rounded-full flex items-center justify-center transition-colors hover:bg-black/5 dark:hover:bg-white/10"
                       >
-                        {isSelected && <Check size={11} strokeWidth={3} />}
+                        <span
+                          className={`w-4 h-4 rounded border flex items-center justify-center transition-colors ${
+                            isSelected
+                              ? 'bg-blue-500 border-blue-500 text-white'
+                              : isDarkMode
+                              ? 'border-white/30 hover:border-white/65'
+                              : 'border-gray-300 hover:border-gray-500'
+                          }`}
+                        >
+                          {isSelected && <Check size={11} strokeWidth={3} />}
+                        </span>
                       </button>
 
                       <button
@@ -3493,7 +3521,7 @@ export default function MailApp({
                           e.stopPropagation();
                           handleSingleEmailAction(String(email.id), email.isStarred ? 'unstar' : 'star');
                         }}
-                        className={`transition-transform hover:scale-110 ${
+                        className={`w-6 h-6 rounded-full flex items-center justify-center transition-transform hover:scale-110 ${
                           email.isStarred
                             ? 'text-amber-400'
                             : isDarkMode
@@ -5705,26 +5733,60 @@ export default function MailApp({
                       );
                     })}
                   </div>
-                ) : (
+                ) : mailboxAccountPills.items.length > 0 ? null : (
                   <p className="text-[11px] opacity-65">Nenhuma conta Google conectada no momento.</p>
                 )}
               </div>
 
               <div className="space-y-4">
-                <div className={`p-4 rounded-2xl border space-y-2 ${isDarkMode ? 'border-white/10 bg-white/[0.02]' : 'border-gray-200 bg-gray-50'}`}>
-                  <label className="text-xs font-bold block">Período de cancelamento de envio (Desfazer envio)</label>
-                  <select
-                    value={mailSettings.undoSendSeconds}
-                    onChange={(e) => setMailSettings({ ...mailSettings, undoSendSeconds: Number(e.target.value) })}
-                    className={`rounded-xl px-3 py-1.5 text-xs border outline-none ${
-                      isDarkMode ? 'bg-black/30 border-white/15 text-white' : 'bg-white border-gray-300 text-gray-800'
-                    }`}
-                  >
-                    <option value={5}>5 segundos</option>
-                    <option value={8}>8 segundos (Recomendado)</option>
-                    <option value={20}>20 segundos</option>
-                    <option value={30}>30 segundos</option>
-                  </select>
+                <div className={`p-4 rounded-2xl border space-y-2.5 ${isDarkMode ? 'border-white/10 bg-white/[0.02]' : 'border-gray-200 bg-gray-50'}`}>
+                  <span className="text-xs font-bold block">Densidade da lista</span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {(
+                      [
+                        { id: 'compact', label: 'Compacta' },
+                        { id: 'default', label: 'Padrão' },
+                        { id: 'comfortable', label: 'Confortável' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setMailSettings({ ...mailSettings, density: opt.id })}
+                        className={`px-3 py-1.5 rounded-full text-xs font-medium border transition-colors ${
+                          mailSettings.density === opt.id
+                            ? 'bg-blue-600 border-blue-600 text-white'
+                            : isDarkMode
+                            ? 'border-white/15 bg-black/25 text-white/80 hover:bg-white/10'
+                            : 'border-gray-200 bg-white text-gray-700 hover:bg-gray-100'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className={`p-4 rounded-2xl border space-y-2.5 ${isDarkMode ? 'border-white/10 bg-white/[0.02]' : 'border-gray-200 bg-gray-50'}`}>
+                  <span className="text-xs font-bold block">Período para desfazer envio</span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {[5, 8, 20, 30].map((sec) => (
+                      <button
+                        key={sec}
+                        type="button"
+                        onClick={() => setMailSettings({ ...mailSettings, undoSendSeconds: sec })}
+                        className={`px-3 py-1.5 rounded-full text-xs font-medium border transition-colors ${
+                          mailSettings.undoSendSeconds === sec
+                            ? 'bg-blue-600 border-blue-600 text-white'
+                            : isDarkMode
+                            ? 'border-white/15 bg-black/25 text-white/80 hover:bg-white/10'
+                            : 'border-gray-200 bg-white text-gray-700 hover:bg-gray-100'
+                        }`}
+                      >
+                        {sec}s
+                      </button>
+                    ))}
+                  </div>
                 </div>
 
                 <div className={`p-4 rounded-2xl border space-y-2 ${isDarkMode ? 'border-white/10 bg-white/[0.02]' : 'border-gray-200 bg-gray-50'}`}>

@@ -476,8 +476,8 @@ export default function FormsApp({
                   )}
                 </div>
                 <div className={`flex items-center justify-between gap-2 mt-1.5 text-[11px] tabular-nums ${mutedText}`}>
-                  <span>{item.questions.length} perguntas</span>
-                  <span>{item.responses.length} respostas</span>
+                  <span>{item.questions.length} {item.questions.length === 1 ? 'pergunta' : 'perguntas'}</span>
+                  <span>{item.responses.length} {item.responses.length === 1 ? 'resposta' : 'respostas'}</span>
                 </div>
                 {item.accountEmail && (
                   <span

@@ -10,7 +10,13 @@ const LOADER_APPS = [
   'Gmail',
 ];
 
-export default function GoogleLoader({ darkMode = false }: { darkMode?: boolean }) {
+export default function GoogleLoader({
+  darkMode = false,
+  targetLabel,
+}: {
+  darkMode?: boolean;
+  targetLabel?: string;
+}) {
   return (
     <div
       role="status"
@@ -114,20 +120,26 @@ export default function GoogleLoader({ darkMode = false }: { darkMode?: boolean 
       {/* Clean Quiet Status Ticker (theme-safe CSS mask, zero hardcoded dark overlays) */}
       <div className="mt-4 flex items-center justify-center gap-1.5 text-[13px] font-medium tracking-[-0.01em]">
         <span className={darkMode ? 'text-white/50' : 'text-[#6E6E73]'}>Preparando</span>
-        <div className="h-5 overflow-hidden apple-loader-words">
-          <div className="flex flex-col">
-            {LOADER_APPS.map((label, idx) => (
-              <span
-                key={`${label}-${idx}`}
-                className={`h-5 leading-5 font-semibold apple-loader-word ${
-                  darkMode ? 'text-white/90' : 'text-[#1D1D1F]'
-                }`}
-              >
-                {label}
-              </span>
-            ))}
+        {targetLabel ? (
+          <span className={`h-5 leading-5 font-semibold ${darkMode ? 'text-white/90' : 'text-[#1D1D1F]'}`}>
+            {targetLabel}
+          </span>
+        ) : (
+          <div className="h-5 overflow-hidden apple-loader-words">
+            <div className="flex flex-col">
+              {LOADER_APPS.map((label, idx) => (
+                <span
+                  key={`${label}-${idx}`}
+                  className={`h-5 leading-5 font-semibold apple-loader-word ${
+                    darkMode ? 'text-white/90' : 'text-[#1D1D1F]'
+                  }`}
+                >
+                  {label}
+                </span>
+              ))}
+            </div>
           </div>
-        </div>
+        )}
       </div>
     </div>
   );

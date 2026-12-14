@@ -4703,6 +4703,64 @@ export async function sendChatMessageRemote(
   );
 }
 
+export async function createChatSpaceRemote(
+  accessToken: string,
+  input: { displayName: string; spaceType: 'SPACE' | 'DIRECT_MESSAGE' },
+): Promise<RemoteChatSpace> {
+  const payload =
+    input.spaceType === 'DIRECT_MESSAGE'
+      ? { spaceType: 'DIRECT_MESSAGE' }
+      : { spaceType: 'SPACE', displayName: input.displayName.trim() };
+  return googleChatFetch<RemoteChatSpace>(accessToken, 'https://chat.googleapis.com/v1/spaces', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateChatMessageRemote(
+  accessToken: string,
+  messageName: string,
+  text: string,
+): Promise<RemoteChatMessage> {
+  const cleanName = messageName.replace(/^\/+/, '');
+  return googleChatFetch<RemoteChatMessage>(
+    accessToken,
+    `https://chat.googleapis.com/v1/${cleanName}?updateMask=text`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify({ text: text.trim() }),
+    },
+  );
+}
+
+export async function deleteChatMessageRemote(
+  accessToken: string,
+  messageName: string,
+): Promise<void> {
+  const cleanName = messageName.replace(/^\/+/, '');
+  await googleChatFetch<Record<string, never>>(
+    accessToken,
+    `https://chat.googleapis.com/v1/${cleanName}`,
+    { method: 'DELETE' },
+  );
+}
+
+export async function createChatReactionRemote(
+  accessToken: string,
+  messageName: string,
+  unicodeEmoji: string,
+): Promise<void> {
+  const cleanName = messageName.replace(/^\/+/, '');
+  await googleChatFetch<Record<string, unknown>>(
+    accessToken,
+    `https://chat.googleapis.com/v1/${cleanName}/reactions`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ emoji: { unicode: unicodeEmoji } }),
+    },
+  );
+}
+
 // ============================================================================
 // GOOGLE FORMS API v1
 // ============================================================================
