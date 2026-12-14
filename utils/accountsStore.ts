@@ -92,14 +92,18 @@ const PROVIDER_LABELS: Record<string, string> = {
   local: 'Local',
 };
 
-const ACCOUNT_PALETTE = [
+export const ACCOUNT_COLOR_PALETTE = [
   '#2563EB', // blue
-  '#059669', // emerald
   '#7C3AED', // violet
-  '#D97706', // amber
+  '#EA580C', // orange
+  '#059669', // emerald
   '#E11D48', // rose
   '#0891B2', // cyan
+  '#D97706', // amber
+  '#4F46E5', // indigo
 ];
+
+const ACCOUNT_PALETTE = ACCOUNT_COLOR_PALETTE;
 
 export function normalizeAccountId(identifier?: string | null): string {
   return (identifier || '').trim().toLowerCase();
@@ -141,6 +145,25 @@ export function pickAccountColor(
     hash = (hash * 31 + norm.charCodeAt(i)) >>> 0;
   }
   return ACCOUNT_PALETTE[hash % ACCOUNT_PALETTE.length];
+}
+
+export function ensureDistinctAccountColors(
+  accounts: ConnectedAccountRecord[],
+): ConnectedAccountRecord[] {
+  const used = new Set<string>();
+  const resolved: ConnectedAccountRecord[] = [];
+  for (const acc of accounts) {
+    const currentColor = (acc.color || '').trim();
+    const normalizedColor = currentColor.toLowerCase();
+    const needsNewColor = !normalizedColor || used.has(normalizedColor);
+    const assigned = needsNewColor
+      ? ACCOUNT_COLOR_PALETTE.find((c) => !used.has(c.toLowerCase())) ||
+        pickAccountColor(acc.id || acc.email || acc.identifier, resolved)
+      : currentColor;
+    used.add(assigned.toLowerCase());
+    resolved.push(assigned === acc.color ? acc : { ...acc, color: assigned });
+  }
+  return resolved;
 }
 
 export function filterAccounts(
@@ -225,7 +248,7 @@ function parseRawAccountsArray(raw: string | null, fallbackProvider: AccountProv
       uid: externalId,
     });
   }
-  return clean;
+  return ensureDistinctAccountColors(clean);
 }
 
 export function loadStoredAccounts(
@@ -327,7 +350,7 @@ export function mergeConnectedAccounts(
       });
     }
   }
-  return Array.from(mergedById.values());
+  return ensureDistinctAccountColors(Array.from(mergedById.values()));
 }
 
 export function upsertAccountRecord(
@@ -373,7 +396,7 @@ export function upsertAccountRecord(
     };
     const copy = [...accounts];
     copy[idx] = next;
-    return copy;
+    return ensureDistinctAccountColors(copy);
   }
 
   const fallbackName = rawIdentifier.includes('@')
@@ -401,7 +424,7 @@ export function upsertAccountRecord(
     externalId: resolvedExternalId,
     uid: resolvedExternalId,
   };
-  return [...accounts, created];
+  return ensureDistinctAccountColors([...accounts, created]);
 }
 
 export function removeAccountRecord(

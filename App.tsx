@@ -36,7 +36,7 @@ import {
   filterLauncherAppsByOrganization,
   groupAccountsByOrganization,
 } from './utils/multiAccountLogic';
-import { deduplicateCalendarEvents, getCalendarEventKey } from './utils/calendarLogic';
+import { deduplicateUnifiedCalendarEvents, getCalendarEventKey } from './utils/calendarLogic';
 import { deduplicateAndGroupEmailsByThread, emailBelongsToFolder } from './utils/mailLogic';
 import { isTaskDueToday, isTaskOverdue } from './utils/tasksLogic';
 import {
@@ -504,6 +504,7 @@ export default function App() {
       }
       setHasWorkspaceToken(false);
       bridge.clearWorkspaceSessionData();
+      setConnectedAccounts([]);
       const localData = await bridge.getInitialData();
       setData(localData);
       addToast('Você saiu da conta Google.');
@@ -592,6 +593,12 @@ export default function App() {
       setAuthBusy(true);
       try {
           const res = await bridge.addGoogleAccount(loginHint);
+          setGuestBypass(false);
+          try {
+              window.sessionStorage.removeItem('google_os_guest_session_v1');
+          } catch {
+              // ignore storage errors
+          }
           if (!cloudUser && res.account?.email) {
               const displayName = res.account.name || res.account.email.split('@')[0] || 'Usuário';
               setCloudUser({
@@ -602,7 +609,7 @@ export default function App() {
               });
               setProfileAvatarFailed(false);
           }
-          const fresh = await bridge.syncAllConnectedChannels();
+          const fresh = await bridge.getInitialData();
           setData(fresh);
           setConnectedAccounts(bridge.getConnectedAccounts({ provider: 'google' }));
           const tokenNow = hasWorkspaceAccessToken();
@@ -1979,7 +1986,7 @@ export default function App() {
                 const nowMs = Date.now();
                 const allTasks = data.tasks || [];
 
-                const scopedHomeEvents = deduplicateCalendarEvents(data.events || []);
+                const scopedHomeEvents = deduplicateUnifiedCalendarEvents(data.events || []);
                 const sortedEvents = [...scopedHomeEvents]
                     .sort((a: CalendarEvent, b: CalendarEvent) => new Date(a.start).getTime() - new Date(b.start).getTime());
 

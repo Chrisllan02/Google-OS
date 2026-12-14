@@ -190,6 +190,7 @@ import {
 import {
   buildCrossAccountHoldEvents,
   deduplicateCalendarEvents,
+  deduplicateCrossAccountCalendars,
   getBaseCalendarEventId,
   type CalendarAttachment,
   type CalendarEntryType,
@@ -740,6 +741,8 @@ export interface CalendarEvent {
   rawCalendarId?: string;
   sendUpdates?: 'all' | 'externalOnly' | 'none';
   mirroredFromEventId?: string;
+  iCalUID?: string;
+  alsoInAccounts?: string[];
 }
 
 export interface EventGuest {
@@ -1327,6 +1330,45 @@ class GASBridge {
       (o) => normalizeAccountId(o.accountId || o.accountEmail || '') !== norm,
     );
     this.writePendingOutbox(remainingOutbox);
+
+    const storedDriveItems = this.readStore<EnrichedDriveItem[]>('workspace_drive_items_v2', []);
+    if (storedDriveItems.length > 0) {
+      const remainingDriveItems = storedDriveItems.filter(
+        (item) => normalizeAccountId(item.accountId || item.accountEmail || '') !== norm,
+      );
+      this.writeStoreLocalOnly('workspace_drive_items_v2', remainingDriveItems);
+    }
+
+    const storedSharedDrives = this.readStore<SharedDriveItem[]>('workspace_shared_drives_v1', []);
+    if (storedSharedDrives.length > 0) {
+      const remainingSharedDrives = storedSharedDrives.filter(
+        (sd) => normalizeAccountId(sd.accountId || sd.accountEmail || '') !== norm,
+      );
+      this.writeStoreLocalOnly('workspace_shared_drives_v1', remainingSharedDrives);
+    }
+
+    const storedTaskLists = this.readStore<TaskList[]>('workspace_task_lists_v2', []);
+    if (storedTaskLists.length > 0) {
+      const remainingTaskLists = storedTaskLists.filter((tl) => {
+        const listAcc = normalizeAccountId(
+          tl.accountId || tl.accountEmail || (tl.id.includes('::') ? tl.id.split('::')[0] : ''),
+        );
+        return listAcc !== norm;
+      });
+      this.writeStoreLocalOnly('workspace_task_lists_v2', remainingTaskLists);
+    }
+
+    const storedTasks = this.readStore<TaskItem[]>('workspace_tasks_v2', []);
+    if (storedTasks.length > 0) {
+      const remainingTasks = storedTasks.filter((t) => {
+        const taskAcc = normalizeAccountId(
+          t.accountId || t.accountEmail || (t.listId?.includes('::') ? t.listId.split('::')[0] : ''),
+        );
+        return taskAcc !== norm;
+      });
+      this.writeStoreLocalOnly('workspace_tasks_v2', remainingTasks);
+    }
+
     void deleteAccountFromNeon(norm);
 
     const [emails, labels] = await Promise.all([this.getEmails(), this.getLabels()]);
@@ -1798,8 +1840,14 @@ class GASBridge {
     const checkedByCalId = new Map(existingCalendars.map((c) => [c.id, c.checked]));
 
     const syncedAccountSet = new Set(accountsToSync);
-    const freshCalendars: CalendarListEntry[] = [];
-    const freshEvents: CalendarEvent[] = [];
+    const collectedAccountCalendars: Array<{
+      accId: string;
+      token: string;
+      accountEmail: string;
+      accountColor: string;
+      rawCals: CalendarListEntry[];
+      taggedCals: CalendarListEntry[];
+    }> = [];
 
     for (const accId of accountsToSync) {
       const token = getWorkspaceAccessToken(accId);
@@ -1827,16 +1875,14 @@ class GASBridge {
         const prevChecked = checkedByCalId.get(tagged.id);
         return prevChecked !== undefined ? { ...tagged, checked: prevChecked } : tagged;
       });
-      freshCalendars.push(...taggedCals);
-
-      const remoteEvents = await fetchCalendarEventsRemote(
+      collectedAccountCalendars.push({
+        accId,
         token,
-        rawCals.map((c) => ({ ...c, checked: true })),
-      ).catch(() => []);
-      const taggedEvents = remoteEvents.map((ev) =>
-        tagEventWithAccount(ev, { accountId: accId, accountEmail, accountColor }),
-      );
-      freshEvents.push(...taggedEvents);
+        accountEmail,
+        accountColor,
+        rawCals,
+        taggedCals,
+      });
     }
 
     const preservedCalendars = existingCalendars.filter((c) => {
@@ -1848,7 +1894,33 @@ class GASBridge {
       return acc && !syncedAccountSet.has(acc);
     });
 
-    const mergedCalendars = [...freshCalendars, ...preservedCalendars];
+    const allFetchedTagged = collectedAccountCalendars.flatMap((entry) => entry.taggedCals);
+    const mergedCalendars = deduplicateCrossAccountCalendars([...allFetchedTagged, ...preservedCalendars]);
+    const winningIds = new Set(mergedCalendars.map((c) => c.id));
+
+    const freshEvents: CalendarEvent[] = [];
+    for (const entry of collectedAccountCalendars) {
+      const winningRawCalIds = new Set(
+        entry.taggedCals
+          .filter((tc) => winningIds.has(tc.id))
+          .map((tc) => tc.rawCalendarId || parseNamespacedCalendarId(tc.id).rawCalendarId),
+      );
+      const calsToFetch = entry.rawCals.filter((c) => winningRawCalIds.has(c.id));
+      if (calsToFetch.length === 0) continue;
+      const remoteEvents = await fetchCalendarEventsRemote(
+        entry.token,
+        calsToFetch.map((c) => ({ ...c, checked: true })),
+      ).catch(() => []);
+      const taggedEvents = remoteEvents.map((ev) =>
+        tagEventWithAccount(ev, {
+          accountId: entry.accId,
+          accountEmail: entry.accountEmail,
+          accountColor: entry.accountColor,
+        }),
+      );
+      freshEvents.push(...taggedEvents);
+    }
+
     const mergedEvents = deduplicateCalendarEvents([...freshEvents, ...preservedEvents]);
     const syncedAt = Date.now();
     this.writeStoreLocalOnly('workspace_calendars_v2', mergedCalendars);
@@ -1875,11 +1947,13 @@ class GASBridge {
     }
     if (this.hasStoreKey('workspace_calendars_v2')) {
       const stored = this.readStore<CalendarListEntry[]>('workspace_calendars_v2', []);
-      const realOnly = stored.filter(
-        (c) =>
-          !c.id.startsWith('demo_') &&
-          c.accountEmail !== 'produto@empresa.com' &&
-          c.accountEmail !== 'consultoria@studio.dev',
+      const realOnly = deduplicateCrossAccountCalendars(
+        stored.filter(
+          (c) =>
+            !c.id.startsWith('demo_') &&
+            c.accountEmail !== 'produto@empresa.com' &&
+            c.accountEmail !== 'consultoria@studio.dev',
+        ),
       );
       if (realOnly.length !== stored.length) {
         this.writeStoreLocalOnly('workspace_calendars_v2', realOnly);
@@ -2436,6 +2510,16 @@ class GASBridge {
     return next;
   }
 
+  async markAllChatSpacesRead(accountId?: string): Promise<ChatSpace[]> {
+    const spaces = await this.getChatSpaces();
+    const norm = accountId && accountId !== 'all' ? normalizeAccountId(accountId) : '';
+    const next = spaces.map((sp) =>
+      !norm || normalizeAccountId(sp.accountId) === norm ? { ...sp, unreadCount: 0 } : sp,
+    );
+    this.writeStoreLocalOnly('workspace_chat_spaces_v1', next);
+    return next;
+  }
+
   async toggleChatSpaceUnread(spaceId: string): Promise<ChatSpace[]> {
     const spaces = await this.getChatSpaces();
     const next = spaces.map((sp) =>
@@ -2495,7 +2579,7 @@ class GASBridge {
           memberCount: 1,
           lastMessageTimeMs: now,
           unreadCount: 0,
-          isDemo: !token,
+          isDemo: false,
         };
       }
     } else {
@@ -2510,7 +2594,7 @@ class GASBridge {
         memberCount: input.spaceType === 'DIRECT_MESSAGE' ? 2 : 1,
         lastMessageTimeMs: now,
         unreadCount: 0,
-        isDemo: !token,
+        isDemo: false,
       };
     }
 

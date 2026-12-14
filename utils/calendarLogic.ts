@@ -272,6 +272,75 @@ export function getCalendarEventKey(
   return acc && !hasAccPrefix ? `${acc}::${cal}::${baseId}` : `${cal}::${baseId}`;
 }
 
+export function isSystemSharedCalendarId(rawCalendarId?: string | null): boolean {
+  const raw = (rawCalendarId || '').trim().toLowerCase();
+  return (
+    raw.includes('#holiday@group.v.calendar.google.com') ||
+    raw.includes('#contacts@group.v.calendar.google.com')
+  );
+}
+
+export function getCanonicalCalendarId(
+  cal: Pick<CalendarListEntry, 'id' | 'rawCalendarId' | 'accountId' | 'accountEmail'>,
+): string {
+  const id = (cal.id || '').trim();
+  const sepIdx = id.indexOf('::');
+  const idPrefix = sepIdx !== -1 ? id.slice(0, sepIdx).trim().toLowerCase() : '';
+  const idSuffix = sepIdx !== -1 ? id.slice(sepIdx + 2).trim() : id;
+  const raw = (cal.rawCalendarId || idSuffix || id).trim().toLowerCase();
+  if (raw === 'primary') {
+    const owner = (cal.accountEmail || cal.accountId || idPrefix || '').trim().toLowerCase();
+    return owner || 'primary';
+  }
+  return raw;
+}
+
+const CALENDAR_ROLE_PRIORITY: Record<CalendarListEntry['accessRole'], number> = {
+  owner: 3,
+  writer: 2,
+  reader: 1,
+};
+
+export function deduplicateCrossAccountCalendars(calendars: CalendarListEntry[]): CalendarListEntry[] {
+  const hasNamespacedPrimary = calendars.some((c) => {
+    const id = (c.id || '').trim().toLowerCase();
+    return id.includes('::') && (id.endsWith('::primary') || Boolean(c.accountEmail || c.accountId));
+  });
+
+  const byCanonical = new Map<string, CalendarListEntry>();
+  for (const cal of calendars) {
+    if (!cal || !cal.id) continue;
+    const rawLower = cal.id.trim().toLowerCase();
+    if (hasNamespacedPrimary && rawLower === 'primary' && !cal.accountEmail && !cal.accountId) {
+      continue;
+    }
+
+    const canonical = getCanonicalCalendarId(cal);
+    if (!canonical) continue;
+
+    const existing = byCanonical.get(canonical);
+    if (!existing) {
+      byCanonical.set(canonical, cal);
+      continue;
+    }
+
+    const existingRank = CALENDAR_ROLE_PRIORITY[existing.accessRole] ?? 0;
+    const candidateRank = CALENDAR_ROLE_PRIORITY[cal.accessRole] ?? 0;
+    const candidateWins =
+      candidateRank > existingRank ||
+      (candidateRank === existingRank && Boolean(cal.checked) && !existing.checked);
+
+    const winner = candidateWins ? cal : existing;
+    const other = candidateWins ? existing : cal;
+    byCanonical.set(canonical, {
+      ...winner,
+      checked: winner.checked || other.checked,
+    });
+  }
+
+  return Array.from(byCanonical.values());
+}
+
 export function deduplicateCalendarEvents<T extends CalendarEvent>(events: T[]): T[] {
   const byKey = new Map<string, T>();
   for (const ev of events) {
@@ -294,6 +363,111 @@ export function deduplicateCalendarEvents<T extends CalendarEvent>(events: T[]):
   return Array.from(byKey.values()).sort(
     (a, b) => new Date(a.start).getTime() - new Date(b.start).getTime(),
   );
+}
+
+function getUnifiedEventAccountEmail(ev: CalendarEvent): string {
+  const raw = (ev.accountEmail || ev.accountId || '').trim().toLowerCase();
+  if (raw) return raw;
+  const cal = (ev.calendarId || '').trim();
+  const idx = cal.indexOf('::');
+  return idx !== -1 ? cal.slice(0, idx).trim().toLowerCase() : '';
+}
+
+function eventRichnessScore(ev: CalendarEvent): number {
+  let score = 0;
+  if (ev.meetLink) score += 4;
+  if (ev.description?.trim()) score += 2;
+  if (ev.location?.trim()) score += 1;
+  score += Math.min(5, ev.guests?.length || 0);
+  if (ev.rawCalendarId === 'primary' || ev.calendarId?.endsWith('::primary')) score += 2;
+  return score;
+}
+
+function areUnifiedCalendarEventsDuplicate(a: CalendarEvent, b: CalendarEvent): boolean {
+  const aStart = new Date(a.start).getTime();
+  const bStart = new Date(b.start).getTime();
+  if (!Number.isFinite(aStart) || !Number.isFinite(bStart) || aStart !== bStart) return false;
+
+  const aUid = (a.iCalUID || '').trim();
+  const bUid = (b.iCalUID || '').trim();
+  if (aUid && bUid && aUid === bUid) return true;
+
+  const aBaseId = getBaseCalendarEventId(a.id);
+  const bBaseId = getBaseCalendarEventId(b.id);
+  const aTitle = (a.title || '').trim().toLowerCase();
+  const bTitle = (b.title || '').trim().toLowerCase();
+
+  if (aBaseId && bBaseId && aBaseId === bBaseId && aTitle === bTitle) return true;
+
+  const aEnd = new Date(a.end).getTime();
+  const bEnd = new Date(b.end).getTime();
+  if (!aTitle || aTitle !== bTitle || aEnd !== bEnd) return false;
+
+  if (a.isAllDay && b.isAllDay) return true;
+
+  const aMeet = (a.meetLink || '').trim().toLowerCase();
+  const bMeet = (b.meetLink || '').trim().toLowerCase();
+  if (aMeet && bMeet && aMeet === bMeet) return true;
+
+  const aLoc = (a.location || '').trim().toLowerCase();
+  const bLoc = (b.location || '').trim().toLowerCase();
+  if (aLoc && bLoc && aLoc === bLoc) return true;
+
+  const aGuests = new Set((a.guests || []).map((g) => (g.email || '').trim().toLowerCase()).filter(Boolean));
+  const bGuests = (b.guests || []).map((g) => (g.email || '').trim().toLowerCase()).filter(Boolean);
+  if (aGuests.size > 0 && bGuests.some((g) => aGuests.has(g))) return true;
+
+  return false;
+}
+
+export function deduplicateUnifiedCalendarEvents<T extends CalendarEvent>(events: T[]): T[] {
+  const dedupedByKey = deduplicateCalendarEvents(events);
+  const buckets = new Map<number, T[]>();
+
+  for (const ev of dedupedByKey) {
+    const startMs = new Date(ev.start).getTime();
+    if (!Number.isFinite(startMs)) continue;
+    const bucket = buckets.get(startMs) || [];
+    const matchIdx = bucket.findIndex((existing) => areUnifiedCalendarEventsDuplicate(existing, ev));
+
+    if (matchIdx === -1) {
+      bucket.push(ev);
+      buckets.set(startMs, bucket);
+      continue;
+    }
+
+    const existing = bucket[matchIdx];
+    const candidateWins = eventRichnessScore(ev) > eventRichnessScore(existing);
+    const primary = candidateWins ? ev : existing;
+    const secondary = candidateWins ? existing : ev;
+
+    const primaryAcc = getUnifiedEventAccountEmail(primary);
+    const secondaryAcc = getUnifiedEventAccountEmail(secondary);
+    const mergedSecondary = Array.from(
+      new Set(
+        [
+          ...(existing.alsoInAccounts || []),
+          ...(ev.alsoInAccounts || []),
+          ...(secondaryAcc && secondaryAcc !== primaryAcc ? [secondaryAcc] : []),
+        ].filter((acc) => acc && acc !== primaryAcc),
+      ),
+    );
+
+    bucket[matchIdx] = {
+      ...secondary,
+      ...primary,
+      guests: primary.guests && primary.guests.length > 0 ? primary.guests : secondary.guests,
+      meetLink: primary.meetLink || secondary.meetLink,
+      description: primary.description || secondary.description,
+      location: primary.location || secondary.location,
+      iCalUID: primary.iCalUID || secondary.iCalUID,
+      alsoInAccounts: mergedSecondary.length > 0 ? mergedSecondary : undefined,
+    };
+  }
+
+  return Array.from(buckets.values())
+    .flat()
+    .sort((a, b) => new Date(a.start).getTime() - new Date(b.start).getTime());
 }
 
 export function expandEventsForDay(

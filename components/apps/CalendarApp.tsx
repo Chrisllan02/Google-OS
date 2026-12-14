@@ -38,6 +38,7 @@ import {
   Paperclip,
   HardDrive,
   Lock,
+  Layers,
 } from 'lucide-react';
 import MinimalSelect from '../MinimalSelect';
 import {
@@ -73,6 +74,9 @@ import {
   expandEventsForDay,
   arrangeEventsForDay,
   filterCalendarEvents,
+  deduplicateCrossAccountCalendars,
+  deduplicateUnifiedCalendarEvents,
+  isSystemSharedCalendarId,
   findConflictingEvents,
   findNextFreeSlotsAcrossAccounts,
   detectCrossAccountConflicts,
@@ -83,6 +87,7 @@ import {
 
 import AccountSwitcherBar from '../AccountSwitcherBar';
 import {
+  ACCOUNT_COLOR_PALETTE,
   normalizeAccountId,
   pickAccountColor,
   type ConnectedAccountRecord,
@@ -225,6 +230,14 @@ export default function CalendarApp({
       return false;
     }
   });
+  const [dedupeCrossAccountEvents, setDedupeCrossAccountEvents] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('workspace_calendar_dedupe_events_v1');
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
   const [undoDeletedEvent, setUndoDeletedEvent] = useState<EnrichedCalendarEvent | null>(null);
   const [nowTick, setNowTick] = useState<Date>(() => new Date());
 
@@ -321,6 +334,12 @@ export default function CalendarApp({
       } catch { /* storage unavailable */ }
     }
   }, [showWorldClock]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('workspace_calendar_dedupe_events_v1', dedupeCrossAccountEvents ? 'true' : 'false');
+    } catch { /* storage unavailable */ }
+  }, [dedupeCrossAccountEvents]);
 
   useEffect(() => {
     const onOutside = (ev: MouseEvent) => {
@@ -673,9 +692,17 @@ export default function CalendarApp({
   };
 
   const accountScopedCalendars = useMemo(
-    () => filterCalendarsByAccount(calendars, selectedAccountId),
+    () => deduplicateCrossAccountCalendars(filterCalendarsByAccount(calendars, selectedAccountId)),
     [calendars, selectedAccountId],
   );
+
+  const getFilteredEventsForDay = (dayDate: Date): EnrichedCalendarEvent[] => {
+    const matched = filterCalendarEvents(
+      expandEventsForDay(events, dayDate, tasks, includeTasksInCalendar),
+      { visibleCalendarIds, searchQuery },
+    );
+    return dedupeCrossAccountEvents ? deduplicateUnifiedCalendarEvents(matched) : matched;
+  };
 
   const visibleCalendarIds = useMemo(() => {
     const set = new Set<string>();
@@ -751,7 +778,14 @@ export default function CalendarApp({
 
   const groupedAccountCalendars = useMemo(() => {
     const groups = new Map<string, { groupKey: string; label: string; color: string; items: CalendarListEntry[] }>();
+    const systemItems: CalendarListEntry[] = [];
+    const usedColors = new Set<string>();
+
     for (const cal of accountScopedCalendars) {
+      if (isSystemSharedCalendarId(cal.rawCalendarId || cal.id)) {
+        systemItems.push(cal);
+        continue;
+      }
       const parsedAcc = parseNamespacedCalendarId(cal.id).accountId;
       const email = (cal.accountEmail || cal.accountId || parsedAcc || '').trim();
       const groupKey = normalizeAccountId(email) || 'local';
@@ -760,16 +794,40 @@ export default function CalendarApp({
         existing.items.push(cal);
       } else {
         const record = email ? accountById.get(normalizeAccountId(email)) : undefined;
+        const preferred = (cal.accountColor || record?.color || '').trim();
+        const color =
+          preferred && !usedColors.has(preferred.toLowerCase())
+            ? preferred
+            : ACCOUNT_COLOR_PALETTE.find((c) => !usedColors.has(c.toLowerCase())) ||
+              (email ? pickAccountColor(email, connectedAccounts) : cal.color);
+        usedColors.add(color.toLowerCase());
         groups.set(groupKey, {
           groupKey,
           label: email || 'Agendas locais',
-          color: cal.accountColor || record?.color || (email ? pickAccountColor(email, connectedAccounts) : cal.color),
+          color,
           items: [cal],
         });
       }
     }
-    return Array.from(groups.values());
+    const list = Array.from(groups.values());
+    if (systemItems.length > 0) {
+      list.push({
+        groupKey: '__system_shared__',
+        label: 'Feriados e datas',
+        color: '#059669',
+        items: systemItems,
+      });
+    }
+    return list;
   }, [accountScopedCalendars, accountById, connectedAccounts]);
+
+  const toggleAccountCalendars = async (groupItems: CalendarListEntry[]) => {
+    const groupIds = new Set(groupItems.map((c) => c.id));
+    const allChecked = groupItems.every((c) => c.checked);
+    const next = calendars.map((c) => (groupIds.has(c.id) ? { ...c, checked: !allChecked } : c));
+    setCalendars(next);
+    await bridge.saveCalendars(next);
+  };
 
   const handleToday = () => {
     const now = new Date();
@@ -1457,17 +1515,14 @@ export default function CalendarApp({
       const daysInM = new Date(year, m + 1, 0).getDate();
       for (let d = 1; d <= daysInM; d++) {
         const dObj = new Date(year, m, d);
-        const matched = filterCalendarEvents(
-          expandEventsForDay(events, dObj, tasks, includeTasksInCalendar),
-          { visibleCalendarIds, searchQuery }
-        );
+        const matched = getFilteredEventsForDay(dObj);
         if (matched.length > 0) {
           keys.add(`${m}-${d}`);
         }
       }
     }
     return keys;
-  }, [viewMode, currentDate, events, tasks, includeTasksInCalendar, visibleCalendarIds, searchQuery]);
+  }, [viewMode, currentDate, events, tasks, includeTasksInCalendar, visibleCalendarIds, searchQuery, dedupeCrossAccountEvents]);
 
   // Mini Calendar days
   const miniCalendarDays = useMemo(() => {
@@ -1522,17 +1577,16 @@ export default function CalendarApp({
     for (let i = -1; i < 21; i++) {
       const d = new Date(base);
       d.setDate(base.getDate() + i);
-      const dayItems = filterCalendarEvents(
-        expandEventsForDay(events, d, tasks, includeTasksInCalendar),
-        { visibleCalendarIds, searchQuery }
-      ).sort((a, b) => new Date(a.start).getTime() - new Date(b.start).getTime());
+      const dayItems = getFilteredEventsForDay(d).sort(
+        (a, b) => new Date(a.start).getTime() - new Date(b.start).getTime(),
+      );
 
       if (dayItems.length > 0 || isSameDay(d, new Date())) {
         list.push({ date: d, items: dayItems });
       }
     }
     return list;
-  }, [currentDate, events, tasks, includeTasksInCalendar, visibleCalendarIds, searchQuery]);
+  }, [currentDate, events, tasks, includeTasksInCalendar, visibleCalendarIds, searchQuery, dedupeCrossAccountEvents]);
 
   const crossAccountConflictInfo = useMemo(() => {
     const mergedMap = new Map<string, EnrichedCalendarEvent[]>();
@@ -1826,13 +1880,24 @@ export default function CalendarApp({
                 }`}
               >
                 {groupedAccountCalendars.length > 1 && (
-                  <div className={`flex items-center gap-1.5 px-1.5 pb-1 text-[11px] font-semibold ${textMuted}`}>
-                    <span
-                      className="w-2 h-2 rounded-full shrink-0"
-                      style={{ backgroundColor: group.color }}
-                      aria-hidden="true"
-                    />
-                    <span className="truncate">{group.label}</span>
+                  <div className="flex items-center justify-between gap-1.5 px-1.5 pb-1">
+                    <div className={`flex items-center gap-1.5 min-w-0 text-[11px] font-semibold ${textMuted}`}>
+                      <span
+                        className="w-2 h-2 rounded-full shrink-0"
+                        style={{ backgroundColor: group.color }}
+                        aria-hidden="true"
+                      />
+                      <span className="truncate">{group.label}</span>
+                    </div>
+                    {group.items.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => void toggleAccountCalendars(group.items)}
+                        className={`text-[10px] font-medium px-1.5 py-0.5 rounded-full shrink-0 cursor-pointer ${hoverItem} ${textMuted}`}
+                      >
+                        {group.items.every((c) => c.checked) ? 'Ocultar' : 'Mostrar'}
+                      </button>
+                    )}
                   </div>
                 )}
                 {group.items.map((cal) => {
@@ -2241,7 +2306,20 @@ export default function CalendarApp({
                   />
                 </div>
 
-                <div className={`pt-2 border-t ${borderSubtle}`}>
+                <div className={`pt-2 border-t ${borderSubtle} space-y-1`}>
+                  <label className={`flex items-center justify-between gap-2 px-2 py-1.5 rounded-full cursor-pointer text-xs ${hoverItem}`}>
+                    <span className="flex items-center gap-2 font-medium">
+                      <Layers size={14} className={textMuted} />
+                      <span>Agrupar eventos duplicados</span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      data-testid="calendar-dedupe-events-toggle"
+                      checked={dedupeCrossAccountEvents}
+                      onChange={(e) => setDedupeCrossAccountEvents(e.target.checked)}
+                      className="rounded accent-[#1A73E8]"
+                    />
+                  </label>
                   <label className={`flex items-center justify-between gap-2 px-2 py-1.5 rounded-full cursor-pointer text-xs ${hoverItem}`}>
                     <span className="flex items-center gap-2 font-medium">
                       <Globe size={14} className={textMuted} />
@@ -2385,10 +2463,7 @@ export default function CalendarApp({
                   >
                     {activeColumns.map((colDate, i) => {
                       const isToday = isSameDay(colDate, new Date());
-                      const dayEvents = filterCalendarEvents(
-                        expandEventsForDay(events, colDate, tasks, includeTasksInCalendar),
-                        { visibleCalendarIds, searchQuery }
-                      );
+                      const dayEvents = getFilteredEventsForDay(colDate);
                       const allDayEvents = dayEvents.filter((e) => e.isAllDay);
 
                       return (
@@ -2489,10 +2564,7 @@ export default function CalendarApp({
                   style={{ gridTemplateColumns: `repeat(${activeColumns.length}, minmax(0, 1fr))` }}
                 >
                   {activeColumns.map((colDate) => {
-                    const dayRaw = filterCalendarEvents(
-                      expandEventsForDay(events, colDate, tasks, includeTasksInCalendar),
-                      { visibleCalendarIds, searchQuery }
-                    );
+                    const dayRaw = getFilteredEventsForDay(colDate);
                     const positioned = arrangeEventsForDay(dayRaw);
                     const isToday = isSameDay(colDate, nowTick);
                     const nowTopPx = (nowTick.getHours() * 60 + nowTick.getMinutes()) * (56 / 60);
@@ -2644,10 +2716,7 @@ export default function CalendarApp({
               <div className="flex-1 grid grid-cols-7 grid-rows-6 overflow-hidden">
                 {monthGridDays.map((cell, idx) => {
                   const isToday = isSameDay(cell.date, new Date());
-                  const dayEvents = filterCalendarEvents(
-                    expandEventsForDay(events, cell.date, tasks, includeTasksInCalendar),
-                    { visibleCalendarIds, searchQuery }
-                  );
+                  const dayEvents = getFilteredEventsForDay(cell.date);
 
                   return (
                     <div
@@ -2956,6 +3025,11 @@ export default function CalendarApp({
                     {selectedEvent.accountEmail && (
                       <p className="text-[11px] opacity-90 mt-1">
                         Conta: {selectedEvent.accountEmail}
+                      </p>
+                    )}
+                    {selectedEvent.alsoInAccounts && selectedEvent.alsoInAccounts.length > 0 && (
+                      <p className="text-[11px] opacity-90 mt-0.5">
+                        Também em: {selectedEvent.alsoInAccounts.join(', ')}
                       </p>
                     )}
                   </div>

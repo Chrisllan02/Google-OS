@@ -290,6 +290,8 @@ export function filterChatSpaces(
   options: {
     accountId?: 'all' | string;
     spaceType?: 'all' | ChatSpaceType;
+    unreadOnly?: boolean;
+    pinnedIds?: Set<string>;
     query?: string;
   },
 ): ChatSpace[] {
@@ -305,13 +307,47 @@ export function filterChatSpaces(
       if (options.spaceType && options.spaceType !== 'all' && sp.spaceType !== options.spaceType) {
         return false;
       }
+      if (options.unreadOnly && (sp.unreadCount || 0) <= 0) {
+        return false;
+      }
       if (q) {
         const hay = `${sp.displayName} ${sp.lastMessageText || ''} ${sp.lastMessageSender || ''} ${sp.accountEmail}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     })
-    .sort((a, b) => b.lastMessageTimeMs - a.lastMessageTimeMs);
+    .sort((a, b) => {
+      const aPinned = options.pinnedIds?.has(a.id) ? 1 : 0;
+      const bPinned = options.pinnedIds?.has(b.id) ? 1 : 0;
+      if (aPinned !== bPinned) return bPinned - aPinned;
+      return b.lastMessageTimeMs - a.lastMessageTimeMs;
+    });
+}
+
+export function isSameChatCalendarDay(aMs: number, bMs: number): boolean {
+  const a = new Date(aMs);
+  const b = new Date(bMs);
+  return (
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate()
+  );
+}
+
+export function formatChatDateDivider(timestampMs: number, now = Date.now()): string {
+  if (isSameChatCalendarDay(timestampMs, now)) return 'Hoje';
+  const yesterday = new Date(now);
+  yesterday.setDate(yesterday.getDate() - 1);
+  if (isSameChatCalendarDay(timestampMs, yesterday.getTime())) return 'Ontem';
+
+  const date = new Date(timestampMs);
+  const nowDate = new Date(now);
+  const sameYear = date.getFullYear() === nowDate.getFullYear();
+  return date.toLocaleDateString('pt-BR', {
+    day: '2-digit',
+    month: 'short',
+    ...(sameYear ? {} : { year: 'numeric' }),
+  });
 }
 
 export function formatChatTimeShort(timestampMs: number, now = Date.now()): string {

@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   EnrichedCalendarEvent,
+  deduplicateCrossAccountCalendars,
+  deduplicateUnifiedCalendarEvents,
   expandEventsForDay,
   arrangeEventsForDay,
   filterCalendarEvents,
@@ -562,6 +564,128 @@ test('findNextFreeSlotsAcrossAccounts merges busy times from multiple accounts a
   assert.equal(slots[0].dateStr, '2026-12-10');
   assert.equal(slots[0].startTime, '10:15');
   assert.equal(slots[0].endTime, '11:15');
+});
+
+test('deduplicateCrossAccountCalendars removes shared primary copies, duplicate holidays, and keeps owner copy', () => {
+  const cals = [
+    {
+      id: 'chris@gmail.com::primary',
+      rawCalendarId: 'primary',
+      name: 'Chris Pessoal',
+      color: '#2563EB',
+      checked: true,
+      accessRole: 'owner' as const,
+      accountId: 'chris@gmail.com',
+      accountEmail: 'chris@gmail.com',
+    },
+    {
+      id: 'chris@gobots.com.br::chris@gmail.com',
+      rawCalendarId: 'chris@gmail.com',
+      name: 'Chris Pessoal (compartilhada)',
+      color: '#7C3AED',
+      checked: true,
+      accessRole: 'reader' as const,
+      accountId: 'chris@gobots.com.br',
+      accountEmail: 'chris@gobots.com.br',
+    },
+    {
+      id: 'chris@gmail.com::pt.brazilian#holiday@group.v.calendar.google.com',
+      rawCalendarId: 'pt.brazilian#holiday@group.v.calendar.google.com',
+      name: 'Feriados no Brasil',
+      color: '#0B8043',
+      checked: true,
+      accessRole: 'reader' as const,
+      accountId: 'chris@gmail.com',
+      accountEmail: 'chris@gmail.com',
+    },
+    {
+      id: 'chris@gobots.com.br::pt.brazilian#holiday@group.v.calendar.google.com',
+      rawCalendarId: 'pt.brazilian#holiday@group.v.calendar.google.com',
+      name: 'Feriados no Brasil',
+      color: '#0B8043',
+      checked: false,
+      accessRole: 'reader' as const,
+      accountId: 'chris@gobots.com.br',
+      accountEmail: 'chris@gobots.com.br',
+    },
+    {
+      id: 'chris@gobots.com.br::equipe@group.calendar.google.com',
+      rawCalendarId: 'equipe@group.calendar.google.com',
+      name: 'Equipe Engenharia',
+      color: '#EA580C',
+      checked: true,
+      accessRole: 'reader' as const,
+      accountId: 'chris@gobots.com.br',
+      accountEmail: 'chris@gobots.com.br',
+    },
+    {
+      id: 'site@diaestudio.com::equipe@group.calendar.google.com',
+      rawCalendarId: 'equipe@group.calendar.google.com',
+      name: 'Equipe Engenharia',
+      color: '#EA580C',
+      checked: true,
+      accessRole: 'owner' as const,
+      accountId: 'site@diaestudio.com',
+      accountEmail: 'site@diaestudio.com',
+    },
+  ];
+
+  const deduped = deduplicateCrossAccountCalendars(cals);
+  assert.equal(deduped.length, 3);
+  assert.ok(deduped.some((c) => c.id === 'chris@gmail.com::primary'));
+  assert.ok(!deduped.some((c) => c.id === 'chris@gobots.com.br::chris@gmail.com'));
+  assert.equal(
+    deduped.filter((c) => c.rawCalendarId === 'pt.brazilian#holiday@group.v.calendar.google.com').length,
+    1,
+  );
+  const team = deduped.find((c) => c.rawCalendarId === 'equipe@group.calendar.google.com');
+  assert.equal(team?.accessRole, 'owner');
+  assert.equal(team?.accountEmail, 'site@diaestudio.com');
+});
+
+test('deduplicateUnifiedCalendarEvents collapses cross-invited iCalUID events and holidays while preserving distinct conflicts', () => {
+  const start = new Date(2026, 11, 14, 15, 0).toISOString();
+  const end = new Date(2026, 11, 14, 16, 0).toISOString();
+  const events: EnrichedCalendarEvent[] = [
+    {
+      id: 'ev_work',
+      title: 'Sync Semanal Produto',
+      start,
+      end,
+      calendarId: 'chris@gobots.com.br::primary',
+      accountId: 'chris@gobots.com.br',
+      accountEmail: 'chris@gobots.com.br',
+      iCalUID: 'uid-sync-123@google.com',
+      meetLink: 'https://meet.google.com/abc-defg-hij',
+    },
+    {
+      id: 'ev_dia',
+      title: 'Sync Semanal Produto',
+      start,
+      end,
+      calendarId: 'site@diaestudio.com::primary',
+      accountId: 'site@diaestudio.com',
+      accountEmail: 'site@diaestudio.com',
+      iCalUID: 'uid-sync-123@google.com',
+    },
+    {
+      id: 'ev_other_meeting',
+      title: 'Dentista Pessoal',
+      start,
+      end,
+      calendarId: 'chris@gmail.com::primary',
+      accountId: 'chris@gmail.com',
+      accountEmail: 'chris@gmail.com',
+      iCalUID: 'uid-dentista-999@google.com',
+    },
+  ];
+
+  const unified = deduplicateUnifiedCalendarEvents(events);
+  assert.equal(unified.length, 2);
+  const synced = unified.find((e) => e.iCalUID === 'uid-sync-123@google.com');
+  assert.ok(synced);
+  assert.equal(synced.meetLink, 'https://meet.google.com/abc-defg-hij');
+  assert.deepEqual(synced.alsoInAccounts, ['site@diaestudio.com']);
 });
 
 

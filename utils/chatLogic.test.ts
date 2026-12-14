@@ -8,6 +8,7 @@ import {
   editChatMessageInList,
   filterChatMessagesByQuery,
   filterChatSpaces,
+  formatChatDateDivider,
   getDemoChatSpaceMembers,
   isConsumerGmailAddress,
   mergeChatMessages,
@@ -141,4 +142,20 @@ test('editChatMessageInList, deleteChatMessageFromList, and filterChatMessagesBy
   const afterDelete = deleteChatMessageFromList(edited, edited[0].id);
   assert.equal(afterDelete.length, list.length - 1);
   assert.equal(getDemoChatSpaceMembers(spaces[0]).length >= 2, true);
+});
+
+test('filterChatSpaces filters unreadOnly, prioritizes pinned spaces, and formatChatDateDivider labels Hoje/Ontem', () => {
+  const { spaces } = createDemoChatBundle();
+  const expectedUnread = spaces.filter((s) => s.unreadCount > 0).length;
+  const unreadOnly = filterChatSpaces(spaces, { unreadOnly: true });
+  assert.equal(unreadOnly.length, expectedUnread);
+  assert.ok(unreadOnly.length > 0 && unreadOnly.every((s) => s.unreadCount > 0));
+
+  const lastSpace = spaces[spaces.length - 1];
+  const pinnedFirst = filterChatSpaces(spaces, { pinnedIds: new Set([lastSpace.id]) });
+  assert.equal(pinnedFirst[0].id, lastSpace.id);
+
+  const now = new Date('2026-12-14T15:00:00Z').getTime();
+  assert.equal(formatChatDateDivider(now - 60_000, now), 'Hoje');
+  assert.equal(formatChatDateDivider(now - 24 * 60 * 60_000, now), 'Ontem');
 });

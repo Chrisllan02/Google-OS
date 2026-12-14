@@ -813,6 +813,7 @@ export interface RawGoogleCalendarEvent {
   visibility?: 'default' | 'public' | 'private' | 'confidential';
   colorId?: string;
   recurringEventId?: string;
+  iCalUID?: string;
   guestsCanModify?: boolean;
   guestsCanInviteOthers?: boolean;
   guestsCanSeeOtherGuests?: boolean;
@@ -916,6 +917,7 @@ export function parseCalendarEventFromGoogle(
     recurrenceRule: parsedRec.rule !== 'none' ? parsedRec.rule : undefined,
     recurrenceUntil: parsedRec.until,
     recurringEventId: raw.recurringEventId,
+    iCalUID: raw.iCalUID,
     entryType,
     busyStatus,
     visibility,
@@ -4547,6 +4549,10 @@ async function googleChatFetch<T>(
     GOOGLE_API_TIMEOUT_MS,
   );
   if (res.status === 401) {
+    const errText = await res.text().catch(() => '');
+    if (/scope|permission|insufficient|chat app|not authorized/i.test(errText)) {
+      throw new GoogleChatPermissionError();
+    }
     unauthorizedListener?.(accessToken);
     throw new GoogleApiAuthError();
   }

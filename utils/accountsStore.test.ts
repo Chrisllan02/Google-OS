@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DEFAULT_GOOGLE_CAPABILITIES,
+  ensureDistinctAccountColors,
   mergeConnectedAccounts,
   serializeAccountsForStorage,
   upsertAccountRecord,
@@ -81,4 +82,38 @@ test('mergeConnectedAccounts merges Firestore remote accounts while preserving a
   assert.ok(work);
   assert.equal(work.status, 'disconnected');
   assert.equal(work.name, 'Trabalho');
+});
+
+test('ensureDistinctAccountColors reassigns colliding colors across accounts/projects', () => {
+  const raw = [
+    ...upsertAccountRecord([], {
+      provider: 'google',
+      email: 'chris@gmail.com',
+      name: 'Pessoal',
+      capabilities: ['mail', 'chat'],
+    }),
+  ];
+  const colliding: ConnectedAccountRecord[] = [
+    { ...raw[0], color: '#059669' },
+    {
+      ...raw[0],
+      id: 'chris@gobots.com.br',
+      identifier: 'chris@gobots.com.br',
+      email: 'chris@gobots.com.br',
+      name: 'GoBots',
+      color: '#059669',
+    },
+    {
+      ...raw[0],
+      id: 'site@diaestudio.com',
+      identifier: 'site@diaestudio.com',
+      email: 'site@diaestudio.com',
+      name: 'Dia',
+      color: '#059669',
+    },
+  ];
+
+  const distinct = ensureDistinctAccountColors(colliding);
+  const colors = distinct.map((a) => a.color.toLowerCase());
+  assert.equal(new Set(colors).size, 3);
 });
