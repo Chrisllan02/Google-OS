@@ -53,6 +53,8 @@ import {
   CloudUpload,
 } from 'lucide-react';
 import { GoogleIcons } from '../GoogleIcons';
+import MinimalSelect from '../MinimalSelect';
+import { pluralizePt } from '../../utils/ptFormat';
 import { decodeBase64Utf8, encodeBase64Utf8 } from '../../utils/sanitize';
 import { bridge, Permission } from '../../utils/GASBridge';
 import { formatShortAccountTag, pickAccountColor } from '../../utils/accountsStore';
@@ -950,7 +952,7 @@ export default function SlidesApp({
       return;
     }
     commitSlides(result.slides);
-    toast(`${result.replacements} ocorrência(s) substituída(s)`);
+    toast(`${pluralizePt(result.replacements, 'ocorrência substituída', 'ocorrências substituídas')}`);
     setShowFindReplaceModal(false);
   };
 
@@ -1372,18 +1374,17 @@ export default function SlidesApp({
             <ChevronLeft size={18} />
           </button>
 
-          <select
-            aria-label="Selecionar slide na apresentação"
-            value={safeStep}
-            onChange={(e) => setPresentStepIdx(Number(e.target.value))}
-            className="bg-transparent text-xs font-mono tabular-nums px-2 py-1 rounded outline-none cursor-pointer"
-          >
-            {presentableIndices.map((slideIdx, stepIdx) => (
-              <option key={slideIdx} value={stepIdx} className="bg-[#1F242D] text-white">
-                Slide {slideIdx + 1} ({stepIdx + 1}/{presentableIndices.length})
-              </option>
-            ))}
-          </select>
+          <MinimalSelect
+            ariaLabel="Selecionar slide na apresentação"
+            isDarkMode
+            compact
+            value={String(safeStep)}
+            options={presentableIndices.map((slideIdx, stepIdx) => ({
+              value: String(stepIdx),
+              label: `Slide ${slideIdx + 1} (${stepIdx + 1}/${presentableIndices.length})`,
+            }))}
+            onChange={(val) => setPresentStepIdx(Number(val))}
+          />
 
           <button
             type="button"
@@ -1780,7 +1781,7 @@ export default function SlidesApp({
             onClick={handleUndo}
             disabled={undoStack.length === 0}
             aria-label="Desfazer"
-            className={`p-1.5 rounded disabled:opacity-30 shrink-0 ${subtleHover}`}
+            className={`min-w-[28px] min-h-[28px] p-1.5 rounded flex items-center justify-center disabled:opacity-30 shrink-0 ${subtleHover}`}
           >
             <Undo2 size={15} />
           </button>
@@ -1789,36 +1790,29 @@ export default function SlidesApp({
             onClick={handleRedo}
             disabled={redoStack.length === 0}
             aria-label="Refazer"
-            className={`p-1.5 rounded disabled:opacity-30 shrink-0 ${subtleHover}`}
+            className={`min-w-[28px] min-h-[28px] p-1.5 rounded flex items-center justify-center disabled:opacity-30 shrink-0 ${subtleHover}`}
           >
             <Redo2 size={15} />
           </button>
 
-          <select
-            aria-label="Zoom do palco"
+          <MinimalSelect
+            ariaLabel="Zoom do palco"
+            isDarkMode={isDarkMode}
+            compact
             value={String(zoomMode)}
-            onChange={(e) => {
-              const v = e.target.value;
-              setZoomMode(v === 'fit' ? 'fit' : Number(v));
-            }}
-            className="bg-transparent text-xs font-mono tabular-nums px-1.5 py-1 rounded outline-none cursor-pointer shrink-0"
-          >
-            <option value="fit" className={isDarkMode ? 'bg-[#282A2D]' : 'bg-white'}>
-              Ajustar ({Math.round(fitScale * 100)}%)
-            </option>
-            {[50, 75, 100, 125].map((z) => (
-              <option key={z} value={String(z)} className={isDarkMode ? 'bg-[#282A2D]' : 'bg-white'}>
-                {z}%
-              </option>
-            ))}
-          </select>
+            options={[
+              { value: 'fit', label: `Ajustar (${Math.round(fitScale * 100)}%)` },
+              ...[50, 75, 100, 125].map((z) => ({ value: String(z), label: `${z}%` })),
+            ]}
+            onChange={(v) => setZoomMode(v === 'fit' ? 'fit' : Number(v))}
+          />
 
           <div className="w-px h-5 bg-current opacity-15 mx-1 shrink-0" />
 
           <button
             type="button"
             onClick={() => handleInsertElement('text')}
-            className={`flex items-center gap-1 px-2 py-1 rounded text-xs font-medium shrink-0 ${subtleHover}`}
+            className={`flex items-center gap-1 min-h-[28px] px-2.5 py-1 rounded text-xs font-medium shrink-0 ${subtleHover}`}
             title="Inserir caixa de texto"
           >
             <Type size={15} />
@@ -1827,7 +1821,7 @@ export default function SlidesApp({
           <button
             type="button"
             onClick={() => setShowImageModal(true)}
-            className={`flex items-center gap-1 px-2 py-1 rounded text-xs font-medium shrink-0 ${subtleHover}`}
+            className={`flex items-center gap-1 min-h-[28px] px-2.5 py-1 rounded text-xs font-medium shrink-0 ${subtleHover}`}
             title="Inserir imagem"
           >
             <ImageIcon size={15} />
@@ -1840,7 +1834,7 @@ export default function SlidesApp({
               setShowLayoutDropdown(false);
               setShowShapesDropdown((v) => !v);
             }}
-            className={`flex items-center gap-1 px-2 py-1 rounded text-xs font-medium shrink-0 ${
+            className={`flex items-center gap-1 min-h-[28px] px-2.5 py-1 rounded text-xs font-medium shrink-0 ${
               showShapesDropdown ? 'bg-[#1A73E8]/15 text-[#1A73E8]' : subtleHover
             }`}
             title="Inserir forma"
@@ -1852,7 +1846,7 @@ export default function SlidesApp({
           <button
             type="button"
             onClick={() => handleInsertElement('line')}
-            className={`flex items-center gap-1 px-2 py-1 rounded text-xs font-medium shrink-0 ${subtleHover}`}
+            className={`flex items-center gap-1 min-h-[28px] px-2.5 py-1 rounded text-xs font-medium shrink-0 ${subtleHover}`}
             title="Inserir linha"
           >
             <Minus size={15} />
@@ -1863,31 +1857,29 @@ export default function SlidesApp({
 
           {selectedElement ? (
             <>
-              <select
-                aria-label="Família da fonte"
+              <MinimalSelect
+                ariaLabel="Família da fonte"
+                isDarkMode={isDarkMode}
+                compact
+                preserveSelection
+                className="max-w-[140px]"
                 value={selectedElement.style.fontFamily || FONT_FAMILIES[0].value}
-                onChange={(e) => updateSelectedElement({ style: { fontFamily: e.target.value } })}
-                className="bg-transparent text-xs px-1.5 py-1 rounded outline-none max-w-[130px] shrink-0"
-              >
-                {FONT_FAMILIES.map((f) => (
-                  <option key={f.label} value={f.value} className={isDarkMode ? 'bg-[#282A2D]' : 'bg-white'}>
-                    {f.label}
-                  </option>
-                ))}
-              </select>
+                options={FONT_FAMILIES.map((f) => ({ value: f.value, label: f.label }))}
+                onChange={(val) => updateSelectedElement({ style: { fontFamily: val } })}
+              />
 
-              <select
-                aria-label="Tamanho da fonte"
-                value={selectedElement.style.fontSize || 18}
-                onChange={(e) => updateSelectedElement({ style: { fontSize: Number(e.target.value) } })}
-                className="bg-transparent text-xs font-mono tabular-nums px-1 py-1 rounded outline-none shrink-0"
-              >
-                {[12, 14, 16, 18, 22, 28, 36, 44, 60, 84].map((sz) => (
-                  <option key={sz} value={sz} className={isDarkMode ? 'bg-[#282A2D]' : 'bg-white'}>
-                    {sz}
-                  </option>
-                ))}
-              </select>
+              <MinimalSelect
+                ariaLabel="Tamanho da fonte"
+                isDarkMode={isDarkMode}
+                compact
+                preserveSelection
+                value={String(selectedElement.style.fontSize || 18)}
+                options={[12, 14, 16, 18, 22, 28, 36, 44, 60, 84].map((sz) => ({
+                  value: String(sz),
+                  label: String(sz),
+                }))}
+                onChange={(val) => updateSelectedElement({ style: { fontSize: Number(val) } })}
+              />
 
               <button
                 type="button"
@@ -1897,7 +1889,7 @@ export default function SlidesApp({
                   })
                 }
                 aria-label="Negrito"
-                className={`p-1.5 rounded shrink-0 ${
+                className={`min-w-[28px] min-h-[28px] p-1.5 rounded flex items-center justify-center shrink-0 ${
                   selectedElement.style.fontWeight === 'bold' ? 'bg-[#1A73E8]/20 text-[#1A73E8]' : subtleHover
                 }`}
               >
@@ -1912,7 +1904,7 @@ export default function SlidesApp({
                   })
                 }
                 aria-label="Itálico"
-                className={`p-1.5 rounded shrink-0 ${
+                className={`min-w-[28px] min-h-[28px] p-1.5 rounded flex items-center justify-center shrink-0 ${
                   selectedElement.style.fontStyle === 'italic' ? 'bg-[#1A73E8]/20 text-[#1A73E8]' : subtleHover
                 }`}
               >
@@ -1929,7 +1921,7 @@ export default function SlidesApp({
                   })
                 }
                 aria-label="Sublinhado"
-                className={`p-1.5 rounded shrink-0 ${
+                className={`min-w-[28px] min-h-[28px] p-1.5 rounded flex items-center justify-center shrink-0 ${
                   selectedElement.style.textDecoration === 'underline'
                     ? 'bg-[#1A73E8]/20 text-[#1A73E8]'
                     : subtleHover
@@ -1949,7 +1941,7 @@ export default function SlidesApp({
                   })
                 }
                 aria-label="Tachado"
-                className={`p-1.5 rounded shrink-0 ${
+                className={`min-w-[28px] min-h-[28px] p-1.5 rounded flex items-center justify-center shrink-0 ${
                   selectedElement.style.textDecoration === 'line-through'
                     ? 'bg-[#1A73E8]/20 text-[#1A73E8]'
                     : subtleHover
@@ -1959,7 +1951,7 @@ export default function SlidesApp({
               </button>
 
               <label
-                className={`flex items-center gap-1 px-1.5 py-1 rounded text-xs cursor-pointer shrink-0 ${subtleHover}`}
+                className={`flex items-center justify-center gap-1 min-w-[28px] min-h-[28px] px-1.5 py-1 rounded text-xs cursor-pointer shrink-0 ${subtleHover}`}
                 title="Cor do texto"
               >
                 <span
@@ -1985,7 +1977,7 @@ export default function SlidesApp({
                 type="button"
                 onClick={() => updateSelectedElement({ style: { textAlign: 'left' } })}
                 aria-label="Alinhar à esquerda"
-                className={`p-1.5 rounded shrink-0 ${
+                className={`min-w-[28px] min-h-[28px] p-1.5 rounded flex items-center justify-center shrink-0 ${
                   selectedElement.style.textAlign === 'left' ? 'bg-[#1A73E8]/20 text-[#1A73E8]' : subtleHover
                 }`}
               >
@@ -1995,7 +1987,7 @@ export default function SlidesApp({
                 type="button"
                 onClick={() => updateSelectedElement({ style: { textAlign: 'center' } })}
                 aria-label="Centralizar texto"
-                className={`p-1.5 rounded shrink-0 ${
+                className={`min-w-[28px] min-h-[28px] p-1.5 rounded flex items-center justify-center shrink-0 ${
                   selectedElement.style.textAlign === 'center' ? 'bg-[#1A73E8]/20 text-[#1A73E8]' : subtleHover
                 }`}
               >
@@ -2005,7 +1997,7 @@ export default function SlidesApp({
                 type="button"
                 onClick={() => updateSelectedElement({ style: { textAlign: 'right' } })}
                 aria-label="Alinhar à direita"
-                className={`p-1.5 rounded shrink-0 ${
+                className={`min-w-[28px] min-h-[28px] p-1.5 rounded flex items-center justify-center shrink-0 ${
                   selectedElement.style.textAlign === 'right' ? 'bg-[#1A73E8]/20 text-[#1A73E8]' : subtleHover
                 }`}
               >
@@ -2033,7 +2025,7 @@ export default function SlidesApp({
               <button
                 type="button"
                 onClick={() => handleLayerSelected('front')}
-                className={`px-2 py-1 rounded text-xs shrink-0 ${subtleHover}`}
+                className={`min-h-[28px] px-2.5 py-1 rounded text-xs shrink-0 ${subtleHover}`}
                 title="Trazer para frente"
               >
                 Frente
@@ -2041,7 +2033,7 @@ export default function SlidesApp({
               <button
                 type="button"
                 onClick={() => handleLayerSelected('back')}
-                className={`px-2 py-1 rounded text-xs shrink-0 ${subtleHover}`}
+                className={`min-h-[28px] px-2.5 py-1 rounded text-xs shrink-0 ${subtleHover}`}
                 title="Enviar para trás"
               >
                 Trás
@@ -2050,7 +2042,7 @@ export default function SlidesApp({
                 type="button"
                 onClick={handleDuplicateSelectedElement}
                 aria-label="Duplicar elemento"
-                className={`p-1.5 rounded shrink-0 ${subtleHover}`}
+                className={`min-w-[28px] min-h-[28px] p-1.5 rounded flex items-center justify-center shrink-0 ${subtleHover}`}
               >
                 <Copy size={14} />
               </button>
@@ -2058,7 +2050,7 @@ export default function SlidesApp({
                 type="button"
                 onClick={handleDeleteSelectedElement}
                 aria-label="Remover elemento"
-                className="p-1.5 rounded text-red-500 hover:bg-red-500/10 shrink-0"
+                className="min-w-[28px] min-h-[28px] p-1.5 rounded flex items-center justify-center text-red-500 hover:bg-red-500/10 shrink-0"
               >
                 <Trash2 size={14} />
               </button>
@@ -2236,7 +2228,7 @@ export default function SlidesApp({
                               : `Pular slide ${idx + 1}`
                           }
                           title={s.skipped ? 'Incluir na apresentação' : 'Pular slide'}
-                          className={`p-1 rounded hover:bg-black/10 ${s.skipped ? 'text-amber-500' : ''}`}
+                          className={`w-7 h-7 flex items-center justify-center rounded hover:bg-black/10 ${s.skipped ? 'text-amber-500' : ''}`}
                         >
                           {s.skipped ? <Eye size={13} /> : <EyeOff size={13} />}
                         </button>
@@ -2245,7 +2237,7 @@ export default function SlidesApp({
                           onClick={() => handleMoveSlide(idx, idx - 1)}
                           disabled={idx === 0}
                           aria-label={`Mover slide ${idx + 1} antes`}
-                          className="p-1 rounded hover:bg-black/10 disabled:opacity-30"
+                          className="w-7 h-7 flex items-center justify-center rounded hover:bg-black/10 disabled:opacity-30"
                         >
                           <ArrowUp size={13} />
                         </button>
@@ -2254,7 +2246,7 @@ export default function SlidesApp({
                           onClick={() => handleMoveSlide(idx, idx + 1)}
                           disabled={idx === slides.length - 1}
                           aria-label={`Mover slide ${idx + 1} depois`}
-                          className="p-1 rounded hover:bg-black/10 disabled:opacity-30"
+                          className="w-7 h-7 flex items-center justify-center rounded hover:bg-black/10 disabled:opacity-30"
                         >
                           <ArrowDown size={13} />
                         </button>
@@ -2262,7 +2254,7 @@ export default function SlidesApp({
                           type="button"
                           onClick={() => handleDuplicateSlide(idx)}
                           aria-label={`Duplicar slide ${idx + 1}`}
-                          className="p-1 rounded hover:bg-black/10"
+                          className="w-7 h-7 flex items-center justify-center rounded hover:bg-black/10"
                         >
                           <Copy size={13} />
                         </button>
@@ -2270,7 +2262,7 @@ export default function SlidesApp({
                           type="button"
                           onClick={() => handleDeleteSlide(idx)}
                           aria-label={`Excluir slide ${idx + 1}`}
-                          className="p-1 rounded text-red-500 hover:bg-red-500/10"
+                          className="w-7 h-7 flex items-center justify-center rounded text-red-500 hover:bg-red-500/10"
                         >
                           <Trash2 size={13} />
                         </button>
@@ -2353,7 +2345,7 @@ export default function SlidesApp({
                               : `Pular slide ${idx + 1}`
                           }
                           title={s.skipped ? 'Incluir slide na apresentação' : 'Pular slide'}
-                          className={`p-1 rounded hover:bg-black/10 ${s.skipped ? 'text-amber-500' : ''}`}
+                          className={`w-7 h-7 flex items-center justify-center rounded hover:bg-black/10 ${s.skipped ? 'text-amber-500' : ''}`}
                         >
                           {s.skipped ? <Eye size={12} /> : <EyeOff size={12} />}
                         </button>
@@ -2362,7 +2354,7 @@ export default function SlidesApp({
                           onClick={() => handleMoveSlide(idx, idx - 1)}
                           disabled={idx === 0}
                           aria-label={`Mover slide ${idx + 1} para cima`}
-                          className="p-1 rounded hover:bg-black/10 disabled:opacity-20"
+                          className="w-7 h-7 flex items-center justify-center rounded hover:bg-black/10 disabled:opacity-20"
                         >
                           <ChevronUp size={12} />
                         </button>
@@ -2371,7 +2363,7 @@ export default function SlidesApp({
                           onClick={() => handleMoveSlide(idx, idx + 1)}
                           disabled={idx === slides.length - 1}
                           aria-label={`Mover slide ${idx + 1} para baixo`}
-                          className="p-1 rounded hover:bg-black/10 disabled:opacity-20"
+                          className="w-7 h-7 flex items-center justify-center rounded hover:bg-black/10 disabled:opacity-20"
                         >
                           <ChevronDown size={12} />
                         </button>
@@ -2379,7 +2371,7 @@ export default function SlidesApp({
                           type="button"
                           onClick={() => handleDuplicateSlide(idx)}
                           aria-label={`Duplicar slide ${idx + 1}`}
-                          className="p-1 rounded hover:bg-black/10"
+                          className="w-7 h-7 flex items-center justify-center rounded hover:bg-black/10"
                         >
                           <Copy size={12} />
                         </button>
@@ -2387,7 +2379,7 @@ export default function SlidesApp({
                           type="button"
                           onClick={() => handleDeleteSlide(idx)}
                           aria-label={`Excluir slide ${idx + 1}`}
-                          className="p-1 rounded text-red-500 hover:bg-red-500/10"
+                          className="w-7 h-7 flex items-center justify-center rounded text-red-500 hover:bg-red-500/10"
                         >
                           <Trash2 size={12} />
                         </button>

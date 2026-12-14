@@ -2352,7 +2352,7 @@ export default function KeepApp({
               setFormChecklistDraft('');
               setIsModalOpen(true);
             }}
-            className="text-left flex-1 min-w-0"
+            className="text-left flex-1 min-w-0 min-h-[28px] flex items-center"
           >
             <h3 className="text-base font-extrabold tracking-tight leading-snug break-words hover:underline decoration-black/25 dark:decoration-white/25">
               {note.title}

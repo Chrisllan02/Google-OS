@@ -45,6 +45,7 @@ import {
   ExternalLink,
 } from 'lucide-react';
 import { GoogleIcons } from '../GoogleIcons';
+import MinimalSelect from '../MinimalSelect';
 import {
   bridge,
   type AppOpenPayload,
@@ -490,12 +491,14 @@ export default function MeetApp({
   const scheduledDisplayMeetings = useMemo(() => {
     if (upcomingMeetings.length > 0) return upcomingMeetings;
     const nowMs = currentTime.getTime();
-    const candidates = (data?.events || []).filter((ev) => ev.entryType !== 'task');
+    const candidates = (data?.events || []).filter(
+      (ev) => ev.entryType !== 'task' && ev.entryType !== 'outOfOffice',
+    );
     const sorted = [...candidates].sort((a, b) => {
-      const aDiff = new Date(a.start).getTime() - nowMs;
-      const bDiff = new Date(b.start).getTime() - nowMs;
-      const aFuture = aDiff >= -3600_000;
-      const bFuture = bDiff >= -3600_000;
+      const aDiff = new Date(a.end).getTime() - nowMs;
+      const bDiff = new Date(b.end).getTime() - nowMs;
+      const aFuture = aDiff >= 0;
+      const bFuture = bDiff >= 0;
       if (aFuture !== bFuture) return aFuture ? -1 : 1;
       return aFuture
         ? new Date(a.start).getTime() - new Date(b.start).getTime()
@@ -506,6 +509,11 @@ export default function MeetApp({
       meetCode: ev.meetLink ? normalizeMeetingCode(ev.meetLink) : generateDeterministicMeetCode(ev.id || ev.title),
     }));
   }, [upcomingMeetings, data?.events, currentTime]);
+
+  const isShowingRecentFallback =
+    upcomingMeetings.length === 0 &&
+    scheduledDisplayMeetings.length > 0 &&
+    new Date(scheduledDisplayMeetings[0].end).getTime() < currentTime.getTime();
 
   const enqueueWaitingPeer = (peerId: string, displayName?: string) => {
     const requestedAt = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
@@ -1989,18 +1997,13 @@ export default function MeetApp({
         <div className="p-6 space-y-5 text-sm">
           <div>
             <label className="block text-xs font-semibold mb-1.5 opacity-75">Microfone</label>
-            <select
-              aria-label="Selecionar microfone"
+            <MinimalSelect
+              ariaLabel="Selecionar microfone"
               value={selectedMicId}
-              onChange={(e) => setSelectedMicId(e.target.value)}
-              className="w-full px-3 py-2 rounded-lg border border-current/15 bg-transparent outline-none"
-            >
-              {micDevices.map((d) => (
-                <option key={d.deviceId} value={d.deviceId} className="text-black">
-                  {d.label}
-                </option>
-              ))}
-            </select>
+              onChange={(val) => setSelectedMicId(val)}
+              isDarkMode={isDarkMode}
+              options={micDevices.map((d) => ({ value: d.deviceId, label: d.label }))}
+            />
           </div>
 
           <div className="flex items-center justify-between py-2 border-y border-current/10">
@@ -2011,7 +2014,7 @@ export default function MeetApp({
             <button
               type="button"
               onClick={() => setNoiseReduction((v) => !v)}
-              className={`px-3 py-1 rounded-full text-xs font-medium ${
+              className={`px-3 py-1 min-h-[28px] rounded-full text-xs font-medium ${
                 noiseReduction ? 'bg-[#1A73E8] text-white' : 'bg-black/15 opacity-70'
               }`}
             >
@@ -2025,39 +2028,29 @@ export default function MeetApp({
               <button
                 type="button"
                 onClick={playTestSound}
-                className="text-xs text-[#1A73E8] hover:underline flex items-center gap-1"
+                className="min-h-[28px] px-2 rounded-full text-xs text-[#1A73E8] hover:bg-[#1A73E8]/10 flex items-center gap-1"
               >
                 <Volume2 size={13} /> Testar áudio
               </button>
             </div>
-            <select
-              aria-label="Selecionar alto-falante"
+            <MinimalSelect
+              ariaLabel="Selecionar alto-falante"
               value={selectedSpeakerId}
-              onChange={(e) => setSelectedSpeakerId(e.target.value)}
-              className="w-full px-3 py-2 rounded-lg border border-current/15 bg-transparent outline-none"
-            >
-              {speakerDevices.map((d) => (
-                <option key={d.deviceId} value={d.deviceId} className="text-black">
-                  {d.label}
-                </option>
-              ))}
-            </select>
+              onChange={(val) => setSelectedSpeakerId(val)}
+              isDarkMode={isDarkMode}
+              options={speakerDevices.map((d) => ({ value: d.deviceId, label: d.label }))}
+            />
           </div>
 
           <div>
             <label className="block text-xs font-semibold mb-1.5 opacity-75">Câmera</label>
-            <select
-              aria-label="Selecionar câmera"
+            <MinimalSelect
+              ariaLabel="Selecionar câmera"
               value={selectedCamId}
-              onChange={(e) => setSelectedCamId(e.target.value)}
-              className="w-full px-3 py-2 rounded-lg border border-current/15 bg-transparent outline-none"
-            >
-              {camDevices.map((d) => (
-                <option key={d.deviceId} value={d.deviceId} className="text-black">
-                  {d.label}
-                </option>
-              ))}
-            </select>
+              onChange={(val) => setSelectedCamId(val)}
+              isDarkMode={isDarkMode}
+              options={camDevices.map((d) => ({ value: d.deviceId, label: d.label }))}
+            />
           </div>
 
           <div className="flex items-center justify-between pt-2 border-t border-current/10">
@@ -2376,7 +2369,9 @@ export default function MeetApp({
             >
               <div className="flex items-center justify-between pb-3.5 mb-4 border-b border-current/10">
                 <div>
-                  <h2 className="text-base font-semibold">Próximas reuniões</h2>
+                  <h2 className="text-base font-semibold">
+                    {isShowingRecentFallback ? 'Reuniões recentes' : 'Próximas reuniões'}
+                  </h2>
                   <p className={`text-xs ${isDarkMode ? 'text-white/60' : 'text-[#5f6368]'}`}>
                     Sincronizadas entre todas as agendas
                   </p>
@@ -2453,8 +2448,8 @@ export default function MeetApp({
                                 }`}
                               >
                                 <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ backgroundColor: accColor }} />
-                                <span className="truncate max-w-[130px]">
-                                  {formatShortAccountTag(ev.accountEmail || ev.accountId || '')}
+                                <span className="truncate max-w-[190px]">
+                                  {ev.accountEmail || formatShortAccountTag(ev.accountEmail || ev.accountId || '')}
                                 </span>
                               </span>
                             )}

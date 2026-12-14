@@ -65,6 +65,8 @@ import {
 import { formatShortAccountTag, pickAccountColor } from '../../utils/accountsStore';
 import WorkspaceFileGallery, { type WorkspaceTemplateOption } from './WorkspaceFileGallery';
 import { GoogleIcons } from '../GoogleIcons';
+import MinimalSelect from '../MinimalSelect';
+import { pluralizePt } from '../../utils/ptFormat';
 import { AppOpenPayload, bridge, DashboardData, Permission, TaskItem } from '../../utils/GASBridge';
 import type { EnrichedDriveItem } from '../../utils/driveLogic';
 import {
@@ -986,7 +988,7 @@ export default function DocsApp({
       const nextTabs = tabs.map((t) => (t.id === activeTabId ? { ...t, html: safeUpdated } : t));
       setTabs(nextTabs);
       persistBundle(nextTabs, comments, versions, pageSetup);
-      toast(`${replacements} ocorrência(s) substituída(s)`);
+      toast(`${pluralizePt(replacements, 'ocorrência substituída', 'ocorrências substituídas')}`);
     } else {
       toast('Nenhuma ocorrência encontrada');
     }
@@ -2177,18 +2179,18 @@ export default function DocsApp({
               data-testid="docs-toolbar-search-menus"
               aria-label="Pesquisar nos menus"
               onClick={() => setShowCommandPalette(true)}
-              className={`p-1.5 rounded-full ${hoverBtn}`}
+              className={`min-w-[28px] min-h-[28px] p-1.5 rounded-full flex items-center justify-center ${hoverBtn}`}
               title="Pesquisar nos menus (Alt+/)"
             >
               <Search size={14} />
             </button>
-            <button type="button" aria-label="Desfazer" onClick={() => execFormat('undo')} className={`p-1.5 rounded-lg ${hoverBtn}`} title="Desfazer (Ctrl+Z)">
+            <button type="button" aria-label="Desfazer" onClick={() => execFormat('undo')} className={`min-w-[28px] min-h-[28px] p-1.5 rounded-lg flex items-center justify-center ${hoverBtn}`} title="Desfazer (Ctrl+Z)">
               <Undo2 size={14} />
             </button>
-            <button type="button" aria-label="Refazer" onClick={() => execFormat('redo')} className={`p-1.5 rounded-lg ${hoverBtn}`} title="Refazer (Ctrl+Y)">
+            <button type="button" aria-label="Refazer" onClick={() => execFormat('redo')} className={`min-w-[28px] min-h-[28px] p-1.5 rounded-lg flex items-center justify-center ${hoverBtn}`} title="Refazer (Ctrl+Y)">
               <Redo2 size={14} />
             </button>
-            <button type="button" aria-label="Imprimir" onClick={() => window.print()} className={`p-1.5 rounded-lg ${hoverBtn}`} title="Imprimir (Ctrl+P)">
+            <button type="button" aria-label="Imprimir" onClick={() => window.print()} className={`min-w-[28px] min-h-[28px] p-1.5 rounded-lg flex items-center justify-center ${hoverBtn}`} title="Imprimir (Ctrl+P)">
               <Printer size={14} />
             </button>
             <button
@@ -2205,65 +2207,63 @@ export default function DocsApp({
                   toast('Formatação copiada');
                 }
               }}
-              className={`p-1.5 rounded-lg ${copiedFormat ? 'bg-[#1A73E8]/20 text-[#1A73E8]' : hoverBtn}`}
+              className={`min-w-[28px] min-h-[28px] p-1.5 rounded-lg flex items-center justify-center ${copiedFormat ? 'bg-[#1A73E8]/20 text-[#1A73E8]' : hoverBtn}`}
               title="Pintor de formatação"
             >
               <Paintbrush size={14} />
             </button>
 
             {/* Zoom Select */}
-            <select
-              data-testid="docs-zoom-select"
-              aria-label="Zoom da página"
-              value={zoom}
-              onChange={(e) => setZoom(Number(e.target.value))}
-              className="text-xs bg-transparent px-1.5 py-1 rounded-lg outline-none cursor-pointer font-medium"
+            <MinimalSelect
+              testId="docs-zoom-select"
+              ariaLabel="Zoom da página"
               title="Zoom da página"
-            >
-              {[50, 75, 100, 125, 150].map((z) => (
-                <option key={z} value={z} className="text-black">
-                  {z}%
-                </option>
-              ))}
-            </select>
+              isDarkMode={isDarkMode}
+              compact
+              preserveSelection
+              value={String(zoom)}
+              options={[50, 75, 100, 125, 150].map((z) => ({ value: String(z), label: `${z}%` }))}
+              onChange={(val) => setZoom(Number(val))}
+            />
 
             <div className="w-[1px] h-4 bg-current opacity-15 mx-1" />
 
             {/* Heading Style Select */}
-            <select
-              data-testid="docs-heading-select"
-              aria-label="Estilos de parágrafo"
-              value={headingStyle}
-              onChange={(e) => handleApplyHeading(e.target.value)}
-              className="text-xs bg-transparent px-2 py-1 rounded-lg outline-none cursor-pointer font-medium whitespace-nowrap shrink-0"
+            <MinimalSelect
+              testId="docs-heading-select"
+              ariaLabel="Estilos de parágrafo"
               title="Estilos de parágrafo"
-            >
-              <option value="p" className="text-black">Texto normal</option>
-              <option value="h1" className="text-black font-bold">Título 1</option>
-              <option value="h2" className="text-black font-semibold">Título 2</option>
-              <option value="h3" className="text-black">Título 3</option>
-            </select>
+              isDarkMode={isDarkMode}
+              compact
+              preserveSelection
+              value={headingStyle}
+              options={[
+                { value: 'p', label: 'Texto normal' },
+                { value: 'h1', label: 'Título 1' },
+                { value: 'h2', label: 'Título 2' },
+                { value: 'h3', label: 'Título 3' },
+              ]}
+              onChange={(val) => handleApplyHeading(val)}
+            />
 
             <div className="w-[1px] h-4 bg-current opacity-15 mx-1" />
 
             {/* Font Family Select */}
-            <select
-              data-testid="docs-font-select"
-              aria-label="Fonte"
-              value={fontFamily}
-              onChange={(e) => {
-                setFontFamily(e.target.value);
-                execFormat('fontName', e.target.value);
-              }}
-              className="text-xs bg-transparent px-2 py-1 rounded-lg outline-none cursor-pointer max-w-[130px] truncate"
+            <MinimalSelect
+              testId="docs-font-select"
+              ariaLabel="Fonte"
               title="Fonte"
-            >
-              {FONT_FAMILIES.map((f) => (
-                <option key={f.label} value={f.value} className="text-black">
-                  {f.label}
-                </option>
-              ))}
-            </select>
+              isDarkMode={isDarkMode}
+              compact
+              preserveSelection
+              className="max-w-[140px]"
+              value={fontFamily}
+              options={FONT_FAMILIES.map((f) => ({ value: f.value, label: f.label }))}
+              onChange={(val) => {
+                setFontFamily(val);
+                execFormat('fontName', val);
+              }}
+            />
 
             <div className="w-[1px] h-4 bg-current opacity-15 mx-1" />
 
@@ -2273,7 +2273,7 @@ export default function DocsApp({
                 type="button"
                 aria-label="Diminuir tamanho da fonte"
                 onClick={() => handleApplyFontSize(fontSizePt - 1)}
-                className={`p-1 rounded ${hoverBtn}`}
+                className={`min-w-[28px] min-h-[28px] p-1 rounded flex items-center justify-center ${hoverBtn}`}
                 title="Diminuir tamanho da fonte"
               >
                 <Minus size={12} />
@@ -2283,13 +2283,13 @@ export default function DocsApp({
                 aria-label="Tamanho da fonte"
                 value={fontSizePt}
                 onChange={(e) => handleApplyFontSize(Number(e.target.value) || 11)}
-                className="w-8 text-center text-xs bg-transparent border border-current/20 rounded py-0.5 outline-none tabular-nums"
+                className="w-8 min-h-[28px] text-center text-xs bg-transparent border border-current/20 rounded py-0.5 outline-none tabular-nums"
               />
               <button
                 type="button"
                 aria-label="Aumentar tamanho da fonte"
                 onClick={() => handleApplyFontSize(fontSizePt + 1)}
-                className={`p-1 rounded ${hoverBtn}`}
+                className={`min-w-[28px] min-h-[28px] p-1 rounded flex items-center justify-center ${hoverBtn}`}
                 title="Aumentar tamanho da fonte"
               >
                 <Plus size={12} />
@@ -2304,7 +2304,7 @@ export default function DocsApp({
               data-testid="docs-bold-btn"
               aria-label="Negrito"
               onClick={() => execFormat('bold')}
-              className={`p-1.5 rounded-lg ${isBold ? 'bg-[#1A73E8]/20 text-[#1A73E8]' : hoverBtn}`}
+              className={`min-w-[28px] min-h-[28px] p-1.5 rounded-lg flex items-center justify-center ${isBold ? 'bg-[#1A73E8]/20 text-[#1A73E8]' : hoverBtn}`}
               title="Negrito (Ctrl+B)"
             >
               <Bold size={14} />
@@ -2313,7 +2313,7 @@ export default function DocsApp({
               type="button"
               aria-label="Itálico"
               onClick={() => execFormat('italic')}
-              className={`p-1.5 rounded-lg ${isItalic ? 'bg-[#1A73E8]/20 text-[#1A73E8]' : hoverBtn}`}
+              className={`min-w-[28px] min-h-[28px] p-1.5 rounded-lg flex items-center justify-center ${isItalic ? 'bg-[#1A73E8]/20 text-[#1A73E8]' : hoverBtn}`}
               title="Itálico (Ctrl+I)"
             >
               <Italic size={14} />
@@ -2322,7 +2322,7 @@ export default function DocsApp({
               type="button"
               aria-label="Sublinhado"
               onClick={() => execFormat('underline')}
-              className={`p-1.5 rounded-lg ${isUnderline ? 'bg-[#1A73E8]/20 text-[#1A73E8]' : hoverBtn}`}
+              className={`min-w-[28px] min-h-[28px] p-1.5 rounded-lg flex items-center justify-center ${isUnderline ? 'bg-[#1A73E8]/20 text-[#1A73E8]' : hoverBtn}`}
               title="Sublinhado (Ctrl+U)"
             >
               <Underline size={14} />
@@ -2331,7 +2331,7 @@ export default function DocsApp({
               type="button"
               aria-label="Tachado"
               onClick={() => execFormat('strikeThrough')}
-              className={`p-1.5 rounded-lg ${isStrike ? 'bg-[#1A73E8]/20 text-[#1A73E8]' : hoverBtn}`}
+              className={`min-w-[28px] min-h-[28px] p-1.5 rounded-lg flex items-center justify-center ${isStrike ? 'bg-[#1A73E8]/20 text-[#1A73E8]' : hoverBtn}`}
               title="Tachado"
             >
               <Strikethrough size={14} />
@@ -2348,7 +2348,7 @@ export default function DocsApp({
                 setShowSmartChipMenu(false);
                 setShowLineSpacingMenu(false);
               }}
-              className={`p-1.5 rounded-lg ${showTextColorPicker ? 'bg-[#1A73E8]/20 text-[#1A73E8]' : hoverBtn} font-bold text-xs flex flex-col items-center`}
+              className={`min-w-[28px] min-h-[28px] p-1.5 rounded-lg ${showTextColorPicker ? 'bg-[#1A73E8]/20 text-[#1A73E8]' : hoverBtn} font-bold text-xs flex flex-col items-center justify-center`}
               title="Cor do texto"
             >
               <span className="leading-none">A</span>
@@ -2366,7 +2366,7 @@ export default function DocsApp({
                 setShowSmartChipMenu(false);
                 setShowLineSpacingMenu(false);
               }}
-              className={`p-1.5 rounded-lg ${showHighlightPicker ? 'bg-[#1A73E8]/20 text-[#1A73E8]' : hoverBtn} text-xs flex flex-col items-center`}
+              className={`min-w-[28px] min-h-[28px] p-1.5 rounded-lg ${showHighlightPicker ? 'bg-[#1A73E8]/20 text-[#1A73E8]' : hoverBtn} text-xs flex flex-col items-center justify-center`}
               title="Cor de destaque (Marca-texto)"
             >
               <Edit3 size={12} />
@@ -2380,7 +2380,7 @@ export default function DocsApp({
               type="button"
               aria-label="Inserir link"
               onClick={() => setShowLinkModal(true)}
-              className={`p-1.5 rounded-lg ${hoverBtn}`}
+              className={`min-w-[28px] min-h-[28px] p-1.5 rounded-lg flex items-center justify-center ${hoverBtn}`}
               title="Inserir link (Ctrl+K)"
             >
               <Link2 size={14} />
@@ -2390,7 +2390,7 @@ export default function DocsApp({
               data-testid="docs-add-comment-btn"
               aria-label="Adicionar comentário"
               onClick={handleOpenAddComment}
-              className={`p-1.5 rounded-lg ${hoverBtn}`}
+              className={`min-w-[28px] min-h-[28px] p-1.5 rounded-lg flex items-center justify-center ${hoverBtn}`}
               title="Adicionar comentário (Ctrl+Alt+M)"
             >
               <MessageSquarePlus size={14} />
@@ -2399,7 +2399,7 @@ export default function DocsApp({
               type="button"
               aria-label="Inserir imagem"
               onClick={() => imageUploadRef.current?.click()}
-              className={`p-1.5 rounded-lg ${hoverBtn}`}
+              className={`min-w-[28px] min-h-[28px] p-1.5 rounded-lg flex items-center justify-center ${hoverBtn}`}
               title="Inserir imagem"
             >
               <ImageIcon size={14} />
@@ -2417,7 +2417,7 @@ export default function DocsApp({
                 setShowSmartChipMenu(false);
                 setShowLineSpacingMenu(false);
               }}
-              className={`p-1.5 rounded-lg ${showTableGridPicker ? 'bg-[#1A73E8]/20 text-[#1A73E8]' : hoverBtn}`}
+              className={`min-w-[28px] min-h-[28px] p-1.5 rounded-lg flex items-center justify-center ${showTableGridPicker ? 'bg-[#1A73E8]/20 text-[#1A73E8]' : hoverBtn}`}
               title="Inserir tabela"
             >
               <TableIcon size={14} />
@@ -2435,7 +2435,7 @@ export default function DocsApp({
                 setShowTableGridPicker(false);
                 setShowLineSpacingMenu(false);
               }}
-              className={`px-2 py-1 rounded-lg ${showSmartChipMenu ? 'bg-[#1A73E8]/20 text-[#1A73E8]' : `${hoverBtn} text-[#1A73E8]`} flex items-center gap-1 text-xs font-semibold`}
+              className={`min-h-[28px] px-2.5 py-1 rounded-lg ${showSmartChipMenu ? 'bg-[#1A73E8]/20 text-[#1A73E8]' : `${hoverBtn} text-[#1A73E8]`} flex items-center gap-1 text-xs font-semibold`}
               title="Inserir Smart Chip (@)"
             >
               <AtSign size={13} />
@@ -2449,7 +2449,7 @@ export default function DocsApp({
               type="button"
               aria-label="Alinhar à esquerda"
               onClick={() => execFormat('justifyLeft')}
-              className={`p-1.5 rounded-lg ${activeAlign === 'left' ? 'bg-[#1A73E8]/20 text-[#1A73E8]' : hoverBtn}`}
+              className={`min-w-[28px] min-h-[28px] p-1.5 rounded-lg flex items-center justify-center ${activeAlign === 'left' ? 'bg-[#1A73E8]/20 text-[#1A73E8]' : hoverBtn}`}
               title="Alinhar à esquerda"
             >
               <AlignLeft size={14} />
@@ -2458,7 +2458,7 @@ export default function DocsApp({
               type="button"
               aria-label="Centralizar"
               onClick={() => execFormat('justifyCenter')}
-              className={`p-1.5 rounded-lg ${activeAlign === 'center' ? 'bg-[#1A73E8]/20 text-[#1A73E8]' : hoverBtn}`}
+              className={`min-w-[28px] min-h-[28px] p-1.5 rounded-lg flex items-center justify-center ${activeAlign === 'center' ? 'bg-[#1A73E8]/20 text-[#1A73E8]' : hoverBtn}`}
               title="Centralizar"
             >
               <AlignCenter size={14} />
@@ -2467,7 +2467,7 @@ export default function DocsApp({
               type="button"
               aria-label="Alinhar à direita"
               onClick={() => execFormat('justifyRight')}
-              className={`p-1.5 rounded-lg ${activeAlign === 'right' ? 'bg-[#1A73E8]/20 text-[#1A73E8]' : hoverBtn}`}
+              className={`min-w-[28px] min-h-[28px] p-1.5 rounded-lg flex items-center justify-center ${activeAlign === 'right' ? 'bg-[#1A73E8]/20 text-[#1A73E8]' : hoverBtn}`}
               title="Alinhar à direita"
             >
               <AlignRight size={14} />
@@ -2476,7 +2476,7 @@ export default function DocsApp({
               type="button"
               aria-label="Justificar"
               onClick={() => execFormat('justifyFull')}
-              className={`p-1.5 rounded-lg ${activeAlign === 'justify' ? 'bg-[#1A73E8]/20 text-[#1A73E8]' : hoverBtn}`}
+              className={`min-w-[28px] min-h-[28px] p-1.5 rounded-lg flex items-center justify-center ${activeAlign === 'justify' ? 'bg-[#1A73E8]/20 text-[#1A73E8]' : hoverBtn}`}
               title="Justificar"
             >
               <AlignJustify size={14} />
@@ -2494,7 +2494,7 @@ export default function DocsApp({
                 setShowTableGridPicker(false);
                 setShowSmartChipMenu(false);
               }}
-              className={`px-1.5 py-1 rounded-lg ${showLineSpacingMenu ? 'bg-[#1A73E8]/20 text-[#1A73E8]' : hoverBtn} flex items-center gap-0.5 text-[11px] font-medium tabular-nums`}
+              className={`min-h-[28px] px-2 py-1 rounded-lg ${showLineSpacingMenu ? 'bg-[#1A73E8]/20 text-[#1A73E8]' : hoverBtn} flex items-center gap-0.5 text-[11px] font-medium tabular-nums`}
               title="Espaçamento entre linhas"
             >
               <ArrowUpDown size={13} />
@@ -2505,47 +2505,52 @@ export default function DocsApp({
               type="button"
               aria-label="Inserir checklist"
               onClick={() => insertHtmlAtCursor('<ul><li>[ ] Novo item de checklist</li></ul>')}
-              className={`p-1.5 rounded-lg ${hoverBtn}`}
+              className={`min-w-[28px] min-h-[28px] p-1.5 rounded-lg flex items-center justify-center ${hoverBtn}`}
               title="Inserir checklist"
             >
               <CheckSquare size={14} />
             </button>
-            <button type="button" aria-label="Lista com marcadores" onClick={() => execFormat('insertUnorderedList')} className={`p-1.5 rounded-lg ${hoverBtn}`} title="Lista com marcadores">
+            <button type="button" aria-label="Lista com marcadores" onClick={() => execFormat('insertUnorderedList')} className={`min-w-[28px] min-h-[28px] p-1.5 rounded-lg flex items-center justify-center ${hoverBtn}`} title="Lista com marcadores">
               <List size={14} />
             </button>
-            <button type="button" aria-label="Lista numerada" onClick={() => execFormat('insertOrderedList')} className={`p-1.5 rounded-lg ${hoverBtn}`} title="Lista numerada">
+            <button type="button" aria-label="Lista numerada" onClick={() => execFormat('insertOrderedList')} className={`min-w-[28px] min-h-[28px] p-1.5 rounded-lg flex items-center justify-center ${hoverBtn}`} title="Lista numerada">
               <ListOrdered size={14} />
             </button>
-            <button type="button" aria-label="Diminuir recuo" onClick={() => execFormat('outdent')} className={`p-1.5 rounded-lg ${hoverBtn}`} title="Diminuir recuo">
+            <button type="button" aria-label="Diminuir recuo" onClick={() => execFormat('outdent')} className={`min-w-[28px] min-h-[28px] p-1.5 rounded-lg flex items-center justify-center ${hoverBtn}`} title="Diminuir recuo">
               <Outdent size={14} />
             </button>
-            <button type="button" aria-label="Aumentar recuo" onClick={() => execFormat('indent')} className={`p-1.5 rounded-lg ${hoverBtn}`} title="Aumentar recuo">
+            <button type="button" aria-label="Aumentar recuo" onClick={() => execFormat('indent')} className={`min-w-[28px] min-h-[28px] p-1.5 rounded-lg flex items-center justify-center ${hoverBtn}`} title="Aumentar recuo">
               <Indent size={14} />
             </button>
-            <button type="button" aria-label="Limpar formatação" onClick={() => execFormat('removeFormat')} className={`p-1.5 rounded-lg ${hoverBtn}`} title="Limpar formatação">
+            <button type="button" aria-label="Limpar formatação" onClick={() => execFormat('removeFormat')} className={`min-w-[28px] min-h-[28px] p-1.5 rounded-lg flex items-center justify-center ${hoverBtn}`} title="Limpar formatação">
               <RemoveFormatting size={14} />
             </button>
           </div>
 
           {/* Right Mode Switcher: Edição / Sugestão / Visualização */}
           <div className="flex items-center gap-1 shrink-0 pl-2">
-            <select
-              data-testid="docs-mode-select"
-              aria-label="Modo do documento"
+            <MinimalSelect
+              testId="docs-mode-select"
+              ariaLabel="Modo do documento"
+              isDarkMode={isDarkMode}
+              compact
+              alignRight
+              preserveSelection
               value={docMode}
-              onChange={(e) => setDocMode(e.target.value as 'editing' | 'suggesting' | 'viewing')}
-              className={`text-xs font-semibold px-2.5 py-1 rounded-full border outline-none cursor-pointer ${
+              className={`font-semibold rounded-full ${
                 docMode === 'suggesting'
-                  ? 'bg-emerald-500/15 text-emerald-500 border-emerald-500/30'
+                  ? '!bg-emerald-500/15 !text-emerald-600 dark:!text-emerald-400 !border-emerald-500/30'
                   : docMode === 'viewing'
-                  ? 'bg-amber-500/15 text-amber-500 border-amber-500/30'
-                  : 'bg-[#1A73E8]/15 text-[#1A73E8] border-[#1A73E8]/30'
+                  ? '!bg-amber-500/15 !text-amber-600 dark:!text-amber-400 !border-amber-500/30'
+                  : '!bg-[#1A73E8]/15 !text-[#1A73E8] !border-[#1A73E8]/30'
               }`}
-            >
-              <option value="editing" className="text-black">✎ Edição</option>
-              <option value="suggesting" className="text-black">💬 Sugestão</option>
-              <option value="viewing" className="text-black">👁 Visualização</option>
-            </select>
+              options={[
+                { value: 'editing', label: '✎ Edição' },
+                { value: 'suggesting', label: '💬 Sugestão' },
+                { value: 'viewing', label: '👁 Visualização' },
+              ]}
+              onChange={(val) => setDocMode(val as 'editing' | 'suggesting' | 'viewing')}
+            />
           </div>
         </div>
 
@@ -2723,7 +2728,7 @@ export default function DocsApp({
                         data-testid="docs-add-tab-btn"
                         aria-label="Adicionar nova aba ao documento"
                         onClick={handleAddDocTab}
-                        className={`p-1 rounded-lg ${hoverBtn} text-[#1A73E8]`}
+                        className={`w-7 h-7 flex items-center justify-center rounded-lg ${hoverBtn} text-[#1A73E8]`}
                         title="Adicionar nova aba ao documento"
                       >
                         <Plus size={14} />
@@ -2732,7 +2737,7 @@ export default function DocsApp({
                         type="button"
                         aria-label="Fechar estrutura de tópicos"
                         onClick={() => setShowLeftOutline(false)}
-                        className={`p-1 rounded-lg lg:hidden ${hoverBtn}`}
+                        className={`w-7 h-7 flex items-center justify-center rounded-lg lg:hidden ${hoverBtn}`}
                       >
                         <X size={14} />
                       </button>
@@ -2783,7 +2788,7 @@ export default function DocsApp({
                               type="button"
                               aria-label={`Excluir aba ${tab.title}`}
                               onClick={(e) => handleDeleteDocTab(tab.id, e)}
-                              className="opacity-60 sm:opacity-0 sm:group-hover:opacity-100 p-1 rounded hover:text-red-500"
+                              className="opacity-60 sm:opacity-0 sm:group-hover:opacity-100 w-7 h-7 flex items-center justify-center rounded hover:text-red-500"
                               title="Excluir aba"
                             >
                               <X size={12} />

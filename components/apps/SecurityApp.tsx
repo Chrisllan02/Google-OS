@@ -389,7 +389,7 @@ export default function SecurityApp({
     setSessions((prev) => revokeOtherSessions(prev));
     await bridge.logAudit(
       'SESSIONS_REVOKED_ALL',
-      `${others.length} sessão(ões) externa(s) encerrada(s) remotamente.`
+      `${others.length === 1 ? '1 sessão externa encerrada' : `${others.length} sessões externas encerradas`} remotamente.`
     );
     toast('Todas as outras sessões foram encerradas.');
     loadLogs();
@@ -415,7 +415,7 @@ export default function SecurityApp({
     a.download = `auditoria-seguranca-${getLocalIsoDate()}.csv`;
     a.click();
     URL.revokeObjectURL(url);
-    toast(`Exportado CSV com ${filteredLogs.length} registro(s).`);
+    toast(`Exportado CSV com ${filteredLogs.length === 1 ? '1 registro' : `${filteredLogs.length} registros`}.`);
   };
 
   const filteredLogs = useMemo(

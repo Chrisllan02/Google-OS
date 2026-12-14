@@ -713,8 +713,8 @@ export default function DriveApp({
     if (updatedCount === 0) return;
     toast(
       shouldStar
-        ? `${updatedCount} item(ns) adicionado(s) a Com estrela.`
-        : `Estrela removida de ${updatedCount} item(ns).`
+        ? `${updatedCount === 1 ? '1 item adicionado' : `${updatedCount} itens adicionados`} a Com estrela.`
+        : `Estrela removida de ${updatedCount === 1 ? '1 item' : `${updatedCount} itens`}.`
     );
     await loadDriveItems();
   };
@@ -1107,7 +1107,7 @@ export default function DriveApp({
     const label =
       movedCount === 1 && moveItems.length === 1
         ? `"${moveItems[0].name}" movido com sucesso.`
-        : `${movedCount} item(ns) movido(s) com sucesso.`;
+        : `${movedCount === 1 ? '1 item movido' : `${movedCount} itens movidos`} com sucesso.`;
     setMoveItems([]);
     await loadDriveItems();
     toast(label);
@@ -2520,7 +2520,7 @@ export default function DriveApp({
                             }`}
                           >
                             <div className="flex items-center gap-3 min-w-0">
-                              <div className="relative w-6 h-6 shrink-0 flex items-center justify-center">
+                              <div className="relative w-7 h-7 shrink-0 flex items-center justify-center">
                                 <span className={isSelected ? 'opacity-0' : 'group-hover:opacity-0 transition-opacity'}>
                                   {renderItemIcon(fld, 'w-5 h-5')}
                                 </span>
@@ -2528,7 +2528,7 @@ export default function DriveApp({
                                   type="button"
                                   onClick={(e) => handleToggleItemCheckbox(e, fld.id)}
                                   aria-label={`Selecionar pasta ${fld.name}`}
-                                  className={`absolute inset-0 w-6 h-6 rounded-md border flex items-center justify-center transition-opacity ${
+                                  className={`absolute inset-0 w-7 h-7 rounded-md border flex items-center justify-center transition-opacity ${
                                     isSelected
                                       ? 'bg-[#1A73E8] border-[#1A73E8] text-white opacity-100'
                                       : `${borderSubtle} bg-white/80 dark:bg-black/40 opacity-0 group-hover:opacity-100 focus:opacity-100`
@@ -2643,7 +2643,7 @@ export default function DriveApp({
                                 type="button"
                                 onClick={(e) => handleToggleItemCheckbox(e, file.id)}
                                 aria-label={`Selecionar arquivo ${file.name}`}
-                                className={`absolute top-2 left-2 w-6 h-6 rounded-full border flex items-center justify-center transition-opacity ${
+                                className={`absolute top-2 left-2 w-7 h-7 rounded-full border flex items-center justify-center transition-opacity ${
                                   isSelected
                                     ? 'bg-[#1A73E8] border-[#1A73E8] text-white opacity-100'
                                     : 'bg-black/45 border-white/40 text-white opacity-0 group-hover:opacity-100 focus:opacity-100'
@@ -2660,7 +2660,7 @@ export default function DriveApp({
                                     e.stopPropagation();
                                     handleDownloadItem(file);
                                   }}
-                                  className="p-1.5 rounded-full bg-black/60 text-white hover:bg-black/80"
+                                  className="w-7 h-7 rounded-full bg-black/60 text-white hover:bg-black/80 flex items-center justify-center"
                                   aria-label={`Fazer download de ${file.name}`}
                                   title="Download"
                                 >
@@ -2672,7 +2672,7 @@ export default function DriveApp({
                                     e.stopPropagation();
                                     setShareItem(file);
                                   }}
-                                  className="p-1.5 rounded-full bg-black/60 text-white hover:bg-black/80"
+                                  className="w-7 h-7 rounded-full bg-black/60 text-white hover:bg-black/80 flex items-center justify-center"
                                   aria-label={`Compartilhar ${file.name}`}
                                   title="Compartilhar"
                                 >
@@ -3030,7 +3030,7 @@ export default function DriveApp({
                           <div className="font-medium">{data?.user?.name || 'Você'} (Proprietário)</div>
                           <div className={textMuted}>
                             {(selectedItem.sharedWith?.length || 0) > 0
-                              ? `Compartilhado com +${selectedItem.sharedWith?.length} pessoa(s)`
+                              ? `Compartilhado com +${selectedItem.sharedWith?.length} ${(selectedItem.sharedWith?.length || 0) === 1 ? 'pessoa' : 'pessoas'}`
                               : selectedItem.generalAccess === 'anyone_with_link'
                               ? 'Qualquer pessoa com o link'
                               : 'Particular para você'}

@@ -40,6 +40,7 @@ import {
   Upload,
   Eye,
 } from 'lucide-react';
+import MinimalSelect from '../MinimalSelect';
 import {
   AppOpenPayload,
   AuroraSettings,
@@ -867,45 +868,49 @@ export default function SettingsApp({
                       <div className="text-sm font-medium">Idioma do Workspace</div>
                       <div className={`text-xs ${mutedText}`}>Define menus, datas e formatação</div>
                     </div>
-                    <select
-                      aria-label="Idioma do Workspace"
+                    <MinimalSelect
+                      ariaLabel="Idioma do Workspace"
                       value={settings.language}
-                      onChange={(e) => {
-                        const language = e.target.value as WorkspaceLanguage;
+                      onChange={(val) => {
+                        const language = val as WorkspaceLanguage;
                         setSettings((prev) => ({ ...prev, language }));
                         toast(`Idioma atualizado para ${language}`);
                       }}
-                      className={`px-3 py-1.5 rounded-lg border text-xs outline-none ${
-                        isDarkMode ? 'bg-[#25262B] border-white/15 text-white' : 'bg-white border-gray-300 text-gray-800'
-                      }`}
-                    >
-                      <option value="pt-BR">Português (Brasil)</option>
-                      <option value="en-US">English (US)</option>
-                      <option value="es-ES">Español</option>
-                    </select>
+                      isDarkMode={isDarkMode}
+                      compact
+                      alignRight
+                      className="min-w-[175px]"
+                      options={[
+                        { value: 'pt-BR', label: 'Português (Brasil)' },
+                        { value: 'en-US', label: 'English (US)' },
+                        { value: 'es-ES', label: 'Español' },
+                      ]}
+                    />
                   </div>
                   <div className="p-4 flex flex-wrap items-center justify-between gap-3">
                     <div>
                       <div className="text-sm font-medium">Fuso horário principal</div>
                       <div className={`text-xs ${mutedText}`}>Sincronizado com Agenda e Tarefas</div>
                     </div>
-                    <select
-                      aria-label="Fuso horário principal"
+                    <MinimalSelect
+                      ariaLabel="Fuso horário principal"
                       value={settings.timezone}
-                      onChange={(e) => {
-                        const timezone = e.target.value as WorkspaceTimezone;
+                      onChange={(val) => {
+                        const timezone = val as WorkspaceTimezone;
                         setSettings((prev) => ({ ...prev, timezone }));
                         toast(`Fuso horário ajustado para ${timezone}`);
                       }}
-                      className={`px-3 py-1.5 rounded-lg border text-xs outline-none ${
-                        isDarkMode ? 'bg-[#25262B] border-white/15 text-white' : 'bg-white border-gray-300 text-gray-800'
-                      }`}
-                    >
-                      <option value="America/Sao_Paulo">Brasília (GMT-3)</option>
-                      <option value="America/New_York">Nova York (GMT-5)</option>
-                      <option value="Europe/Lisbon">Lisboa (GMT+0)</option>
-                      <option value="UTC">UTC (GMT+0)</option>
-                    </select>
+                      isDarkMode={isDarkMode}
+                      compact
+                      alignRight
+                      className="min-w-[175px]"
+                      options={[
+                        { value: 'America/Sao_Paulo', label: 'Brasília (GMT-3)' },
+                        { value: 'America/New_York', label: 'Nova York (GMT-5)' },
+                        { value: 'Europe/Lisbon', label: 'Lisboa (GMT+0)' },
+                        { value: 'UTC', label: 'UTC (GMT+0)' },
+                      ]}
+                    />
                   </div>
                 </div>
               </>
@@ -1258,25 +1263,27 @@ export default function SettingsApp({
                       <div className="text-sm font-medium">Retenção do histórico de atividades</div>
                       <div className={`text-xs ${mutedText}`}>Exclusão automática após o período selecionado</div>
                     </div>
-                    <select
-                      aria-label="Período de retenção"
-                      value={settings.privacy.historyRetentionDays}
-                      onChange={(e) => {
-                        const days = Number(e.target.value) as 30 | 90 | 365;
+                    <MinimalSelect
+                      ariaLabel="Período de retenção"
+                      value={String(settings.privacy.historyRetentionDays)}
+                      onChange={(val) => {
+                        const days = Number(val) as 30 | 90 | 365;
                         setSettings((prev) => ({
                           ...prev,
                           privacy: { ...prev.privacy, historyRetentionDays: days },
                         }));
                         toast(`Retenção ajustada para ${days} dias`);
                       }}
-                      className={`px-3 py-1.5 rounded-lg border text-xs outline-none ${
-                        isDarkMode ? 'bg-[#25262B] border-white/15 text-white' : 'bg-white border-gray-300 text-gray-800'
-                      }`}
-                    >
-                      <option value={30}>30 dias</option>
-                      <option value={90}>90 dias</option>
-                      <option value={365}>365 dias</option>
-                    </select>
+                      isDarkMode={isDarkMode}
+                      compact
+                      alignRight
+                      className="min-w-[120px]"
+                      options={[
+                        { value: '30', label: '30 dias' },
+                        { value: '90', label: '90 dias' },
+                        { value: '365', label: '365 dias' },
+                      ]}
+                    />
                   </div>
                 </div>
 
@@ -1838,7 +1845,7 @@ export default function SettingsApp({
                               type="button"
                               onClick={() => setShowByokGeminiKey((v) => !v)}
                               aria-label={showByokGeminiKey ? 'Ocultar chave Gemini' : 'Mostrar chave Gemini'}
-                              className={`absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded ${mutedText} hover:opacity-100 cursor-pointer`}
+                              className={`absolute right-1.5 top-1/2 -translate-y-1/2 w-7 h-7 flex items-center justify-center rounded-full ${mutedText} hover:opacity-100 cursor-pointer`}
                             >
                               {showByokGeminiKey ? <EyeOff size={14} /> : <Eye size={14} />}
                             </button>
@@ -1847,25 +1854,20 @@ export default function SettingsApp({
 
                         <label className="block space-y-1">
                           <span className="text-xs font-medium block">Modelo Gemini</span>
-                          <select
-                            aria-label="Modelo Gemini BYOK"
+                          <MinimalSelect
+                            ariaLabel="Modelo Gemini BYOK"
                             value={aiConfig.byokModel || DEFAULT_BYOK_GEMINI_MODEL}
-                            onChange={(e) => {
-                              setAiConfig((prev) => ({ ...prev, byokModel: e.target.value }));
+                            onChange={(val) => {
+                              setAiConfig((prev) => ({ ...prev, byokModel: val }));
                               if (byokTestResult) setByokTestResult(null);
                             }}
-                            className={`w-full px-3 py-2 rounded-lg border text-xs outline-none ${
-                              isDarkMode
-                                ? 'bg-[#25262B] border-white/15 text-white'
-                                : 'bg-white border-gray-300 text-gray-800'
-                            }`}
-                          >
-                            {BYOK_GEMINI_MODELS.map((m) => (
-                              <option key={m.id} value={m.id}>
-                                {m.label} ({m.hint})
-                              </option>
-                            ))}
-                          </select>
+                            isDarkMode={isDarkMode}
+                            compact
+                            options={BYOK_GEMINI_MODELS.map((m) => ({
+                              value: m.id,
+                              label: `${m.label} (${m.hint})`,
+                            }))}
+                          />
                         </label>
                       </div>
 
@@ -1951,11 +1953,11 @@ export default function SettingsApp({
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                         <label className="block space-y-1">
                           <span className="text-xs font-medium block">Compatibilidade do servidor local</span>
-                          <select
-                            aria-label="Compatibilidade do servidor local"
+                          <MinimalSelect
+                            ariaLabel="Compatibilidade do servidor local"
                             value={aiConfig.engine}
-                            onChange={(e) => {
-                              const nextEngine = e.target.value as LocalAIEngine;
+                            onChange={(val) => {
+                              const nextEngine = val as LocalAIEngine;
                               setAiConfig((prev) => {
                                 const prevPreset = LOCAL_AI_PRESETS.find((p) => p.engine === prev.engine);
                                 const nextPreset = LOCAL_AI_PRESETS.find((p) => p.engine === nextEngine);
@@ -1978,15 +1980,13 @@ export default function SettingsApp({
                               setAiEndpointError('');
                               setAiTestResult(null);
                             }}
-                            className={`w-full px-3 py-2 rounded-lg border text-xs outline-none ${
-                              isDarkMode
-                                ? 'bg-[#25262B] border-white/15 text-white'
-                                : 'bg-white border-gray-300 text-gray-800'
-                            }`}
-                          >
-                            <option value="ollama">Ollama (/api/chat)</option>
-                            <option value="openai-compatible">LM Studio / OpenAI-compatível (/v1/chat/completions)</option>
-                          </select>
+                            isDarkMode={isDarkMode}
+                            compact
+                            options={[
+                              { value: 'ollama', label: 'Ollama (/api/chat)' },
+                              { value: 'openai-compatible', label: 'LM Studio / OpenAI-compatível (/v1/chat/completions)' },
+                            ]}
+                          />
                         </label>
 
                         <label className="block space-y-1">

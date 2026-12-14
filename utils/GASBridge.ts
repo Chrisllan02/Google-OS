@@ -1553,7 +1553,9 @@ class GASBridge {
 
         await this.logAudit(
           'WORKSPACE_SYNC',
-          `Dados sincronizados diretamente de ${liveTokens.length} conta(s) Google (${liveTokens.map((t) => t.email).join(', ')}).`,
+          `Dados sincronizados diretamente de ${
+            liveTokens.length === 1 ? '1 conta Google' : `${liveTokens.length} contas Google`
+          } (${liveTokens.map((t) => t.email).join(', ')}).`,
           'SUCCESS',
         );
       }
@@ -4511,65 +4513,69 @@ class GASBridge {
           .join(', ');
         const accountSuffix = accountNames ? ` (Conta: ${accountNames})` : '';
 
+        const convCount = totalThreads === 1 ? '1 conversa' : `${totalThreads} conversas`;
+        const convMove = totalThreads === 1 ? 'a conversa' : 'as conversas';
+        const readSuffix = totalThreads === 1 ? 'lida' : 'lidas';
+        const unreadSuffix = totalThreads === 1 ? 'não lida' : 'não lidas';
         const actionMeta: Record<string, { title: string; desc: string; danger?: boolean }> = {
           trash: {
-            title: `Mover ${totalThreads} conversa(s) para a lixeira do Gmail?`,
-            desc: `Essa ação enviará ${totalThreads} conversa(s) para a lixeira.${accountSuffix}`,
+            title: `Mover ${convCount} para a lixeira do Gmail?`,
+            desc: `Essa ação enviará ${convCount} para a lixeira.${accountSuffix}`,
             danger: true,
           },
           delete_forever: {
-            title: `Remover ${totalThreads} conversa(s) no Gmail?`,
-            desc: `Essa ação enviará ${totalThreads} conversa(s) para a lixeira.${accountSuffix}`,
+            title: `Remover ${convCount} no Gmail?`,
+            desc: `Essa ação enviará ${convCount} para a lixeira.${accountSuffix}`,
             danger: true,
           },
           archive: {
-            title: `Arquivar ${totalThreads} conversa(s) no Gmail?`,
+            title: `Arquivar ${convCount} no Gmail?`,
             desc: `Remove da Caixa de Entrada mantendo em Todos os e-mails.${accountSuffix}`,
           },
           spam: {
-            title: `Denunciar ${totalThreads} conversa(s) como spam no Gmail?`,
-            desc: `Move a(s) conversa(s) para a pasta Spam.${accountSuffix}`,
+            title: `Denunciar ${convCount} como spam no Gmail?`,
+            desc: `Move ${convMove} para a pasta Spam.${accountSuffix}`,
             danger: true,
           },
           restore: {
-            title: `Restaurar ${totalThreads} conversa(s) para a Entrada do Gmail?`,
+            title: `Restaurar ${convCount} para a Entrada do Gmail?`,
             desc: `Retira da Lixeira/Spam e devolve para a Caixa de Entrada.${accountSuffix}`,
           },
           read: {
-            title: `Marcar ${totalThreads} conversa(s) como lida(s) no Gmail?`,
+            title: `Marcar ${convCount} como ${readSuffix} no Gmail?`,
             desc: `Atualiza o status de leitura diretamente no Gmail.${accountSuffix}`,
           },
           unread: {
-            title: `Marcar ${totalThreads} conversa(s) como não lida(s) no Gmail?`,
+            title: `Marcar ${convCount} como ${unreadSuffix} no Gmail?`,
             desc: `Atualiza o status de leitura diretamente no Gmail.${accountSuffix}`,
           },
           star: {
             title: `Adicionar estrela no Gmail?`,
-            desc: `Marca ${totalThreads} conversa(s) com estrela.${accountSuffix}`,
+            desc: `Marca ${convCount} com estrela.${accountSuffix}`,
           },
           unstar: {
             title: `Remover estrela no Gmail?`,
-            desc: `Remove a estrela de ${totalThreads} conversa(s).${accountSuffix}`,
+            desc: `Remove a estrela de ${convCount}.${accountSuffix}`,
           },
           important: {
             title: `Marcar como importante no Gmail?`,
-            desc: `Adiciona o marcador Importante em ${totalThreads} conversa(s).${accountSuffix}`,
+            desc: `Adiciona o marcador Importante em ${convCount}.${accountSuffix}`,
           },
           unimportant: {
             title: `Remover marcador Importante no Gmail?`,
-            desc: `Remove o marcador Importante de ${totalThreads} conversa(s).${accountSuffix}`,
+            desc: `Remove o marcador Importante de ${convCount}.${accountSuffix}`,
           },
           add_label: {
             title: `Aplicar marcador no Gmail?`,
-            desc: `Adiciona o marcador selecionado em ${totalThreads} conversa(s).${accountSuffix}`,
+            desc: `Adiciona o marcador selecionado em ${convCount}.${accountSuffix}`,
           },
           remove_label: {
             title: `Remover marcador no Gmail?`,
-            desc: `Remove o marcador selecionado de ${totalThreads} conversa(s).${accountSuffix}`,
+            desc: `Remove o marcador selecionado de ${convCount}.${accountSuffix}`,
           },
         };
         const meta = actionMeta[action] || {
-          title: `Atualizar ${totalThreads} conversa(s) no Gmail?`,
+          title: `Atualizar ${convCount} no Gmail?`,
           desc: `Essa alteração será sincronizada diretamente com o Gmail.${accountSuffix}`,
         };
         const ok = await confirmWorkspaceAction({
@@ -5760,7 +5766,11 @@ class GASBridge {
     if (connectedTokens.length > 0 && trashedRemote.length > 0) {
       const ok = await confirmWorkspaceAction({
         title: 'Esvaziar toda a lixeira do Google Drive?',
-        description: `${trashedRemote.length} arquivo(s) na lixeira serão excluídos permanentemente.`,
+        description: `${
+          trashedRemote.length === 1
+            ? '1 arquivo na lixeira será excluído'
+            : `${trashedRemote.length} arquivos na lixeira serão excluídos`
+        } permanentemente.`,
         confirmLabel: 'Esvaziar lixeira',
         danger: true,
       });
@@ -6207,7 +6217,9 @@ class GASBridge {
     if (!token || !this.isRemoteGoogleId(id) || tabs.length === 0) return false;
     const ok = await confirmWorkspaceAction({
       title: 'Salvar todas as abas no Google Sheets?',
-      description: `As ${tabs.length} aba(s) e formatações de "${docName || target?.name || 'Planilha'}" serão gravadas no Google Sheets (${accountEmail || 'sua conta'}).`,
+      description: `${
+        tabs.length === 1 ? 'A aba' : `As ${tabs.length} abas`
+      } e formatações de "${docName || target?.name || 'Planilha'}" serão gravadas no Google Sheets (${accountEmail || 'sua conta'}).`,
       confirmLabel: 'Salvar no Sheets',
     });
     if (!ok) return false;
@@ -6221,7 +6233,9 @@ class GASBridge {
     if (!token || !this.isRemoteGoogleId(id)) return false;
     const ok = await confirmWorkspaceAction({
       title: 'Salvar apresentação no Google Slides?',
-      description: `Os ${slides.length} slide(s) (incluindo fundos, formas, cores e imagens HTTPS) de "${deckName || target?.name || 'Apresentação'}" serão gravados no Google Slides (${accountEmail || 'sua conta'}).`,
+      description: `${
+        slides.length === 1 ? 'O slide' : `Os ${slides.length} slides`
+      } (incluindo fundos, formas, cores e imagens HTTPS) de "${deckName || target?.name || 'Apresentação'}" serão gravados no Google Slides (${accountEmail || 'sua conta'}).`,
       confirmLabel: 'Salvar no Slides',
     });
     if (!ok) return false;

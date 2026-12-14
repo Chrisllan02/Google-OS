@@ -39,6 +39,7 @@ import {
   HardDrive,
   Lock,
 } from 'lucide-react';
+import MinimalSelect from '../MinimalSelect';
 import {
   AppOpenPayload,
   bridge,
@@ -1077,7 +1078,11 @@ export default function CalendarApp({
         const holdRes = await bridge.mirrorBusyHoldAcrossAccounts(persistedEvent, effectiveAccounts);
         if (holdRes.created.length > 0) {
           nextEvents = [...holdRes.created, ...nextEvents];
-          showToast?.(`Evento criado e horário bloqueado em mais ${holdRes.created.length} conta(s).`);
+          showToast?.(
+            `Evento criado e horário bloqueado em mais ${
+              holdRes.created.length === 1 ? '1 conta' : `${holdRes.created.length} contas`
+            }.`
+          );
         } else {
           showToast?.('Evento criado e sincronizado com a Google Agenda.');
         }
@@ -1262,7 +1267,11 @@ export default function CalendarApp({
       }
       const next = [...imported, ...events];
       await syncEventsEverywhere(next);
-      showToast?.(`${imported.length} evento(s) importado(s) do arquivo .ics!`);
+      showToast?.(
+        `${
+          imported.length === 1 ? '1 evento importado' : `${imported.length} eventos importados`
+        } do arquivo .ics!`
+      );
     };
     reader.readAsText(file);
     e.target.value = '';
@@ -1661,7 +1670,7 @@ export default function CalendarApp({
                 onClick={() =>
                   setMiniCalMonth(new Date(miniCalMonth.getFullYear(), miniCalMonth.getMonth() - 1, 1))
                 }
-                className={`p-1.5 rounded-full ${hoverItem}`}
+                className={`w-7 h-7 rounded-full flex items-center justify-center ${hoverItem}`}
                 aria-label="Mês anterior"
               >
                 <ChevronLeft size={13} />
@@ -1670,7 +1679,7 @@ export default function CalendarApp({
                 onClick={() =>
                   setMiniCalMonth(new Date(miniCalMonth.getFullYear(), miniCalMonth.getMonth() + 1, 1))
                 }
-                className={`p-1.5 rounded-full ${hoverItem}`}
+                className={`w-7 h-7 rounded-full flex items-center justify-center ${hoverItem}`}
                 aria-label="Próximo mês"
               >
                 <ChevronRight size={13} />
@@ -1761,7 +1770,7 @@ export default function CalendarApp({
             <button
               data-testid={isMobileDrawer ? 'mobile-add-calendar-btn' : 'add-calendar-btn'}
               onClick={() => setShowNewCalendarInput((v) => !v)}
-              className={`p-1.5 rounded-full ${hoverItem}`}
+              className={`w-7 h-7 rounded-full flex items-center justify-center ${hoverItem}`}
               title="Adicionar nova agenda"
               aria-label="Adicionar nova agenda"
             >
@@ -1868,7 +1877,7 @@ export default function CalendarApp({
                           aria-label={`Remover agenda ${cal.name}`}
                           onClick={() => handleDeleteCalendar(cal.id)}
                           title={`Remover agenda ${cal.name}`}
-                          className="w-6 h-6 flex items-center justify-center rounded-full opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 hover:bg-red-500/20 hover:text-red-400 transition-all shrink-0"
+                          className="w-7 h-7 flex items-center justify-center rounded-full opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 hover:bg-red-500/20 hover:text-red-400 transition-all shrink-0"
                         >
                           <Trash2 size={12} />
                         </button>
@@ -3027,7 +3036,7 @@ export default function CalendarApp({
                           data-testid="rsvp-yes-btn"
                           aria-pressed={selfRsvp === 'accepted'}
                           onClick={() => handleRSVP(selectedEvent, 'accepted')}
-                          className={`px-3 py-1 rounded-full border font-semibold ${
+                          className={`px-3.5 min-h-[28px] rounded-full border font-semibold ${
                             selfRsvp === 'accepted'
                               ? 'bg-[#0F9D58] border-[#0F9D58] text-white shadow-sm'
                               : isDarkMode
@@ -3041,7 +3050,7 @@ export default function CalendarApp({
                           data-testid="rsvp-no-btn"
                           aria-pressed={selfRsvp === 'declined'}
                           onClick={() => handleRSVP(selectedEvent, 'declined')}
-                          className={`px-3 py-1 rounded-full border font-semibold ${
+                          className={`px-3.5 min-h-[28px] rounded-full border font-semibold ${
                             selfRsvp === 'declined'
                               ? 'bg-[#D93025] border-[#D93025] text-white shadow-sm'
                               : isDarkMode
@@ -3055,7 +3064,7 @@ export default function CalendarApp({
                           data-testid="rsvp-maybe-btn"
                           aria-pressed={selfRsvp === 'tentative'}
                           onClick={() => handleRSVP(selectedEvent, 'tentative')}
-                          className={`px-3 py-1 rounded-full border font-semibold ${
+                          className={`px-3.5 min-h-[28px] rounded-full border font-semibold ${
                             selfRsvp === 'tentative'
                               ? 'bg-[#E37400] border-[#E37400] text-white shadow-sm'
                               : isDarkMode
@@ -3162,7 +3171,8 @@ export default function CalendarApp({
                     <div className="space-y-2">
                       <div className="flex items-center justify-between gap-2">
                         <span className={`font-semibold text-[11px] ${textMuted}`}>
-                          {selectedEvent.guests.length} convidado(s)
+                          {selectedEvent.guests.length}{' '}
+                          {selectedEvent.guests.length === 1 ? 'convidado' : 'convidados'}
                         </span>
                         <button
                           onClick={() => {
@@ -3253,7 +3263,11 @@ export default function CalendarApp({
                               if (res.created.length > 0) {
                                 const merged = [...res.created, ...events];
                                 await syncEventsEverywhere(merged);
-                                showToast?.(`Horário bloqueado em ${res.created.length} outra(s) conta(s) sem expor detalhes.`);
+                                showToast?.(
+                                  `Horário bloqueado em ${
+                                    res.created.length === 1 ? '1 outra conta' : `${res.created.length} outras contas`
+                                  } sem expor detalhes.`
+                                );
                               } else {
                                 showToast?.('Este horário já está bloqueado nas outras contas.');
                               }
@@ -3274,20 +3288,18 @@ export default function CalendarApp({
                                 : otherAccounts[0].id;
                             return (
                               <div className="flex items-center gap-1.5">
-                                <select
-                                  aria-label="Conta destino para copiar evento"
+                                <MinimalSelect
+                                  ariaLabel="Conta destino para copiar evento"
                                   value={chosenTarget}
-                                  onChange={(e) => setCopyTargetAccountId(e.target.value)}
-                                  className={`px-2 py-1.5 rounded-lg border ${borderSubtle} text-[11px] outline-none ${
-                                    isDarkMode ? 'bg-[#20232B] text-white' : 'bg-white text-gray-800'
-                                  }`}
-                                >
-                                  {otherAccounts.map((acc) => (
-                                    <option key={`copy_${acc.id}`} value={acc.id}>
-                                      {acc.email}
-                                    </option>
-                                  ))}
-                                </select>
+                                  onChange={(val) => setCopyTargetAccountId(val)}
+                                  isDarkMode={isDarkMode}
+                                  compact
+                                  className="min-w-[165px]"
+                                  options={otherAccounts.map((acc) => ({
+                                    value: acc.id,
+                                    label: acc.email,
+                                  }))}
+                                />
                                 <button
                                   type="button"
                                   onClick={async () => {
@@ -3506,7 +3518,10 @@ export default function CalendarApp({
                             />
                             <div className="min-w-0">
                               <div className={`font-semibold ${isDarkMode ? 'text-amber-300' : 'text-amber-900'}`}>
-                                Conflito com {modalConflicts.length} compromisso(s)
+                                Conflito com{' '}
+                                {modalConflicts.length === 1
+                                  ? '1 compromisso'
+                                  : `${modalConflicts.length} compromissos`}
                               </div>
                               <div className={`text-[11px] truncate ${isDarkMode ? 'text-amber-100/80' : 'text-amber-800'}`}>
                                 {modalConflicts
@@ -3549,22 +3564,24 @@ export default function CalendarApp({
 
                         <div className="flex items-center gap-2">
                           <Repeat size={14} className={textMuted} />
-                          <select
-                            data-testid="event-recurrence-select"
+                          <MinimalSelect
+                            testId="event-recurrence-select"
+                            ariaLabel="Repetição do evento"
                             value={evRecurrence}
-                            onChange={(e) => setEvRecurrence(e.target.value as CalendarRecurrenceRule)}
-                            className={`px-3 py-1.5 rounded-xl border ${borderSubtle} ${
-                              isDarkMode ? 'bg-[#20232B]' : 'bg-white'
-                            } outline-none`}
-                          >
-                            <option value="none">Não se repete</option>
-                            <option value="daily">Todos os dias</option>
-                            <option value="weekdays">Todos os dias úteis (Seg–Sex)</option>
-                            <option value="weekly">Semanalmente</option>
-                            <option value="biweekly">Quinzenalmente (a cada 2 semanas)</option>
-                            <option value="monthly">Mensalmente</option>
-                            <option value="yearly">Anualmente</option>
-                          </select>
+                            onChange={(val) => setEvRecurrence(val as CalendarRecurrenceRule)}
+                            isDarkMode={isDarkMode}
+                            compact
+                            className="min-w-[200px]"
+                            options={[
+                              { value: 'none', label: 'Não se repete' },
+                              { value: 'daily', label: 'Todos os dias' },
+                              { value: 'weekdays', label: 'Todos os dias úteis (Seg–Sex)' },
+                              { value: 'weekly', label: 'Semanalmente' },
+                              { value: 'biweekly', label: 'Quinzenalmente (2 semanas)' },
+                              { value: 'monthly', label: 'Mensalmente' },
+                              { value: 'yearly', label: 'Anualmente' },
+                            ]}
+                          />
                         </div>
 
                         {evRecurrence !== 'none' && (
@@ -3738,20 +3755,21 @@ export default function CalendarApp({
                               </div>
                               <div className="flex flex-wrap items-center gap-2 pt-1">
                                 <span className={`text-[11px] ${textMuted}`}>Notificar convidados:</span>
-                                <select
-                                  aria-label="Notificar convidados por e-mail"
+                                <MinimalSelect
+                                  ariaLabel="Notificar convidados por e-mail"
                                   value={evSendUpdates}
-                                  onChange={(e) =>
-                                    setEvSendUpdates(e.target.value as 'all' | 'externalOnly' | 'none')
+                                  onChange={(val) =>
+                                    setEvSendUpdates(val as 'all' | 'externalOnly' | 'none')
                                   }
-                                  className={`px-2 py-1 rounded-lg border ${borderSubtle} text-[11px] outline-none ${
-                                    isDarkMode ? 'bg-[#20232B] text-white' : 'bg-white text-gray-800'
-                                  }`}
-                                >
-                                  <option value="all">Enviar para todos</option>
-                                  <option value="externalOnly">Apenas externos</option>
-                                  <option value="none">Não enviar e-mail</option>
-                                </select>
+                                  isDarkMode={isDarkMode}
+                                  compact
+                                  className="min-w-[155px]"
+                                  options={[
+                                    { value: 'all', label: 'Enviar para todos' },
+                                    { value: 'externalOnly', label: 'Apenas externos' },
+                                    { value: 'none', label: 'Não enviar e-mail' },
+                                  ]}
+                                />
                               </div>
                             </div>
                           )}
@@ -3784,20 +3802,17 @@ export default function CalendarApp({
                         </div>
                         <div>
                           <label className={`block text-[11px] mb-1 ${textMuted}`}>Agenda</label>
-                          <select
+                          <MinimalSelect
+                            ariaLabel="Agenda do compromisso"
                             value={evCalendarId}
-                            onChange={(e) => setEvCalendarId(e.target.value)}
-                            className={`w-full px-3 py-2 rounded-xl border ${borderSubtle} ${
-                              isDarkMode ? 'bg-[#20232B]' : 'bg-white'
-                            } outline-none`}
-                          >
-                            {calendars.map((c) => (
-                              <option key={c.id} value={c.id}>
-                                {c.name}
-                                {c.accountEmail ? ` (${c.accountEmail})` : ''}
-                              </option>
-                            ))}
-                          </select>
+                            onChange={(val) => setEvCalendarId(val)}
+                            isDarkMode={isDarkMode}
+                            compact
+                            options={calendars.map((c) => ({
+                              value: c.id,
+                              label: c.accountEmail ? `${c.name} (${c.accountEmail})` : c.name,
+                            }))}
+                          />
                         </div>
                       </div>
 
@@ -3905,49 +3920,55 @@ export default function CalendarApp({
                           <label className={`block text-[11px] mb-1 ${textMuted}`}>Notificação</label>
                           <div className="flex items-center gap-1.5">
                             <Bell size={13} className={textMuted} />
-                            <select
-                              value={evNotificationMins}
-                              onChange={(e) => setEvNotificationMins(Number(e.target.value))}
-                              className={`w-full px-2.5 py-2 rounded-xl border ${borderSubtle} ${
-                                isDarkMode ? 'bg-[#20232B]' : 'bg-white'
-                              } outline-none`}
-                            >
-                              <option value={5}>5 minutos antes</option>
-                              <option value={10}>10 minutos antes</option>
-                              <option value={15}>15 minutos antes</option>
-                              <option value={30}>30 minutos antes</option>
-                              <option value={60}>1 hora antes</option>
-                            </select>
+                            <MinimalSelect
+                              ariaLabel="Notificação"
+                              value={String(evNotificationMins)}
+                              onChange={(val) => setEvNotificationMins(Number(val))}
+                              isDarkMode={isDarkMode}
+                              compact
+                              className="flex-1 min-w-0"
+                              options={[
+                                { value: '5', label: '5 minutos antes' },
+                                { value: '10', label: '10 minutos antes' },
+                                { value: '15', label: '15 minutos antes' },
+                                { value: '30', label: '30 minutos antes' },
+                                { value: '60', label: '1 hora antes' },
+                              ]}
+                            />
                           </div>
                         </div>
 
                         <div>
                           <label className={`block text-[11px] mb-1 ${textMuted}`}>Disponibilidade</label>
-                          <select
+                          <MinimalSelect
+                            ariaLabel="Disponibilidade"
                             value={evBusyStatus}
-                            onChange={(e) => setEvBusyStatus(e.target.value as 'busy' | 'free')}
-                            className={`w-full px-2.5 py-2 rounded-xl border ${borderSubtle} ${
-                              isDarkMode ? 'bg-[#20232B]' : 'bg-white'
-                            } outline-none`}
-                          >
-                            <option value="busy">Ocupado</option>
-                            <option value="free">Disponível (Livre)</option>
-                          </select>
+                            onChange={(val) => setEvBusyStatus(val as 'busy' | 'free')}
+                            isDarkMode={isDarkMode}
+                            compact
+                            className="w-full"
+                            options={[
+                              { value: 'busy', label: 'Ocupado' },
+                              { value: 'free', label: 'Disponível (Livre)' },
+                            ]}
+                          />
                         </div>
 
                         <div>
                           <label className={`block text-[11px] mb-1 ${textMuted}`}>Visibilidade</label>
-                          <select
+                          <MinimalSelect
+                            ariaLabel="Visibilidade"
                             value={evVisibility}
-                            onChange={(e) => setEvVisibility(e.target.value as 'default' | 'public' | 'private')}
-                            className={`w-full px-2.5 py-2 rounded-xl border ${borderSubtle} ${
-                              isDarkMode ? 'bg-[#20232B]' : 'bg-white'
-                            } outline-none`}
-                          >
-                            <option value="default">Visibilidade padrão</option>
-                            <option value="public">Público</option>
-                            <option value="private">Particular</option>
-                          </select>
+                            onChange={(val) => setEvVisibility(val as 'default' | 'public' | 'private')}
+                            isDarkMode={isDarkMode}
+                            compact
+                            className="w-full"
+                            options={[
+                              { value: 'default', label: 'Visibilidade padrão' },
+                              { value: 'public', label: 'Público' },
+                              { value: 'private', label: 'Particular' },
+                            ]}
+                          />
                         </div>
                       </div>
 

@@ -26,6 +26,7 @@ import {
   X,
 } from 'lucide-react';
 import { GoogleIcons } from '../GoogleIcons';
+import MinimalSelect from '../MinimalSelect';
 import { bridge, type ConnectedAccountRecord } from '../../utils/GASBridge';
 import { formatShortAccountTag, normalizeAccountId, pickAccountColor } from '../../utils/accountsStore';
 import {
@@ -564,22 +565,21 @@ export default function FormsApp({
           aria-label={`Pergunta ${idx + 1}`}
           className={`flex-1 px-3 py-2 min-h-[42px] text-sm font-medium rounded-xl border outline-none ${inputBg}`}
         />
-        <select
+        <MinimalSelect
+          ariaLabel="Tipo da pergunta"
           value={q.type}
-          onChange={(e) =>
+          onChange={(val) =>
             updateActiveFormLocal((form) =>
-              updateQuestionInForm(form, q.id, { type: e.target.value as FormQuestionType }),
+              updateQuestionInForm(form, q.id, { type: val as FormQuestionType }),
             )
           }
-          aria-label="Tipo da pergunta"
-          className={`sm:w-52 px-3 py-2 min-h-[42px] text-xs sm:text-sm rounded-xl border outline-none cursor-pointer ${inputBg}`}
-        >
-          {(Object.keys(QUESTION_TYPE_LABELS) as FormQuestionType[]).map((typeKey) => (
-            <option key={typeKey} value={typeKey} className={isDarkMode ? 'bg-[#1a1f2b]' : 'bg-white'}>
-              {QUESTION_TYPE_LABELS[typeKey]}
-            </option>
-          ))}
-        </select>
+          isDarkMode={isDarkMode}
+          className="sm:w-52 shrink-0"
+          options={(Object.keys(QUESTION_TYPE_LABELS) as FormQuestionType[]).map((typeKey) => ({
+            value: typeKey,
+            label: QUESTION_TYPE_LABELS[typeKey],
+          }))}
+        />
       </div>
 
       {/* Options editor for multiple_choice / checkboxes / dropdown */}
@@ -1426,24 +1426,20 @@ export default function FormsApp({
                         )}
 
                         {q.type === 'dropdown' && (
-                          <select
+                          <MinimalSelect
+                            ariaLabel={q.title || 'Escolher opção'}
                             value={typeof val === 'string' ? val : ''}
-                            onChange={(e) =>
-                              setPreviewAnswers((p) => ({ ...p, [q.id]: e.target.value }))
+                            onChange={(nextVal) =>
+                              setPreviewAnswers((p) => ({ ...p, [q.id]: nextVal }))
                             }
-                            className={`w-full sm:w-64 px-3 py-2 min-h-[40px] text-sm rounded-xl border outline-none cursor-pointer ${inputBg}`}
-                          >
-                            <option value="">Escolher...</option>
-                            {(q.options || []).map((opt, optIdx) => (
-                              <option
-                                key={`${q.id}_opt_${optIdx}`}
-                                value={opt}
-                                className={isDarkMode ? 'bg-[#1a1f2b]' : 'bg-white'}
-                              >
-                                {opt}
-                              </option>
-                            ))}
-                          </select>
+                            isDarkMode={isDarkMode}
+                            placeholder="Escolher..."
+                            className="w-full sm:w-64"
+                            options={[
+                              { value: '', label: 'Escolher...' },
+                              ...(q.options || []).map((opt) => ({ value: opt, label: opt })),
+                            ]}
+                          />
                         )}
 
                         {q.type === 'scale' && (

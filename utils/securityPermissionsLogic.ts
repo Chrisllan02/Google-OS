@@ -356,13 +356,18 @@ export function evaluateSecurityChecklist(params: {
   workspaceScopesCount?: number;
 }): SecurityChecklistItem[] {
   const scopesCount = Math.max(0, params.workspaceScopesCount ?? 0);
+  const scopeLabel = scopesCount === 1 ? 'escopo autorizado' : 'escopos autorizados';
+  const appLabel =
+    params.oauthAppsCount === 1
+      ? '1 aplicativo externo conectado'
+      : `${params.oauthAppsCount} aplicativos externos conectados`;
   const oauthDescription =
     scopesCount > 0
       ? params.oauthAppsCount === 0
-        ? `Sessão Google Workspace com ${scopesCount} escopo(s) autorizado(s) e 0 aplicativo(s) de terceiros.`
-        : `Sessão Workspace (${scopesCount} escopos) e ${params.oauthAppsCount} aplicativo(s) externo(s) conectado(s).`
+        ? `Sessão Google Workspace com ${scopesCount} ${scopeLabel} e nenhum aplicativo de terceiros.`
+        : `Sessão Workspace (${scopesCount} escopos) e ${appLabel}.`
       : params.oauthAppsCount <= 3
-        ? `${params.oauthAppsCount} aplicativo(s) externo(s) com escopo mínimo.`
+        ? `${params.oauthAppsCount === 1 ? '1 aplicativo externo' : `${params.oauthAppsCount} aplicativos externos`} com escopo mínimo.`
         : `${params.oauthAppsCount} aplicativos externos conectados.`;
 
   return [
@@ -380,7 +385,11 @@ export function evaluateSecurityChecklist(params: {
       title: 'Sessões e dispositivos monitorados',
       description:
         params.activeSessionsCount <= 2
-          ? `${params.activeSessionsCount} sessão(ões) ativa(s) sob controle.`
+          ? `${
+              params.activeSessionsCount === 1
+                ? '1 sessão ativa'
+                : `${params.activeSessionsCount} sessões ativas`
+            } sob controle.`
           : `${params.activeSessionsCount} dispositivos autenticados: revise sessões antigas.`,
       passed: params.activeSessionsCount <= 2,
       actionLabel: params.activeSessionsCount <= 2 ? undefined : 'Encerrar antigas',
@@ -396,7 +405,11 @@ export function evaluateSecurityChecklist(params: {
       title: 'Auditoria e bloqueio de anomalias',
       description:
         params.blockedAttacksCount > 0
-          ? `${params.blockedAttacksCount} tentativa(s) bloqueada(s) e registrada(s) no log.`
+          ? `${
+              params.blockedAttacksCount === 1
+                ? '1 tentativa bloqueada e registrada'
+                : `${params.blockedAttacksCount} tentativas bloqueadas e registradas`
+            } no log.`
           : 'Nenhuma tentativa suspeita não tratada no registro atual.',
       passed: true,
     },

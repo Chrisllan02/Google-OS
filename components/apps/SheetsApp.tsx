@@ -55,6 +55,8 @@ import {
   deleteSheetComment,
 } from '../../utils/sheetsLogic';
 import type { AppOpenPayload, CalendarEvent, DashboardData, TaskItem } from '../../utils/GASBridge';
+import MinimalSelect from '../MinimalSelect';
+import { pluralizePt } from '../../utils/ptFormat';
 
 interface SheetsAppProps {
   onClose: () => void;
@@ -460,7 +462,7 @@ export default function SheetsApp({
         doc.title,
       );
       if (ok) {
-        showToast?.(`Todas as ${doc.sheets.length} aba(s) e estilos salvos no Google Sheets`);
+        showToast?.(`Todas as ${pluralizePt(doc.sheets.length, 'aba', 'abas')} e estilos salvos no Google Sheets`);
       }
     } catch {
       showToast?.('Não foi possível salvar no Google Sheets. Verifique sua conexão.');
@@ -1083,7 +1085,7 @@ export default function SheetsApp({
     setOpenMenu(null);
     notify(
       result.removedCount > 0
-        ? `${result.removedCount} linha(s) duplicada(s) removida(s).`
+        ? `${pluralizePt(result.removedCount, 'linha duplicada removida', 'linhas duplicadas removidas')}.`
         : 'Nenhuma linha duplicada encontrada.'
     );
   };
@@ -1167,7 +1169,7 @@ export default function SheetsApp({
       });
       return { ...sheet, cells: nextCells };
     });
-    notify(`${count} célula(s) atualizada(s).`);
+    notify(`${pluralizePt(count, 'célula atualizada', 'células atualizadas')}.`);
   };
 
   const handleSwitchSpreadsheet = async (item: EnrichedDriveItem) => {
@@ -2577,7 +2579,7 @@ export default function SheetsApp({
           <button
             onClick={handleUndo}
             disabled={undoStack.length === 0}
-            className="p-1.5 rounded hover:bg-black/10 disabled:opacity-35 shrink-0"
+            className="min-w-[28px] min-h-[28px] p-1.5 rounded flex items-center justify-center hover:bg-black/10 disabled:opacity-35 shrink-0"
             title="Desfazer (Ctrl+Z)"
           >
             <Undo2 size={14} />
@@ -2585,14 +2587,14 @@ export default function SheetsApp({
           <button
             onClick={handleRedo}
             disabled={redoStack.length === 0}
-            className="p-1.5 rounded hover:bg-black/10 disabled:opacity-35 shrink-0"
+            className="min-w-[28px] min-h-[28px] p-1.5 rounded flex items-center justify-center hover:bg-black/10 disabled:opacity-35 shrink-0"
             title="Refazer (Ctrl+Y)"
           >
             <Redo2 size={14} />
           </button>
           <button
             onClick={() => window.print()}
-            className="p-1.5 rounded hover:bg-black/10 shrink-0"
+            className="min-w-[28px] min-h-[28px] p-1.5 rounded flex items-center justify-center hover:bg-black/10 shrink-0"
             title="Imprimir"
           >
             <Printer size={14} />
@@ -2608,7 +2610,7 @@ export default function SheetsApp({
                 notify('Formatação copiada. Clique em outra célula para aplicar.');
               }
             }}
-            className={`p-1.5 rounded shrink-0 ${
+            className={`min-w-[28px] min-h-[28px] p-1.5 rounded flex items-center justify-center shrink-0 ${
               copiedCellStyle ? 'bg-[#0F9D58]/20 text-[#0F9D58]' : 'hover:bg-black/10'
             }`}
             title="Pintar formatação"
@@ -2616,25 +2618,21 @@ export default function SheetsApp({
             <PaintBucket size={14} />
           </button>
 
-          <select
-            value={zoom}
-            onChange={(e) => setZoom(Number(e.target.value))}
-            className={`text-xs px-1 py-0.5 rounded bg-transparent outline-none cursor-pointer shrink-0 ${
-              isDarkMode ? 'text-white/80' : 'text-gray-700'
-            }`}
+          <MinimalSelect
+            ariaLabel="Zoom da planilha"
             title="Zoom"
-          >
-            <option value={90}>90%</option>
-            <option value={100}>100%</option>
-            <option value={115}>115%</option>
-            <option value={125}>125%</option>
-          </select>
+            isDarkMode={isDarkMode}
+            compact
+            value={String(zoom)}
+            options={[90, 100, 115, 125].map((z) => ({ value: String(z), label: `${z}%` }))}
+            onChange={(val) => setZoom(Number(val))}
+          />
 
           <div className="w-[1px] h-4 bg-gray-300 dark:bg-white/15 mx-0.5 shrink-0" />
 
           <button
             onClick={() => applyStyleToSelection({ numberFormat: 'currency_brl' })}
-            className={`px-1.5 py-0.5 rounded text-xs font-semibold shrink-0 ${
+            className={`min-w-[28px] min-h-[28px] px-1.5 py-0.5 rounded flex items-center justify-center text-xs font-semibold shrink-0 ${
               activeCellStyle.numberFormat === 'currency_brl'
                 ? 'bg-[#0F9D58]/20 text-[#0F9D58]'
                 : 'hover:bg-black/10'
@@ -2645,7 +2643,7 @@ export default function SheetsApp({
           </button>
           <button
             onClick={() => applyStyleToSelection({ numberFormat: 'percent' })}
-            className={`px-1.5 py-0.5 rounded text-xs font-semibold shrink-0 ${
+            className={`min-w-[28px] min-h-[28px] px-1.5 py-0.5 rounded flex items-center justify-center text-xs font-semibold shrink-0 ${
               activeCellStyle.numberFormat === 'percent'
                 ? 'bg-[#0F9D58]/20 text-[#0F9D58]'
                 : 'hover:bg-black/10'
@@ -2656,14 +2654,14 @@ export default function SheetsApp({
           </button>
           <button
             onClick={() => handleAdjustDecimals(-1)}
-            className="px-1.5 py-0.5 rounded text-[11px] font-mono hover:bg-black/10 shrink-0"
+            className="min-w-[28px] min-h-[28px] px-1.5 py-0.5 rounded flex items-center justify-center text-[11px] font-mono hover:bg-black/10 shrink-0"
             title="Diminuir casas decimais"
           >
             .0
           </button>
           <button
             onClick={() => handleAdjustDecimals(1)}
-            className="px-1.5 py-0.5 rounded text-[11px] font-mono hover:bg-black/10 shrink-0"
+            className="min-w-[28px] min-h-[28px] px-1.5 py-0.5 rounded flex items-center justify-center text-[11px] font-mono hover:bg-black/10 shrink-0"
             title="Aumentar casas decimais"
           >
             .00
@@ -2671,24 +2669,19 @@ export default function SheetsApp({
 
           <div className="w-[1px] h-4 bg-gray-300 dark:bg-white/15 mx-0.5 shrink-0" />
 
-          <select
-            value={activeCellStyle.fontSize || 12}
-            onChange={(e) => applyStyleToSelection({ fontSize: Number(e.target.value) })}
-            className={`text-xs px-1 py-0.5 rounded bg-transparent outline-none cursor-pointer font-mono shrink-0 ${
-              isDarkMode ? 'text-white/80' : 'text-gray-700'
-            }`}
+          <MinimalSelect
+            ariaLabel="Tamanho da fonte"
             title="Tamanho da fonte"
-          >
-            <option value={10}>10</option>
-            <option value={11}>11</option>
-            <option value={12}>12</option>
-            <option value={14}>14</option>
-            <option value={16}>16</option>
-          </select>
+            isDarkMode={isDarkMode}
+            compact
+            value={String(activeCellStyle.fontSize || 12)}
+            options={[10, 11, 12, 14, 16].map((sz) => ({ value: String(sz), label: String(sz) }))}
+            onChange={(val) => applyStyleToSelection({ fontSize: Number(val) })}
+          />
 
           <button
             onClick={() => handleToggleStyleFlag('bold')}
-            className={`p-1.5 rounded shrink-0 ${
+            className={`min-w-[28px] min-h-[28px] p-1.5 rounded flex items-center justify-center shrink-0 ${
               activeCellStyle.bold ? 'bg-[#0F9D58]/20 text-[#0F9D58]' : 'hover:bg-black/10'
             }`}
             title="Negrito (Ctrl+B)"
@@ -2756,7 +2749,7 @@ export default function SheetsApp({
 
           <button
             onClick={() => applyStyleToSelection({ borders: !activeCellStyle.borders })}
-            className={`p-1.5 rounded shrink-0 ${
+            className={`min-w-[28px] min-h-[28px] p-1.5 rounded flex items-center justify-center shrink-0 ${
               activeCellStyle.borders ? 'bg-[#0F9D58]/20 text-[#0F9D58]' : 'hover:bg-black/10'
             }`}
             title="Bordas destacadas na seleção"
@@ -2766,7 +2759,7 @@ export default function SheetsApp({
 
           <button
             onClick={handleToggleMergeSelection}
-            className={`p-1.5 rounded shrink-0 ${
+            className={`min-w-[28px] min-h-[28px] p-1.5 rounded flex items-center justify-center shrink-0 ${
               activeCellStyle.colSpan || activeCellStyle.rowSpan
                 ? 'bg-[#0F9D58]/20 text-[#0F9D58]'
                 : 'hover:bg-black/10'
@@ -2780,7 +2773,7 @@ export default function SheetsApp({
 
           <button
             onClick={() => applyStyleToSelection({ align: 'left' })}
-            className={`p-1.5 rounded shrink-0 ${
+            className={`min-w-[28px] min-h-[28px] p-1.5 rounded flex items-center justify-center shrink-0 ${
               activeCellStyle.align === 'left' ? 'bg-[#0F9D58]/20 text-[#0F9D58]' : 'hover:bg-black/10'
             }`}
             title="Alinhar à esquerda"
@@ -2789,7 +2782,7 @@ export default function SheetsApp({
           </button>
           <button
             onClick={() => applyStyleToSelection({ align: 'center' })}
-            className={`p-1.5 rounded shrink-0 ${
+            className={`min-w-[28px] min-h-[28px] p-1.5 rounded flex items-center justify-center shrink-0 ${
               activeCellStyle.align === 'center' ? 'bg-[#0F9D58]/20 text-[#0F9D58]' : 'hover:bg-black/10'
             }`}
             title="Centralizar"
@@ -2798,7 +2791,7 @@ export default function SheetsApp({
           </button>
           <button
             onClick={() => applyStyleToSelection({ align: 'right' })}
-            className={`p-1.5 rounded shrink-0 ${
+            className={`min-w-[28px] min-h-[28px] p-1.5 rounded flex items-center justify-center shrink-0 ${
               activeCellStyle.align === 'right' ? 'bg-[#0F9D58]/20 text-[#0F9D58]' : 'hover:bg-black/10'
             }`}
             title="Alinhar à direita"
@@ -2810,7 +2803,7 @@ export default function SheetsApp({
             onClick={() =>
               applyStyleToSelection({ wrap: activeCellStyle.wrap === 'wrap' ? 'overflow' : 'wrap' })
             }
-            className={`p-1.5 rounded shrink-0 ${
+            className={`min-w-[28px] min-h-[28px] p-1.5 rounded flex items-center justify-center shrink-0 ${
               activeCellStyle.wrap === 'wrap' ? 'bg-[#0F9D58]/20 text-[#0F9D58]' : 'hover:bg-black/10'
             }`}
             title="Quebrar texto automaticamente (Wrap)"

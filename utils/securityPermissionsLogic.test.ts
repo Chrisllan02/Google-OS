@@ -260,5 +260,5 @@ test('filterWorkspacePermissions includes resourceType "all" on specific tabs, p
   });
   const oauthItem = checklistWithScopes.find((c) => c.id === 'chk_oauth');
   assert.equal(oauthItem?.passed, true);
-  assert.match(oauthItem?.description || '', /19 escopo\(s\) autorizado\(s\)/);
+  assert.match(oauthItem?.description || '', /19 escopos autorizados/);
 });

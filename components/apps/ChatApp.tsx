@@ -931,8 +931,8 @@ export default function ChatApp({
 
                       {unread && (
                         <span
-                          className="w-5 h-5 flex items-center justify-center text-[10px] font-bold tabular-nums rounded-full bg-[#00ac47] text-white shrink-0"
-                          aria-label={`${space.unreadCount} mensagens não lidas`}
+                          className="w-6 h-6 flex items-center justify-center text-[10px] font-bold tabular-nums rounded-full bg-[#00ac47] text-white shrink-0"
+                          aria-label={`${space.unreadCount} ${space.unreadCount === 1 ? 'mensagem não lida' : 'mensagens não lidas'}`}
                         >
                           {space.unreadCount}
                         </span>
@@ -1452,7 +1452,7 @@ export default function ChatApp({
                           </div>
                           {msg.edited && (
                             <span className={`text-[10px] ${msg.isFromMe ? 'text-white/75' : mutedText}`}>
-                              editada
+                              (editada)
                             </span>
                           )}
                           <span

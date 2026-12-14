@@ -606,15 +606,19 @@ export default function TasksApp({
             e.stopPropagation();
             handleToggleTask(task.id);
           }}
-          className={`w-6 h-6 rounded-full border-2 flex items-center justify-center mt-0.5 transition-all shrink-0 ${
-            task.completed
-              ? 'bg-[#34A853] border-[#34A853] text-white'
-              : isDarkMode
-              ? 'border-white/40 hover:border-[#3B82F6]'
-              : 'border-gray-400 hover:border-[#3B82F6]'
-          }`}
+          className={`w-7 h-7 rounded-full flex items-center justify-center transition-all shrink-0`}
         >
-          {task.completed && <Check size={12} strokeWidth={3} />}
+          <span
+            className={`w-5 h-5 rounded-full border-2 flex items-center justify-center transition-all ${
+              task.completed
+                ? 'bg-[#34A853] border-[#34A853] text-white'
+                : isDarkMode
+                ? 'border-white/40 hover:border-[#3B82F6]'
+                : 'border-gray-400 hover:border-[#3B82F6]'
+            }`}
+          >
+            {task.completed && <Check size={11} strokeWidth={3} />}
+          </span>
         </button>
 
         <div className="flex-1 min-w-0">
@@ -638,7 +642,7 @@ export default function TasksApp({
                   type="button"
                   aria-label={`Recuar "${task.title}" como subtarefa`}
                   onClick={(e) => handleIndentTask(task, e)}
-                  className="p-1 rounded opacity-0 group-hover:opacity-70 focus:opacity-100 hover:!opacity-100"
+                  className="w-7 h-7 flex items-center justify-center rounded opacity-0 group-hover:opacity-70 focus:opacity-100 hover:!opacity-100"
                   title="Recuar como subtarefa da tarefa acima"
                 >
                   <CornerDownRight size={13} />
@@ -648,7 +652,7 @@ export default function TasksApp({
                 type="button"
                 aria-label={task.starred ? `Remover estrela de "${task.title}"` : `Marcar "${task.title}" com estrela`}
                 onClick={(e) => handleToggleStar(task.id, e)}
-                className={`p-1 rounded transition-transform hover:scale-110 shrink-0 ${
+                className={`w-7 h-7 flex items-center justify-center rounded transition-transform hover:scale-110 shrink-0 ${
                   task.starred
                     ? 'text-[#FBBC04]'
                     : isDarkMode
@@ -1311,7 +1315,7 @@ export default function TasksApp({
                           setRenamingListId(list.id);
                           setRenameValue(list.title);
                         }}
-                        className={`p-1.5 rounded-lg ${
+                        className={`w-7 h-7 flex items-center justify-center rounded-lg ${
                           isDarkMode ? 'hover:bg-white/10 text-white/60' : 'hover:bg-gray-100 text-gray-500'
                         }`}
                         title="Renomear lista"
@@ -1323,7 +1327,7 @@ export default function TasksApp({
                           type="button"
                           aria-label={`Excluir lista "${list.title}"`}
                           onClick={() => handleDeleteList(list.id)}
-                          className="p-1.5 rounded-lg text-red-400 hover:bg-red-500/10"
+                          className="w-7 h-7 flex items-center justify-center rounded-lg text-red-400 hover:bg-red-500/10"
                           title="Excluir lista"
                         >
                           <Trash2 size={13} />
@@ -1381,7 +1385,7 @@ export default function TasksApp({
                                     [list.id]: !prev[list.id],
                                   }))
                                 }
-                                className="flex items-center gap-1 text-xs font-semibold opacity-65 hover:opacity-100"
+                                className="flex items-center gap-1 min-h-[28px] px-1 rounded-lg text-xs font-semibold opacity-65 hover:opacity-100"
                               >
                                 {isCompletedCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
                                 <span>Concluídas ({completed.length})</span>
@@ -1389,7 +1393,7 @@ export default function TasksApp({
                               <button
                                 type="button"
                                 onClick={() => handleClearCompletedInList(list.id)}
-                                className="text-[11px] font-medium text-red-500 hover:underline"
+                                className="min-h-[28px] px-2 rounded-lg text-[11px] font-medium text-red-500 hover:underline"
                               >
                                 Limpar
                               </button>

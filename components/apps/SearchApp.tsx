@@ -31,6 +31,7 @@ import {
   type SearchDateFilter,
 } from '../../utils/searchLogic';
 import type { AppOpenPayload, DashboardData, EmailItem, GroundingSource } from '../../utils/GASBridge';
+import MinimalSelect from '../MinimalSelect';
 import { getCalendarEventKey } from '../../utils/calendarLogic';
 
 interface SearchAppProps {
@@ -528,7 +529,7 @@ export default function SearchApp({
                   type="button"
                   aria-label="Limpar pesquisa"
                   onClick={clearSearchQuery}
-                  className="p-1 rounded-full hover:bg-black/10 mr-1.5 shrink-0"
+                  className="w-7 h-7 flex items-center justify-center rounded-full hover:bg-black/10 mr-1.5 shrink-0"
                 >
                   <X size={14} />
                 </button>
@@ -542,7 +543,7 @@ export default function SearchApp({
                 <button
                   type="button"
                   onClick={() => setMode('workspace')}
-                  className={`px-3 py-1 rounded-full text-[11px] font-medium transition-colors flex items-center gap-1 whitespace-nowrap ${
+                  className={`px-3 py-1 min-h-[28px] rounded-full text-[11px] font-medium transition-colors flex items-center gap-1 whitespace-nowrap ${
                     mode === 'workspace'
                       ? isDarkMode
                         ? 'bg-white/20 text-white'
@@ -558,7 +559,7 @@ export default function SearchApp({
                     setMode('web');
                     if (localQuery.trim()) handleWebSearch();
                   }}
-                  className={`px-3 py-1 rounded-full text-[11px] font-medium transition-colors flex items-center gap-1 whitespace-nowrap ${
+                  className={`px-3 py-1 min-h-[28px] rounded-full text-[11px] font-medium transition-colors flex items-center gap-1 whitespace-nowrap ${
                     mode === 'web' ? 'bg-[#1A73E8] text-white' : mutedText
                   }`}
                 >
@@ -698,21 +699,21 @@ export default function SearchApp({
             </div>
 
             {typeFilter === 'files' && (
-              <select
-                aria-label="Filtrar por tipo de arquivo"
+              <MinimalSelect
+                ariaLabel="Filtrar por tipo de arquivo"
+                isDarkMode={isDarkMode}
+                compact
                 value={fileTypeSubfilter}
-                onChange={(e) => setFileTypeSubfilter(e.target.value)}
-                className={`px-2.5 py-1 rounded-lg border text-xs outline-none ${
-                  isDarkMode ? 'bg-[#303134] border-white/15 text-white' : 'bg-white border-gray-200 text-gray-800'
-                }`}
-              >
-                <option value="all">Todos os arquivos</option>
-                <option value="doc">Docs</option>
-                <option value="sheet">Planilhas</option>
-                <option value="slide">Slides</option>
-                <option value="folder">Pastas</option>
-                <option value="pdf">PDF</option>
-              </select>
+                options={[
+                  { value: 'all', label: 'Todos os arquivos' },
+                  { value: 'doc', label: 'Docs' },
+                  { value: 'sheet', label: 'Planilhas' },
+                  { value: 'slide', label: 'Slides' },
+                  { value: 'folder', label: 'Pastas' },
+                  { value: 'pdf', label: 'PDF' },
+                ]}
+                onChange={(val) => setFileTypeSubfilter(val)}
+              />
             )}
 
             <div className="flex items-center gap-1 flex-wrap">
@@ -745,7 +746,7 @@ export default function SearchApp({
               <button
                 type="button"
                 onClick={resetAllFilters}
-                className="px-2.5 py-1 rounded-lg text-xs font-medium text-[#1A73E8] hover:bg-[#1A73E8]/10 whitespace-nowrap"
+                className="px-2.5 py-1 min-h-[28px] rounded-lg text-xs font-medium text-[#1A73E8] hover:bg-[#1A73E8]/10 whitespace-nowrap"
               >
                 Limpar filtros
               </button>

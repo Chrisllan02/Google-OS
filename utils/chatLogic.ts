@@ -604,10 +604,23 @@ export function getDemoChatSpaceMembers(space: ChatSpace): ChatSpaceMember[] {
       { id: `${space.id}_peer`, displayName: baseName, role: 'MEMBER' },
     ];
   }
+  const extraNames = [
+    'Juliana Melo',
+    `Marcos Silva · ${domain}`,
+    `Ana Costa · ${domain}`,
+    `Rafael Lima · ${domain}`,
+    `Camila Teixeira · ${domain}`,
+    `Bruno Almeida · ${domain}`,
+    `Fernanda Souza · ${domain}`,
+    `Lucas Pereira · ${domain}`,
+  ];
+  const targetCount = Math.max(2, Math.min(space.memberCount || 4, extraNames.length + 1));
   return [
     { id: `${space.id}_m1`, displayName: `Você (${space.accountEmail})`, role: 'OWNER' },
-    { id: `${space.id}_m2`, displayName: 'Juliana Melo', role: 'MEMBER' },
-    { id: `${space.id}_m3`, displayName: `Marcos Silva · ${domain}`, role: 'MEMBER' },
-    { id: `${space.id}_m4`, displayName: `Ana Costa · ${domain}`, role: 'MEMBER' },
+    ...extraNames.slice(0, targetCount - 1).map((name, idx) => ({
+      id: `${space.id}_m${idx + 2}`,
+      displayName: name,
+      role: 'MEMBER',
+    })),
   ];
 }

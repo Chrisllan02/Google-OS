@@ -1274,7 +1274,27 @@ export default function MailApp({
       mute: 'silenciados',
       pin: 'fixados no topo',
     };
-    toast(`${ids.length} conversa(s) ${actionLabels[action] || 'atualizadas'}.`);
+    const singularLabels: Record<string, string> = {
+      delete_forever: 'excluída permanentemente',
+      trash: 'movida para a lixeira',
+      archive: 'arquivada',
+      spam: 'marcada como spam',
+      restore: 'restaurada para a Entrada',
+      read: 'marcada como lida',
+      unread: 'marcada como não lida',
+      star: 'marcada com estrela',
+      important: 'marcada como importante',
+      snooze: 'adiada',
+      add_label: 'etiquetada',
+      mute: 'silenciada',
+      pin: 'fixada no topo',
+    };
+    const countLabel = ids.length === 1 ? '1 conversa' : `${ids.length} conversas`;
+    const verb =
+      ids.length === 1
+        ? singularLabels[action] || 'atualizada'
+        : actionLabels[action] || 'atualizadas';
+    toast(`${countLabel} ${verb}.`);
   };
 
   const handleEmptyFolder = async (targetFolder: 'trash' | 'spam') => {
@@ -1557,9 +1577,9 @@ export default function MailApp({
       );
       setThreadSummary(
         `• Assunto central: ${activeEmail.subject}\n` +
-          `• Participantes (${activeThreadMessages.length} mensagem(ns)): ${senders}\n` +
+          `• Participantes (${activeThreadMessages.length} ${activeThreadMessages.length === 1 ? 'mensagem' : 'mensagens'}): ${senders}\n` +
           `• Última atualização: ${latestBody.slice(0, 160)}${latestBody.length > 160 ? '...' : ''}` +
-          (attachmentCount > 0 ? `\n• Anexos na conversa: ${attachmentCount} arquivo(s) disponível(is) para download.` : '')
+          (attachmentCount > 0 ? `\n• Anexos na conversa: ${attachmentCount} ${attachmentCount === 1 ? 'arquivo disponível' : 'arquivos disponíveis'} para download.` : '')
       );
     } finally {
       setIsSummarizing(false);
@@ -2669,22 +2689,24 @@ export default function MailApp({
                   {localSearch && (
                     <button
                       type="button"
+                      onMouseDown={(e) => e.preventDefault()}
                       onClick={() => setLocalSearch('')}
                       aria-label="Limpar busca"
-                      className="p-1 rounded-full opacity-60 hover:opacity-100"
+                      className="w-7 h-7 flex items-center justify-center rounded-full opacity-60 hover:opacity-100 shrink-0"
                     >
                       <X size={13} />
                     </button>
                   )}
                   <button
                     type="button"
+                    onMouseDown={(e) => e.preventDefault()}
                     onClick={() => {
                       setShowHeaderSearch(true);
                       setShowFilterPanel((prev) => !prev);
                     }}
                     aria-label="Filtros avançados"
                     title="Filtros avançados"
-                    className={`p-1 rounded-full transition-colors ${
+                    className={`w-7 h-7 flex items-center justify-center rounded-full transition-colors shrink-0 ${
                       showFilterPanel
                         ? 'bg-blue-500/20 text-blue-500'
                         : isDarkMode
@@ -3499,7 +3521,7 @@ export default function MailApp({
                         type="button"
                         aria-label={`Selecionar ${email.subject}`}
                         onClick={(e) => handleEmailSelection(e, String(email.id))}
-                        className="w-6 h-6 rounded-full flex items-center justify-center transition-colors hover:bg-black/5 dark:hover:bg-white/10"
+                        className="w-7 h-7 rounded-full flex items-center justify-center transition-colors hover:bg-black/5 dark:hover:bg-white/10"
                       >
                         <span
                           className={`w-4 h-4 rounded border flex items-center justify-center transition-colors ${
@@ -3521,7 +3543,7 @@ export default function MailApp({
                           e.stopPropagation();
                           handleSingleEmailAction(String(email.id), email.isStarred ? 'unstar' : 'star');
                         }}
-                        className={`w-6 h-6 rounded-full flex items-center justify-center transition-transform hover:scale-110 ${
+                        className={`w-7 h-7 rounded-full flex items-center justify-center transition-transform hover:scale-110 ${
                           email.isStarred
                             ? 'text-amber-400'
                             : isDarkMode

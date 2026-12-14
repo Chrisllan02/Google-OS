@@ -36,6 +36,7 @@ import {
   permissionsToCsv,
   validateShareRuleInput,
 } from '../../utils/securityPermissionsLogic';
+import MinimalSelect from '../MinimalSelect';
 import type { AppOpenPayload, DashboardData } from '../../utils/GASBridge';
 
 interface PermissionsAppProps {
@@ -399,20 +400,18 @@ export default function PermissionsApp({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
-          <select
-            aria-label="Filtrar por nível de acesso"
+          <MinimalSelect
+            ariaLabel="Filtrar por nível de acesso"
             value={accessFilter}
-            onChange={(e) => setAccessFilter(e.target.value as 'ALL' | AccessLevel)}
-            className={`px-2.5 py-1.5 rounded-lg border text-xs outline-none ${
-              isDarkMode
-                ? 'bg-[#1D1E22] border-white/15 text-white'
-                : 'bg-white border-gray-200 text-gray-700'
-            }`}
-          >
-            <option value="ALL">Todos os níveis</option>
-            <option value="write">Editores</option>
-            <option value="read">Leitores</option>
-          </select>
+            onChange={(val) => setAccessFilter(val as 'ALL' | AccessLevel)}
+            isDarkMode={isDarkMode}
+            compact
+            options={[
+              { value: 'ALL', label: 'Todos os níveis' },
+              { value: 'write', label: 'Editores' },
+              { value: 'read', label: 'Leitores' },
+            ]}
+          />
 
           <div
             className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs flex-1 sm:flex-none min-w-[150px] ${
@@ -481,22 +480,19 @@ export default function PermissionsApp({
                   <label htmlFor="perm-resource" className={`block text-[11px] font-semibold ${subText}`}>
                     Recurso do Workspace
                   </label>
-                  <select
-                    id="perm-resource"
+                  <MinimalSelect
+                    ariaLabel="Recurso do Workspace"
                     value={resource}
-                    onChange={(e) => setResource(e.target.value as ResourceType)}
-                    className={`w-full rounded-lg border px-3 py-2 text-sm outline-none transition-colors ${
-                      isDarkMode
-                        ? 'bg-[#1D1E22] border-white/15 text-white'
-                        : 'bg-gray-50 border-gray-200 text-[#202124]'
-                    }`}
-                  >
-                    <option value="drive">Drive & Documentos</option>
-                    <option value="calendar">Google Agenda</option>
-                    <option value="tasks">Google Tarefas</option>
-                    <option value="notes">Google Keep (Notas)</option>
-                    <option value="all">Sincronização geral (Workspace completo)</option>
-                  </select>
+                    onChange={(val) => setResource(val as ResourceType)}
+                    isDarkMode={isDarkMode}
+                    options={[
+                      { value: 'drive', label: 'Drive & Documentos' },
+                      { value: 'calendar', label: 'Google Agenda' },
+                      { value: 'tasks', label: 'Google Tarefas' },
+                      { value: 'notes', label: 'Google Keep (Notas)' },
+                      { value: 'all', label: 'Sincronização geral (Workspace completo)' },
+                    ]}
+                  />
                 </div>
 
                 <div className="space-y-1.5">
@@ -596,7 +592,7 @@ export default function PermissionsApp({
                           <button
                             type="button"
                             onClick={() => openDriveItem(row.fileId)}
-                            className="font-semibold text-[#1A73E8] hover:underline truncate flex items-center gap-1 max-w-full min-h-[26px]"
+                            className="font-semibold text-[#1A73E8] hover:underline truncate flex items-center gap-1 max-w-full min-h-[28px]"
                           >
                             <span className="truncate">{row.fileName}</span>
                             <ExternalLink size={11} className="shrink-0" />
@@ -632,7 +628,7 @@ export default function PermissionsApp({
                           onClick={() => handleToggleDriveRole(row)}
                           aria-label={`Alternar papel de ${row.email} em ${row.fileName}`}
                           title="Alternar Leitor / Editor"
-                          className={`p-1.5 rounded-lg transition-colors ${
+                          className={`w-7 h-7 rounded-full flex items-center justify-center transition-colors ${
                             isDarkMode ? 'hover:bg-white/10 text-white/70' : 'hover:bg-gray-200 text-gray-600'
                           }`}
                         >
@@ -643,7 +639,7 @@ export default function PermissionsApp({
                           onClick={() => setConfirmDriveKey(rowKey)}
                           aria-label={`Remover acesso de ${row.email} em ${row.fileName}`}
                           title="Remover acesso"
-                          className="p-1.5 rounded-lg hover:bg-red-500/15 hover:text-red-500 text-gray-400 transition-colors"
+                          className="w-7 h-7 rounded-full flex items-center justify-center hover:bg-red-500/15 hover:text-red-500 text-gray-400 transition-colors"
                         >
                           <Trash2 size={13} />
                         </button>

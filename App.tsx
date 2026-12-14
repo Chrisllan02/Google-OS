@@ -1098,7 +1098,7 @@ export default function App() {
     { id: 'slide', label: "Slides", icon: <GoogleIcons.Slides className="w-6 h-6 glass-icon-svg" />, color: '#FBBC04' },
     { id: 'forms', label: "Forms", icon: <GoogleIcons.Forms className="w-6 h-6 glass-icon-svg" />, color: '#7248B9' },
     { id: 'unified', label: "Central", icon: <GoogleIcons.UnifiedHub className="w-6 h-6 glass-icon-svg" />, color: '#1A73E8' },
-    { id: 'search', label: "Pesquisar", icon: <GoogleIcons.Search className="w-6 h-6 glass-icon-svg" />, color: '#4285F4' },
+    { id: 'search', label: "Pesquisar", icon: <span className="w-7 h-7 rounded-full flex items-center justify-center bg-[#4285F4]/12 text-[#1A73E8] dark:text-[#8AB4F8]"><Search className="w-4 h-4" strokeWidth={2.2} /></span>, color: '#4285F4' },
     { id: 'security', label: "Segurança", icon: <GoogleIcons.Security className="w-6 h-6 glass-icon-svg" />, color: '#34A853' },
     { id: 'permissions', label: "Permissões", icon: <GoogleIcons.Contacts className="w-6 h-6 glass-icon-svg" />, color: '#1A73E8' },
     { id: 'settings', label: "Configurações", icon: <GoogleIcons.Settings className="w-6 h-6 glass-icon-svg" />, color: '#5F6368' },
@@ -1878,7 +1878,10 @@ export default function App() {
                 const eventsForSelectedDay = sortedEvents.filter(
                     (ev: CalendarEvent) => new Date(ev.start).toDateString() === selectedAgendaDate.toDateString()
                 );
-                const timelineEvents = eventsForSelectedDay.length > 0 ? eventsForSelectedDay : sortedEvents.slice(0, 4);
+                const upcomingOnlyEvents = sortedEvents.filter(
+                    (ev: CalendarEvent) => new Date(ev.end).getTime() >= nowMs && ev.entryType !== 'outOfOffice',
+                );
+                const timelineEvents = eventsForSelectedDay.length > 0 ? eventsForSelectedDay : upcomingOnlyEvents.slice(0, 4);
                 const fallbackActiveEvent =
                     timelineEvents.find((ev: CalendarEvent) => new Date(ev.end).getTime() >= nowMs) || timelineEvents[0] || null;
                 const activeEventId = timelineEvents.some(
@@ -1909,12 +1912,14 @@ export default function App() {
                 });
 
                 const isSelectedToday = selectedAgendaDate.toDateString() === todayDate.toDateString();
-                const isShowingUpcomingFallback = isSelectedToday && eventsForSelectedDay.length === 0 && sortedEvents.length > 0;
-                const agendaHeading = isSelectedToday
+                const isShowingUpcomingFallback = isSelectedToday && eventsForSelectedDay.length === 0 && upcomingOnlyEvents.length > 0;
+                const agendaHeading = isShowingUpcomingFallback
+                    ? 'Próximos'
+                    : isSelectedToday
                     ? 'Hoje'
                     : new Intl.DateTimeFormat('pt-BR', { weekday: 'long' }).format(selectedAgendaDate).replace(/^\w/, c => c.toUpperCase());
                 const agendaDateSubtitle = isShowingUpcomingFallback
-                    ? 'Próximos compromissos'
+                    ? 'Sem eventos hoje'
                     : new Intl.DateTimeFormat('pt-BR', { day: 'numeric', month: 'short', year: 'numeric' }).format(selectedAgendaDate);
 
                 const allEmails = deduplicateAndGroupEmailsByThread(data.emails || []).filter(
@@ -1939,8 +1944,7 @@ export default function App() {
                     (ev: CalendarEvent) => new Date(ev.start).toDateString() === todayDate.toDateString(),
                 );
                 const todayEventsCount = todayEvents.length;
-                const upcomingFallbackEvent =
-                    sortedEvents.find((ev: CalendarEvent) => new Date(ev.end).getTime() >= nowMs) || sortedEvents[0] || null;
+                const upcomingFallbackEvent = upcomingOnlyEvents[0] || null;
                 const nextUpcomingEvent =
                     todayEvents.find((ev: CalendarEvent) => new Date(ev.end).getTime() >= nowMs) ||
                     todayEvents[0] ||
@@ -2310,7 +2314,7 @@ export default function App() {
                                                     playAgendaSound('tick');
                                                     setSelectedAgendaHour(((highlightedHour - 4) % 24 + 24) % 24);
                                                 }}
-                                                className={`w-6 h-6 rounded-full flex items-center justify-center shrink-0 transition-colors ${
+                                                className={`w-7 h-7 rounded-full flex items-center justify-center shrink-0 transition-colors ${
                                                     darkMode ? 'hover:bg-white/10 text-white/65' : 'hover:bg-black/5 text-gray-500'
                                                 }`}
                                             >
@@ -2356,7 +2360,7 @@ export default function App() {
                                                     playAgendaSound('tick');
                                                     setSelectedAgendaHour((highlightedHour + 4) % 24);
                                                 }}
-                                                className={`w-6 h-6 rounded-full flex items-center justify-center shrink-0 transition-colors ${
+                                                className={`w-7 h-7 rounded-full flex items-center justify-center shrink-0 transition-colors ${
                                                     darkMode ? 'hover:bg-white/10 text-white/65' : 'hover:bg-black/5 text-gray-500'
                                                 }`}
                                             >
@@ -2779,7 +2783,11 @@ export default function App() {
                                                 : 'bg-[#E6F4EA] text-[#0D652D]'
                                         }`}
                                     >
-                                        {unreadChatsCount === 0 ? 'Em dia' : `${unreadChatsCount} não lidas`}
+                                        {unreadChatsCount === 0
+                                            ? 'Em dia'
+                                            : unreadChatsCount === 1
+                                            ? '1 não lida'
+                                            : `${unreadChatsCount} não lidas`}
                                     </span>
                                 </div>
 
