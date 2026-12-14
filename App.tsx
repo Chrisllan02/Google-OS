@@ -64,7 +64,9 @@ import {
   resolvePreferredAvatar,
 } from './utils/avatars';
 import { GoogleSignInButton } from './components/GoogleSignInButton';
+import LoginScreen from './components/LoginScreen';
 import OrganizationSelectorDropdown from './components/OrganizationSelectorDropdown';
+import { hasActiveByokGoogleClientId } from './utils/byokConfig';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAStatusBar';
 import { WorkspaceConfirmDialog } from './components/WorkspaceConfirmDialog';
 
@@ -129,6 +131,17 @@ export default function App() {
   const [chatHistory, setChatHistory] = useState<Array<{role: 'user' | 'assistant', text: string, sources?: GroundingSource[]}>>([]);
   const [activeApp, setActiveApp] = useState<{type: string, data?: AppOpenPayload} | null>(null);
   const [cloudUser, setCloudUser] = useState<CloudUserProfile | null>(null);
+  const cloudUserRef = useRef<CloudUserProfile | null>(null);
+  cloudUserRef.current = cloudUser;
+  const [authResolved, setAuthResolved] = useState(false);
+  const [guestBypass, setGuestBypass] = useState<boolean>(() => {
+    try {
+      return typeof window !== 'undefined' && window.sessionStorage.getItem('google_os_guest_session_v1') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [loginError, setLoginError] = useState('');
   const [profileAvatarFailed, setProfileAvatarFailed] = useState(false);
   const [hasWorkspaceToken, setHasWorkspaceToken] = useState<boolean>(() => hasWorkspaceAccessToken());
   const [workspaceTokenExpired, setWorkspaceTokenExpired] = useState<boolean>(false);
@@ -319,34 +332,42 @@ export default function App() {
       });
 
     const unsubscribe = subscribeAuth(async (firebaseUser, accessToken) => {
-      if (firebaseUser) {
-        const displayName = firebaseUser.displayName || firebaseUser.email?.split('@')[0] || 'Usuário';
-        const storedAccounts = bridge.getConnectedAccounts({ provider: 'google' });
-        const matchedStored = firebaseUser.email
-          ? storedAccounts.find((a) => normalizeAccountId(a.email) === normalizeAccountId(firebaseUser.email || ''))
-          : undefined;
-        let photoUrl = extractFirebaseUserPhotoUrl(firebaseUser);
-        if (!photoUrl && accessToken) {
-          photoUrl = (await fetchGoogleProfilePhoto(accessToken)) ?? undefined;
+      try {
+        if (firebaseUser) {
+          const displayName = firebaseUser.displayName || firebaseUser.email?.split('@')[0] || 'Usuário';
+          const storedAccounts = bridge.getConnectedAccounts({ provider: 'google' });
+          const matchedStored = firebaseUser.email
+            ? storedAccounts.find((a) => normalizeAccountId(a.email) === normalizeAccountId(firebaseUser.email || ''))
+            : undefined;
+          let photoUrl = extractFirebaseUserPhotoUrl(firebaseUser);
+          if (!photoUrl && accessToken) {
+            photoUrl = (await fetchGoogleProfilePhoto(accessToken)) ?? undefined;
+          }
+          const profile: CloudUserProfile = {
+            uid: firebaseUser.uid,
+            name: displayName,
+            email: firebaseUser.email || '',
+            avatar: resolvePreferredAvatar([photoUrl, matchedStored?.avatar], displayName),
+          };
+          setCloudUser(profile);
+          setLoginError('');
+          setProfileAvatarFailed(false);
+          setHasWorkspaceToken(Boolean(accessToken));
+          if (accessToken) setWorkspaceTokenExpired(false);
+          const hydrated = await bridge.hydrateFromCloud(profile);
+          setData(hydrated);
+        } else {
+          if (hasActiveByokGoogleClientId() && cloudUserRef.current?.uid?.startsWith('byok:')) {
+            return;
+          }
+          setCloudUser(null);
+          setProfileAvatarFailed(false);
+          setHasWorkspaceToken(false);
+          setWorkspaceTokenExpired(false);
+          bridge.setCloudUser(null);
         }
-        const profile: CloudUserProfile = {
-          uid: firebaseUser.uid,
-          name: displayName,
-          email: firebaseUser.email || '',
-          avatar: resolvePreferredAvatar([photoUrl, matchedStored?.avatar], displayName),
-        };
-        setCloudUser(profile);
-        setProfileAvatarFailed(false);
-        setHasWorkspaceToken(Boolean(accessToken));
-        if (accessToken) setWorkspaceTokenExpired(false);
-        const hydrated = await bridge.hydrateFromCloud(profile);
-        setData(hydrated);
-      } else {
-        setCloudUser(null);
-        setProfileAvatarFailed(false);
-        setHasWorkspaceToken(false);
-        setWorkspaceTokenExpired(false);
-        bridge.setCloudUser(null);
+      } finally {
+        setAuthResolved(true);
       }
     });
     const unsubscribeExpiry = subscribeTokenExpiry((expired) => {
@@ -379,8 +400,30 @@ export default function App() {
     return () => clearInterval(timer);
   }, [hasWorkspaceToken]);
 
+  const handleContinueWithoutAccount = () => {
+    setGuestBypass(true);
+    setLoginError('');
+    try {
+      window.sessionStorage.setItem('google_os_guest_session_v1', 'true');
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  const handleReturnToLogin = () => {
+    setGuestBypass(false);
+    setShowProfileMenu(false);
+    setActiveApp(null);
+    try {
+      window.sessionStorage.removeItem('google_os_guest_session_v1');
+    } catch {
+      // ignore storage errors
+    }
+  };
+
   const handleGoogleSignIn = async () => {
     setAuthBusy(true);
+    setLoginError('');
     try {
       const { user, accessToken, account } = await signInWithGoogle();
       const displayName = user.displayName || user.email?.split('@')[0] || 'Usuário';
@@ -398,6 +441,12 @@ export default function App() {
         avatar: resolvePreferredAvatar([photoUrl, account?.avatar], displayName),
       };
       setCloudUser(profile);
+      setGuestBypass(false);
+      try {
+        window.sessionStorage.removeItem('google_os_guest_session_v1');
+      } catch {
+        // ignore storage errors
+      }
       setProfileAvatarFailed(false);
       setHasWorkspaceToken(Boolean(accessToken));
       if (accessToken) setWorkspaceTokenExpired(false);
@@ -412,15 +461,16 @@ export default function App() {
     } catch (err) {
       const code = (err as { code?: string })?.code || '';
       const message = err instanceof Error ? err.message : '';
+      let resolvedError = 'Não foi possível conectar sua conta Google agora. Tente novamente.';
       if (code === 'auth/popup-blocked') {
-        addToast('O navegador bloqueou a janela de login do Google. Libere pop-ups e clique em Conectar novamente.');
+        resolvedError = 'O navegador bloqueou a janela de login do Google. Libere pop-ups para este endereço e tente novamente.';
       } else if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-        addToast('Login do Google cancelado. Clique em Conectar quando quiser sincronizar o Gmail ao vivo.');
+        resolvedError = 'Login do Google cancelado antes da conclusão.';
       } else if (message) {
-        addToast(message);
-      } else {
-        addToast('Não foi possível conectar sua conta Google agora. Tente novamente.');
+        resolvedError = message;
       }
+      setLoginError(resolvedError);
+      addToast(resolvedError);
     } finally {
       setAuthBusy(false);
     }
@@ -445,11 +495,18 @@ export default function App() {
     try {
       await signOutGoogle();
       setCloudUser(null);
+      setGuestBypass(false);
+      setActiveApp(null);
+      try {
+        window.sessionStorage.removeItem('google_os_guest_session_v1');
+      } catch {
+        // ignore storage errors
+      }
       setHasWorkspaceToken(false);
       bridge.clearWorkspaceSessionData();
       const localData = await bridge.getInitialData();
       setData(localData);
-      addToast('Você saiu da conta Google. Ambiente isolado continua local na sua máquina.');
+      addToast('Você saiu da conta Google.');
       setShowProfileMenu(false);
     } catch {
       addToast('Não foi possível encerrar a sessão agora.');
@@ -1194,6 +1251,27 @@ export default function App() {
           ))}
       </div>
 
+      <WorkspaceConfirmDialog isDarkMode={darkMode} />
+      <OfflineIndicator />
+
+      {!cloudUser && !guestBypass ? (
+        !authResolved ? (
+          <div className="relative z-10 min-h-screen w-full flex items-center justify-center p-6">
+            <GoogleLoader darkMode={darkMode} targetLabel="Google OS" />
+          </div>
+        ) : (
+          <LoginScreen
+            darkMode={darkMode}
+            onToggleTheme={handleToggleTheme}
+            authBusy={authBusy}
+            authError={loginError}
+            onClearError={() => setLoginError('')}
+            onSignInGoogle={handleGoogleSignIn}
+            onContinueWithoutAccount={handleContinueWithoutAccount}
+          />
+        )
+      ) : (
+      <>
       {activeApp && (
           <AppViewer
               type={activeApp.type}
@@ -1240,8 +1318,6 @@ export default function App() {
           />
       )}
 
-      <WorkspaceConfirmDialog isDarkMode={darkMode} />
-      <OfflineIndicator />
       {cloudUser && workspaceTokenExpired && (
         <div
           role="status"
@@ -1763,12 +1839,21 @@ export default function App() {
                                         </button>
                                     </div>
                                 ) : (
-                                    <GoogleSignInButton
-                                        onClick={handleGoogleSignIn}
-                                        disabled={authBusy}
-                                        label={authBusy ? 'Conectando...' : 'Entrar com o Google'}
-                                        className="w-full"
-                                    />
+                                    <div className="flex flex-col items-center gap-2 w-full">
+                                        <GoogleSignInButton
+                                            onClick={handleGoogleSignIn}
+                                            disabled={authBusy}
+                                            label={authBusy ? 'Conectando...' : 'Entrar com o Google'}
+                                            className="w-full"
+                                        />
+                                        <button
+                                            type="button"
+                                            onClick={handleReturnToLogin}
+                                            className={`min-h-[30px] px-3 rounded-full text-xs font-medium ${subTextColor} hover:underline`}
+                                        >
+                                            Abrir tela de login
+                                        </button>
+                                    </div>
                                 )}
                             </div>
                             {/* Connected Google accounts list inside Profile Menu */}
@@ -3050,6 +3135,8 @@ export default function App() {
         </div>
 
       </div>
+      </>
+      )}
     </div>
   );
 }

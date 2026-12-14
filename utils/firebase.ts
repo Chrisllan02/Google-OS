@@ -92,8 +92,14 @@ export function formatGoogleAuthError(err: unknown): string {
   if (code === 'auth/cancelled-popup-request' || msg.includes('cancelled-popup-request')) {
     return 'Já existe uma janela de login do Google aberta. Conclua ou feche a janela anterior e tente novamente.';
   }
-  if (code === 'auth/unauthorized-domain' || msg.includes('unauthorized-domain')) {
-    return 'Este endereço ainda não está autorizado para login Google no projeto Firebase.';
+  if (
+    code === 'auth/unauthorized-domain' ||
+    msg.includes('unauthorized-domain') ||
+    msg.toLowerCase().includes('domain is unauthorized') ||
+    msg.toLowerCase().includes('requested action is invalid')
+  ) {
+    const host = typeof window !== 'undefined' && window.location?.hostname ? ` (${window.location.hostname})` : '';
+    return `O domínio${host} não está autorizado no Firebase Authentication deste projeto. Adicione-o em Domínios autorizados no Firebase Console ou conecte com seu Client ID do Google Cloud abaixo.`;
   }
   if (code === 'auth/network-request-failed' || msg.includes('network-request-failed')) {
     return 'Falha de rede ao conectar com o Google. Verifique sua conexão e tente novamente.';

@@ -150,7 +150,6 @@ import {
 import {
   buildFormResponse,
   createEmptyForm,
-  createSeedForms,
   type FormResponseItem,
   type WorkspaceFormItem,
 } from './formsLogic';
@@ -167,7 +166,6 @@ import {
   cleanEmailSnippet,
   compactEmailsForLocalStorage,
   computeGmailBackoffMs,
-  createDemoMailBundle,
   deduplicateAndGroupEmailsByThread,
   emailBelongsToFolder,
   formatEmailDateTime,
@@ -182,7 +180,6 @@ import {
   type MailLabel,
 } from './mailLogic';
 import {
-  createDemoDriveBundle,
   deduplicateDriveItems,
   getGoogleWorkspaceExportTarget,
   isDescendantFolder,
@@ -192,7 +189,6 @@ import {
 } from './driveLogic';
 import {
   buildCrossAccountHoldEvents,
-  createDemoCalendarBundle,
   deduplicateCalendarEvents,
   getBaseCalendarEventId,
   type CalendarAttachment,
@@ -203,11 +199,9 @@ import {
 
 import {
   buildNamespacedChatSpaceId,
-  createDemoChatBundle,
   deduplicateChatSpaces,
   deleteChatMessageFromList,
   editChatMessageInList,
-  getDemoChatSpaceMembers,
   isConsumerGmailAddress,
   mergeChatMessages,
   normalizeGoogleChatMessage,
@@ -1722,12 +1716,7 @@ class GASBridge {
 
   // --- CALENDAR ---
   private shouldUseDemoCalendar(): boolean {
-    const token = getWorkspaceAccessToken();
-    if (token || getConnectedAccountIds().length > 0) return false;
-    if (this.readStore<boolean>('workspace_calendar_demo_dismissed_v1', false)) return false;
-    if (!this.hasStoreKey('workspace_events_v2')) return true;
-    const stored = this.readStore<CalendarEvent[]>('workspace_events_v2', []);
-    return stored.some((ev) => Boolean((ev as { isDemo?: boolean }).isDemo));
+    return false;
   }
 
   getCalendarSyncMeta(): {
@@ -1883,10 +1872,17 @@ class GASBridge {
       );
     }
     if (this.hasStoreKey('workspace_calendars_v2')) {
-      return Promise.resolve(this.readStore<CalendarListEntry[]>('workspace_calendars_v2', []));
-    }
-    if (this.shouldUseDemoCalendar()) {
-      return Promise.resolve(createDemoCalendarBundle().calendars);
+      const stored = this.readStore<CalendarListEntry[]>('workspace_calendars_v2', []);
+      const realOnly = stored.filter(
+        (c) =>
+          !c.id.startsWith('demo_') &&
+          c.accountEmail !== 'produto@empresa.com' &&
+          c.accountEmail !== 'consultoria@studio.dev',
+      );
+      if (realOnly.length !== stored.length) {
+        this.writeStoreLocalOnly('workspace_calendars_v2', realOnly);
+      }
+      if (realOnly.length > 0) return Promise.resolve(realOnly);
     }
     return Promise.resolve([
       {
@@ -1905,31 +1901,13 @@ class GASBridge {
   async getAllEvents(): Promise<CalendarEvent[]> {
     if (this.hasStoreKey('workspace_events_v2')) {
       const stored = this.readStore<CalendarEvent[]>('workspace_events_v2', []);
-      let changed = false;
-      const upgraded = stored.map((ev) => {
-        if (
-          ev.id === 'demo_ev_overlap' &&
-          (ev as { isDemo?: boolean }).isDemo &&
-          ev.calendarId === 'primary' &&
-          ev.accountEmail !== 'produto@empresa.com'
-        ) {
-          changed = true;
-          return {
-            ...ev,
-            accountId: 'produto@empresa.com',
-            accountEmail: 'produto@empresa.com',
-            accountColor: '#2563EB',
-          };
-        }
-        return ev;
-      });
-      if (changed) {
-        this.writeStoreLocalOnly('workspace_events_v2', upgraded);
+      const realOnly = stored.filter(
+        (ev) => !Boolean((ev as { isDemo?: boolean }).isDemo) && !String(ev.id).startsWith('demo_'),
+      );
+      if (realOnly.length !== stored.length) {
+        this.writeStoreLocalOnly('workspace_events_v2', realOnly);
       }
-      return Promise.resolve(deduplicateCalendarEvents(upgraded));
-    }
-    if (this.shouldUseDemoCalendar()) {
-      return Promise.resolve(createDemoCalendarBundle().events);
+      return Promise.resolve(deduplicateCalendarEvents(realOnly));
     }
     return Promise.resolve([]);
   }
@@ -2284,13 +2262,27 @@ class GASBridge {
 
   // --- GOOGLE CHAT (MULTI-ACCOUNT UNIFIED) ---
   private getStoredChatMessagesMap(): Record<string, GoogleChatMessage[]> {
-    if (this.hasStoreKey('workspace_chat_messages_v1')) {
-      return this.readStore<Record<string, GoogleChatMessage[]>>('workspace_chat_messages_v1', {});
+    if (!this.hasStoreKey('workspace_chat_messages_v1')) {
+      return {};
     }
-    if (getConnectedAccountIds().length === 0) {
-      return createDemoChatBundle().messagesBySpace;
+    const raw = this.readStore<Record<string, GoogleChatMessage[]>>('workspace_chat_messages_v1', {});
+    const cleaned: Record<string, GoogleChatMessage[]> = {};
+    let changed = false;
+    for (const [spaceKey, list] of Object.entries(raw || {})) {
+      if (spaceKey.includes('demo_')) {
+        changed = true;
+        continue;
+      }
+      const realMsgs = (Array.isArray(list) ? list : []).filter(
+        (m) => !m.isDemo && !String(m.id).startsWith('demo_'),
+      );
+      if (realMsgs.length !== (Array.isArray(list) ? list.length : 0)) changed = true;
+      cleaned[spaceKey] = realMsgs;
     }
-    return {};
+    if (changed) {
+      this.writeStoreLocalOnly('workspace_chat_messages_v1', cleaned);
+    }
+    return cleaned;
   }
 
   getChatSyncMeta(): ChatSyncMeta {
@@ -2341,11 +2333,11 @@ class GASBridge {
   async getChatSpaces(): Promise<ChatSpace[]> {
     if (this.hasStoreKey('workspace_chat_spaces_v1')) {
       const stored = this.readStore<ChatSpace[]>('workspace_chat_spaces_v1', []);
-      return Promise.resolve(deduplicateChatSpaces(stored));
-    }
-    if (getConnectedAccountIds().length === 0) {
-      const demo = createDemoChatBundle();
-      return Promise.resolve(demo.spaces);
+      const realOnly = stored.filter((s) => !s.isDemo && !String(s.id).includes('demo_'));
+      if (realOnly.length !== stored.length) {
+        this.writeStoreLocalOnly('workspace_chat_spaces_v1', realOnly);
+      }
+      return Promise.resolve(deduplicateChatSpaces(realOnly));
     }
     return Promise.resolve([]);
   }
@@ -2414,12 +2406,10 @@ class GASBridge {
   }
 
   async getChatSpaceMembers(spaceId: string): Promise<ChatSpaceMember[]> {
-    const spaces = await this.getChatSpaces();
-    const targetSpace = spaces.find((s) => s.id === spaceId);
     const parsed = parseNamespacedChatSpaceId(spaceId);
     const token = parsed.accountId ? getWorkspaceAccessToken(parsed.accountId) : null;
     if (!token || !parsed.spaceName || parsed.spaceName.includes('demo_') || parsed.spaceName.includes('local_')) {
-      return targetSpace ? getDemoChatSpaceMembers(targetSpace) : [];
+      return [];
     }
     try {
       const remote = await fetchChatMembersRemote(token, parsed.spaceName, 50);
@@ -2431,9 +2421,9 @@ class GASBridge {
           role: m.role,
         }));
       }
-      return targetSpace ? getDemoChatSpaceMembers(targetSpace) : [];
+      return [];
     } catch {
-      return targetSpace ? getDemoChatSpaceMembers(targetSpace) : [];
+      return [];
     }
   }
 
@@ -3925,53 +3915,27 @@ class GASBridge {
   async getEmails(): Promise<EmailItem[]> {
     const raw = this.readStore<EmailItem[]>('workspace_emails_v2', []);
     if (raw.length > 0) {
-      const needsDemoAccountUpgrade =
-        getConnectedAccountIds().length === 0 &&
-        raw.some((e) => e.isDemo && (e.accountId === 'demo' || e.id === 'demo_m_1b' && e.accountEmail === 'exemplo@demo.local')) &&
-        !raw.some((e) => e.isDemo && e.accountEmail === 'produto@empresa.com');
-      if (needsDemoAccountUpgrade) {
-        const freshDemoById = new Map(createDemoMailBundle().emails.map((d) => [d.id, d]));
-        const upgraded = raw.map((e) => {
-          if (!e.isDemo) return e;
-          const template = freshDemoById.get(e.id);
-          if (!template) return e;
-          return {
-            ...e,
-            accountId: template.accountId,
-            accountEmail: template.accountEmail,
-            to: e.to && e.to !== 'voce@demo.local' ? e.to : template.to,
-          };
-        });
-        this.writeStoreLocalOnly('workspace_emails_v2', upgraded);
-        return Promise.resolve(this.applySnoozeMetadata(deduplicateAndGroupEmailsByThread(upgraded)));
+      const realOnly = raw.filter((e) => !e.isDemo && !String(e.id).startsWith('demo_'));
+      if (realOnly.length !== raw.length) {
+        this.writeStoreLocalOnly('workspace_emails_v2', realOnly);
       }
-      return Promise.resolve(this.applySnoozeMetadata(deduplicateAndGroupEmailsByThread(raw)));
-    }
-    // Graceful offline / no-account degradation: never render an empty blank inbox when disconnected
-    const demoDismissed = this.readStore<boolean>(GMAIL_DEMO_DISMISSED_KEY, false);
-    if (getConnectedAccountIds().length === 0 && !demoDismissed) {
-      const demo = createDemoMailBundle();
-      return Promise.resolve(this.applySnoozeMetadata(deduplicateAndGroupEmailsByThread(demo.emails)));
+      return Promise.resolve(this.applySnoozeMetadata(deduplicateAndGroupEmailsByThread(realOnly)));
     }
     return Promise.resolve([]);
   }
   async saveAllEmails(emails: EmailItem[]): Promise<boolean> {
     const deduped = deduplicateAndGroupEmailsByThread(emails);
-    if (deduped.length === 0) {
-      this.writeStoreLocalOnly(GMAIL_DEMO_DISMISSED_KEY, true);
-    }
     this.writeStore('workspace_emails_v2', deduped);
     return Promise.resolve(true);
   }
   async getLabels(): Promise<MailLabel[]> {
     const raw = this.readStore<MailLabel[]>('workspace_labels_v2', []);
     if (raw.length > 0) {
-      return Promise.resolve(sanitizeSidebarLabels(raw));
-    }
-    const rawEmails = this.readStore<EmailItem[]>('workspace_emails_v2', []);
-    const demoDismissed = this.readStore<boolean>(GMAIL_DEMO_DISMISSED_KEY, false);
-    if (rawEmails.length === 0 && getConnectedAccountIds().length === 0 && !demoDismissed) {
-      return Promise.resolve(sanitizeSidebarLabels(createDemoMailBundle().labels));
+      const realOnly = raw.filter((l) => !String(l.id).startsWith('demo_'));
+      if (realOnly.length !== raw.length) {
+        this.writeStoreLocalOnly('workspace_labels_v2', realOnly);
+      }
+      return Promise.resolve(sanitizeSidebarLabels(realOnly));
     }
     return Promise.resolve([]);
   }
@@ -5360,10 +5324,7 @@ class GASBridge {
 
   // --- DRIVE ---
   private shouldUseDemoDrive(): boolean {
-    const token = getWorkspaceAccessToken();
-    if (token) return false;
-    if (this.readStore<boolean>('workspace_drive_demo_dismissed_v1', false)) return false;
-    return !this.hasStoreKey('workspace_drive_items_v2');
+    return false;
   }
 
   getDriveSyncMeta(): { connected: boolean; lastSyncAt: number | null; isDemoMode: boolean } {
@@ -5506,10 +5467,17 @@ class GASBridge {
   }
 
   async getAllDriveItems(): Promise<EnrichedDriveItem[]> {
-    if (this.shouldUseDemoDrive()) {
-      return Promise.resolve(createDemoDriveBundle());
+    const stored = this.readStore<EnrichedDriveItem[]>('workspace_drive_items_v2', []);
+    const realOnly = stored.filter(
+      (i) =>
+        !Boolean((i as { isDemo?: boolean }).isDemo) &&
+        !String(i.id).startsWith('demo_') &&
+        !String(i.id).startsWith('drv_demo_'),
+    );
+    if (realOnly.length !== stored.length) {
+      this.writeStoreLocalOnly('workspace_drive_items_v2', realOnly);
     }
-    return Promise.resolve(this.readStore<EnrichedDriveItem[]>('workspace_drive_items_v2', []));
+    return Promise.resolve(realOnly);
   }
   async saveAllDriveItems(items: EnrichedDriveItem[]): Promise<boolean> {
     this.writeStore('workspace_drive_items_v2', items);
@@ -7000,10 +6968,11 @@ class GASBridge {
       }
     }
 
-    if (cached.length > 0) return cached;
-    const seeded = createSeedForms();
-    this.writeStore('workspace_forms_v1', seeded);
-    return seeded;
+    const realOnly = cached.filter((f) => !String(f.id).startsWith('demo_'));
+    if (realOnly.length !== cached.length) {
+      this.writeStoreLocalOnly('workspace_forms_v1', realOnly);
+    }
+    return realOnly;
   }
 
   async createForm(title: string, description = '', accountId?: string): Promise<WorkspaceFormItem> {
@@ -7025,7 +6994,9 @@ class GASBridge {
       created = createEmptyForm(title, description);
     }
 
-    const current = this.readStore<WorkspaceFormItem[]>('workspace_forms_v1', createSeedForms());
+    const current = this.readStore<WorkspaceFormItem[]>('workspace_forms_v1', []).filter(
+      (f) => !String(f.id).startsWith('demo_'),
+    );
     const next = [created, ...current.filter((f) => f.id !== created.id)];
     this.writeStore('workspace_forms_v1', next);
     return created;
