@@ -2188,7 +2188,7 @@ export default function KeepApp({
                         onClick={() =>
                           setFormChecklist((prev) => prev.filter((c) => c.id !== item.id))
                         }
-                        className="w-6 h-6 rounded-full flex items-center justify-center opacity-60 hover:opacity-100 hover:bg-black/5 dark:hover:bg-white/10"
+                        className="w-7 h-7 rounded-full flex items-center justify-center opacity-60 hover:opacity-100 hover:bg-black/5 dark:hover:bg-white/10 shrink-0"
                       >
                         <X size={13} />
                       </button>
@@ -2331,7 +2331,7 @@ export default function KeepApp({
                 src={safeImages[safeImages.length - 1]}
                 alt={note.title}
                 referrerPolicy="no-referrer"
-                className="w-full max-h-44 object-cover bg-white"
+                className="w-full max-h-44 object-cover bg-[#f8fafc] dark:bg-slate-200"
               />
             </div>
           );

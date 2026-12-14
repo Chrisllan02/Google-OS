@@ -1747,7 +1747,7 @@ export default function SlidesApp({
       {/* FORMATTING & INSERTION TOOLBAR */}
       <div className="relative shrink-0" onClick={(e) => e.stopPropagation()}>
         <div
-          className={`min-h-11 py-1 px-3 flex flex-wrap items-center gap-1 border-b ${
+          className={`min-h-11 py-1 px-2.5 flex flex-wrap items-center gap-0.5 border-b ${
             isDarkMode ? 'bg-[#232528] border-white/10' : 'bg-[#EDF2FA] border-gray-200'
           }`}
         >
@@ -1755,10 +1755,10 @@ export default function SlidesApp({
             <button
               type="button"
               onClick={() => handleAddSlide('title_body')}
-              className={`flex items-center gap-1 min-h-[28px] px-2.5 py-1 rounded text-xs font-medium whitespace-nowrap shrink-0 ${subtleHover}`}
+              className={`flex items-center gap-1 min-h-[28px] px-2 py-1 rounded text-xs font-medium whitespace-nowrap shrink-0 ${subtleHover}`}
               title="Novo slide"
             >
-              <Plus size={15} />
+              <Plus size={14} />
               Novo slide
             </button>
             <button
@@ -1812,19 +1812,19 @@ export default function SlidesApp({
           <button
             type="button"
             onClick={() => handleInsertElement('text')}
-            className={`flex items-center gap-1 min-h-[28px] px-2.5 py-1 rounded text-xs font-medium shrink-0 ${subtleHover}`}
+            className={`flex items-center gap-1 min-h-[28px] px-1.5 py-1 rounded text-xs font-medium shrink-0 ${subtleHover}`}
             title="Inserir caixa de texto"
           >
-            <Type size={15} />
+            <Type size={14} />
             Texto
           </button>
           <button
             type="button"
             onClick={() => setShowImageModal(true)}
-            className={`flex items-center gap-1 min-h-[28px] px-2.5 py-1 rounded text-xs font-medium shrink-0 ${subtleHover}`}
+            className={`flex items-center gap-1 min-h-[28px] px-1.5 py-1 rounded text-xs font-medium shrink-0 ${subtleHover}`}
             title="Inserir imagem"
           >
-            <ImageIcon size={15} />
+            <ImageIcon size={14} />
             Imagem
           </button>
 
@@ -1834,22 +1834,22 @@ export default function SlidesApp({
               setShowLayoutDropdown(false);
               setShowShapesDropdown((v) => !v);
             }}
-            className={`flex items-center gap-1 min-h-[28px] px-2.5 py-1 rounded text-xs font-medium shrink-0 ${
+            className={`flex items-center gap-1 min-h-[28px] px-1.5 py-1 rounded text-xs font-medium shrink-0 ${
               showShapesDropdown ? 'bg-[#1A73E8]/15 text-[#1A73E8]' : subtleHover
             }`}
             title="Inserir forma"
           >
-            <Square size={15} />
+            <Square size={14} />
             Forma
           </button>
 
           <button
             type="button"
             onClick={() => handleInsertElement('line')}
-            className={`flex items-center gap-1 min-h-[28px] px-2.5 py-1 rounded text-xs font-medium shrink-0 ${subtleHover}`}
+            className={`flex items-center gap-1 min-h-[28px] px-1.5 py-1 rounded text-xs font-medium shrink-0 ${subtleHover}`}
             title="Inserir linha"
           >
-            <Minus size={15} />
+            <Minus size={14} />
             Linha
           </button>
 
@@ -2060,38 +2060,38 @@ export default function SlidesApp({
               <button
                 type="button"
                 onClick={() => setRightPanel(rightPanel === 'background' ? 'none' : 'background')}
-                className={`flex items-center gap-1 min-h-[28px] px-2 py-1 rounded text-xs font-medium shrink-0 ${
+                className={`flex items-center gap-1 min-h-[28px] px-1.5 py-1 rounded text-xs font-medium shrink-0 ${
                   rightPanel === 'background' ? 'bg-[#1A73E8]/15 text-[#1A73E8]' : subtleHover
                 }`}
               >
-                <Palette size={14} /> Plano de fundo
+                <Palette size={13} /> Plano de fundo
               </button>
               <button
                 type="button"
                 onClick={() => setRightPanel(rightPanel === 'layouts' ? 'none' : 'layouts')}
-                className={`flex items-center gap-1 min-h-[28px] px-2 py-1 rounded text-xs font-medium shrink-0 ${
+                className={`flex items-center gap-1 min-h-[28px] px-1.5 py-1 rounded text-xs font-medium shrink-0 ${
                   rightPanel === 'layouts' ? 'bg-[#1A73E8]/15 text-[#1A73E8]' : subtleHover
                 }`}
               >
-                <LayoutTemplate size={14} /> Layout
+                <LayoutTemplate size={13} /> Layout
               </button>
               <button
                 type="button"
                 onClick={() => setRightPanel(rightPanel === 'themes' ? 'none' : 'themes')}
-                className={`flex items-center gap-1 min-h-[28px] px-2 py-1 rounded text-xs font-medium shrink-0 ${
+                className={`flex items-center gap-1 min-h-[28px] px-1.5 py-1 rounded text-xs font-medium shrink-0 ${
                   rightPanel === 'themes' ? 'bg-[#1A73E8]/15 text-[#1A73E8]' : subtleHover
                 }`}
               >
-                <Wand2 size={14} /> Tema
+                <Wand2 size={13} /> Tema
               </button>
               <button
                 type="button"
                 onClick={() => setRightPanel(rightPanel === 'transition' ? 'none' : 'transition')}
-                className={`flex items-center gap-1 min-h-[28px] px-2 py-1 rounded text-xs font-medium shrink-0 ${
+                className={`flex items-center gap-1 min-h-[28px] px-1.5 py-1 rounded text-xs font-medium shrink-0 ${
                   rightPanel === 'transition' ? 'bg-[#1A73E8]/15 text-[#1A73E8]' : subtleHover
                 }`}
               >
-                <SlidersHorizontal size={14} /> Transição
+                <SlidersHorizontal size={13} /> Transição
               </button>
             </>
           )}
@@ -2099,11 +2099,11 @@ export default function SlidesApp({
           <button
             type="button"
             onClick={() => setViewMode((v) => (v === 'grid' ? 'normal' : 'grid'))}
-            className={`ml-auto flex items-center gap-1 min-h-[28px] px-2 py-1 rounded text-xs font-medium shrink-0 ${
+            className={`ml-auto flex items-center gap-1 min-h-[28px] px-1.5 py-1 rounded text-xs font-medium shrink-0 ${
               viewMode === 'grid' ? 'bg-[#1A73E8]/15 text-[#1A73E8]' : subtleHover
             }`}
           >
-            <Grid size={14} /> Grade de slides
+            <Grid size={13} /> Grade de slides
           </button>
         </div>
 

@@ -1373,9 +1373,8 @@ export default function App() {
                                 <div className={`w-6 h-6 flex items-center justify-center shrink-0 origin-center transition-transform duration-300 ease-[cubic-bezier(0.16,1,0.3,1)] ${
                                     isActive ? 'scale-108' : 'scale-100 group-hover:scale-112 group-hover:-translate-y-0.5'
                                 }`}>
-                                    {React.cloneElement(app.icon as React.ReactElement<{ className?: string; glass?: boolean }>, {
+                                    {React.cloneElement(app.icon as React.ReactElement<{ className?: string }>, {
                                         className: `w-6 h-6 shrink-0 block glass-icon-svg ${isActive ? 'active' : ''}`,
-                                        glass: false
                                     })}
                                 </div>
                                 {isActive && (
@@ -1402,9 +1401,8 @@ export default function App() {
                                 title={`${transientActiveDockApp.label} (aberto agora)`}
                             >
                                 <div className="w-6 h-6 flex items-center justify-center shrink-0 origin-center scale-108">
-                                    {React.cloneElement(transientActiveDockApp.icon as React.ReactElement<{ className?: string; glass?: boolean }>, {
+                                    {React.cloneElement(transientActiveDockApp.icon as React.ReactElement<{ className?: string }>, {
                                         className: 'w-6 h-6 shrink-0 block glass-icon-svg active',
-                                        glass: false
                                     })}
                                 </div>
                                 <div className={`w-1 h-1 rounded-full absolute bottom-1 left-1/2 -translate-x-1/2 ${darkMode ? 'bg-white' : 'bg-[#0071E3]'}`}></div>
@@ -1527,9 +1525,8 @@ export default function App() {
                                           {isPinned && <Check size={11} strokeWidth={3} />}
                                       </span>
                                       <span className="w-5 h-5 flex items-center justify-center shrink-0">
-                                          {React.cloneElement(app.icon as React.ReactElement<{ className?: string; glass?: boolean }>, {
+                                          {React.cloneElement(app.icon as React.ReactElement<{ className?: string }>, {
                                               className: 'w-5 h-5 shrink-0 block',
-                                              glass: false,
                                           })}
                                       </span>
                                       <span className="font-medium truncate">{app.label}</span>

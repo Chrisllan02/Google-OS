@@ -1120,7 +1120,7 @@ export default function ChatApp({
                             type="button"
                             aria-label="Fechar participantes"
                             onClick={() => setShowMembersPopover(false)}
-                            className="w-6 h-6 rounded-full flex items-center justify-center opacity-60 hover:opacity-100"
+                            className="w-7 h-7 rounded-full flex items-center justify-center opacity-60 hover:opacity-100 hover:bg-black/5 dark:hover:bg-white/10"
                           >
                             <X className="w-3.5 h-3.5" />
                           </button>

@@ -2935,7 +2935,7 @@ export default function SheetsApp({
                 }
               }}
               aria-label="Caixa de nome da célula ou intervalo"
-              className={`w-20 sm:w-24 px-2 py-1 text-xs font-mono font-semibold text-center rounded border outline-none focus:border-[#0F9D58] shrink-0 ${
+              className={`w-20 sm:w-24 h-7 min-h-[28px] px-2 py-1 text-xs font-mono font-semibold text-center rounded border outline-none focus:border-[#0F9D58] shrink-0 ${
                 isDarkMode
                   ? 'bg-[#18191C] border-white/15 text-white'
                   : 'bg-white border-gray-300 text-gray-800'
@@ -3010,7 +3010,7 @@ export default function SheetsApp({
                 }}
                 placeholder="Digite um valor ou fórmula (ex: =SOMA(B2:B6), ='Metas & OKRs'!C2)"
                 aria-label="Barra de fórmulas"
-                className={`w-full px-2.5 sm:px-3 py-1 text-xs font-mono rounded border outline-none focus:border-[#0F9D58] ${
+                className={`w-full h-7 min-h-[28px] px-2.5 sm:px-3 py-1 text-xs font-mono rounded border outline-none focus:border-[#0F9D58] ${
                   isDarkMode
                     ? 'bg-[#18191C] border-white/15 text-white'
                     : 'bg-white border-gray-300 text-gray-800'

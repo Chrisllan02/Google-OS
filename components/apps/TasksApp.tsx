@@ -1712,7 +1712,7 @@ export default function TasksApp({
 
               {/* List Selector */}
               <div className="space-y-1.5">
-                <label className="text-xs font-bold uppercase opacity-50">Lista</label>
+                <label className="block text-xs font-semibold opacity-60">Lista</label>
                 <MinimalSelect
                   ariaLabel="Lista da tarefa"
                   isDarkMode={isDarkMode}
@@ -1724,8 +1724,8 @@ export default function TasksApp({
 
               {/* Date, Time & Recurrence with Quick Presets */}
               <div className="space-y-2">
-                <label className="text-xs font-bold uppercase opacity-50 flex items-center gap-1.5">
-                  <Clock size={12} /> Data, Hora & Repetição
+                <label className="text-xs font-semibold opacity-60 flex items-center gap-1.5">
+                  <Clock size={12} /> Data, hora e repetição
                 </label>
 
                 <div className="flex flex-wrap gap-1.5">

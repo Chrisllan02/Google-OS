@@ -1210,7 +1210,16 @@ export default function SecurityApp({
                         <p className={`${textColor} text-xs leading-relaxed mb-1`}>{log.details}</p>
                         <div className={`flex flex-wrap justify-between items-center text-[10px] ${subText}`}>
                           <span className="font-mono">IP: {log.ipAddress}</span>
-                          <span className="font-semibold">STATUS: {log.status}</span>
+                          <span className="font-semibold">
+                            Status:{' '}
+                            {log.status === 'SUCCESS'
+                              ? 'Sucesso'
+                              : log.status === 'BLOCKED'
+                              ? 'Bloqueado'
+                              : log.status === 'FAILURE'
+                              ? 'Falha'
+                              : log.status}
+                          </span>
                         </div>
                       </div>
                     );
