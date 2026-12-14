@@ -1,5 +1,6 @@
 import React, { Suspense, lazy } from 'react';
 import GoogleLoader from './GoogleLoader';
+import type { ConnectedAccountRecord } from '../utils/accountsStore';
 import type {
   AppOpenPayload,
   AuroraSettings,
@@ -54,6 +55,9 @@ interface AppViewerProps {
   onSignInGoogle?: () => void;
   onSignOutGoogle?: () => void;
   onSyncGoogleWorkspace?: () => void;
+  connectedAccounts?: ConnectedAccountRecord[];
+  onAddGoogleAccount?: (loginHint?: string) => void | Promise<void>;
+  onRemoveGoogleAccount?: (accountId: string) => void | Promise<void>;
   selectedOrgId?: 'all' | string;
   onSelectOrg?: (orgId: 'all' | string) => void;
 }
@@ -83,6 +87,9 @@ export default function AppViewer({
   onSignInGoogle,
   onSignOutGoogle,
   onSyncGoogleWorkspace,
+  connectedAccounts,
+  onAddGoogleAccount,
+  onRemoveGoogleAccount,
   selectedOrgId,
   onSelectOrg,
 }: AppViewerProps) {
@@ -257,6 +264,9 @@ export default function AppViewer({
             onSignInGoogle={onSignInGoogle}
             onSignOutGoogle={onSignOutGoogle}
             onSyncGoogleWorkspace={onSyncGoogleWorkspace}
+            connectedAccounts={connectedAccounts}
+            onAddGoogleAccount={onAddGoogleAccount}
+            onRemoveGoogleAccount={onRemoveGoogleAccount}
           />
         );
       case 'security':

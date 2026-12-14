@@ -1245,6 +1245,8 @@ class GASBridge {
           : Promise.resolve(undefined),
         this.syncCalendarNow(account.id),
         this.syncChatNow(account.id),
+        this.syncDriveNow(),
+        this.syncTasksNow(),
       ]);
       return {
         account,
@@ -2827,6 +2829,8 @@ class GASBridge {
       this.syncGmailNow({ forceFull: false, manualRetry: true }),
       this.syncCalendarNow(),
       this.syncChatNow(),
+      this.syncDriveNow(),
+      this.syncTasksNow(),
     ]);
     return this.getInitialData();
   }

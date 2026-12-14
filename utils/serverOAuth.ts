@@ -8,6 +8,11 @@ const REQUEST_TIMEOUT_MS = 10_000;
 const POPUP_TIMEOUT_MS = 3 * 60_000;
 
 let unconfiguredUntilMs = 0;
+let serverOAuthAvailability: 'unknown' | 'available' | 'unavailable' = 'unknown';
+
+export function isServerOAuthAvailable(): boolean {
+  return serverOAuthAvailability === 'available' && Date.now() >= unconfiguredUntilMs;
+}
 
 export interface ServerOAuthAccountToken {
   accountId: string;
@@ -64,12 +69,14 @@ async function fetchWithGuard(input: string, init: RequestInit): Promise<Respons
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   try {
     const res = await fetch(input, { ...init, signal: controller.signal, credentials: 'same-origin' });
-    if (res.status === 503) {
+    if (res.status === 503 || res.status === 404) {
+      serverOAuthAvailability = 'unavailable';
       unconfiguredUntilMs = Date.now() + UNCONFIGURED_COOLDOWN_MS;
       return null;
     }
     return res;
   } catch {
+    serverOAuthAvailability = 'unavailable';
     return null;
   } finally {
     clearTimeout(timer);
@@ -96,9 +103,11 @@ export async function fetchPersistentGoogleTokens(accountId?: string): Promise<{
     body: JSON.stringify(accountId ? { accountId } : {}),
   });
   if (!res) {
+    serverOAuthAvailability = 'unavailable';
     return { configured: false, accounts: [] };
   }
   if (!res.ok) {
+    serverOAuthAvailability = 'unavailable';
     return { configured: true, accounts: [] };
   }
   try {
@@ -107,14 +116,17 @@ export async function fetchPersistentGoogleTokens(accountId?: string): Promise<{
       accounts?: ServerOAuthAccountToken[];
     };
     if (!data?.configured) {
+      serverOAuthAvailability = 'unavailable';
       unconfiguredUntilMs = Date.now() + UNCONFIGURED_COOLDOWN_MS;
       return { configured: false, accounts: [] };
     }
+    serverOAuthAvailability = 'available';
     return {
       configured: true,
       accounts: Array.isArray(data.accounts) ? data.accounts : [],
     };
   } catch {
+    serverOAuthAvailability = 'unavailable';
     return { configured: true, accounts: [] };
   }
 }
@@ -256,4 +268,9 @@ export async function disconnectServerGoogleOAuth(accountId: string): Promise<bo
 
 export function resetServerOAuthCooldownForTests(): void {
   unconfiguredUntilMs = 0;
+  serverOAuthAvailability = 'unknown';
+}
+
+export function resetServerOAuthAvailabilityForTests(): void {
+  resetServerOAuthCooldownForTests();
 }

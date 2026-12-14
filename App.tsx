@@ -3,7 +3,7 @@ import {
   Search, Plus, X, ArrowRight, Home, Calendar, LogOut, Info, Bell, Trash2,
   ExternalLink, Globe, MapPin, Sun, Moon, AlertCircle,
   GripVertical, ChevronLeft, ChevronRight, Maximize2, Star,
-  SlidersHorizontal, RotateCcw, Check
+  SlidersHorizontal, RotateCcw, Check, RefreshCw
 } from 'lucide-react';
 import WeatherWidget from './components/WeatherWidget';
 import AppViewer from './components/AppViewer';
@@ -1313,6 +1313,9 @@ export default function App() {
               onSignInGoogle={handleGoogleSignIn}
               onSignOutGoogle={handleGoogleSignOut}
               onSyncGoogleWorkspace={handleSyncGoogleWorkspace}
+              connectedAccounts={connectedAccounts}
+              onAddGoogleAccount={handleAddGoogleAccount}
+              onRemoveGoogleAccount={handleRemoveGoogleAccount}
               selectedOrgId={selectedOrgId}
               onSelectOrg={handleSelectOrganization}
           />
@@ -1333,7 +1336,7 @@ export default function App() {
           <button
             type="button"
             disabled={authBusy}
-            onClick={handleGoogleSignIn}
+            onClick={() => handleAddGoogleAccount(cloudUser.email)}
             className="px-3 py-1.5 rounded-full bg-[#1A73E8] hover:bg-[#1557B0] text-white font-semibold whitespace-nowrap transition-colors disabled:opacity-60"
           >
             {authBusy ? 'Conectando...' : 'Reconectar'}
@@ -1773,7 +1776,7 @@ export default function App() {
                                         className={`flex flex-col items-center justify-center p-3 rounded-2xl ${darkMode ? 'hover:bg-white/[0.08]' : 'hover:bg-white/60'} transition-all gap-2 group cursor-pointer`}
                                     >
                                         <div className="w-8 h-8 flex items-center justify-center group-hover:scale-115 group-hover:-translate-y-1 transition-all duration-200">
-                                            {React.cloneElement(app.icon as React.ReactElement<{ className?: string; glass?: boolean }>, { glass: false, className: 'w-8 h-8 glass-icon-svg' })}
+                                            {React.cloneElement(app.icon as React.ReactElement<{ className?: string }>, { className: 'w-8 h-8 glass-icon-svg' })}
                                         </div>
                                         <span className={`text-xs font-medium ${darkMode ? 'text-white/70 group-hover:text-white' : 'text-black/70 group-hover:text-black'} transition-colors`}>{app.label}</span>
                                     </button>
@@ -1823,7 +1826,7 @@ export default function App() {
                                     <div className="flex flex-col items-center gap-2 w-full">
                                         {!hasWorkspaceToken && (
                                             <GoogleSignInButton
-                                                onClick={handleGoogleSignIn}
+                                                onClick={() => { setShowProfileMenu(false); handleAddGoogleAccount(cloudUser.email); }}
                                                 disabled={authBusy}
                                                 label={authBusy ? 'Conectando...' : 'Reconectar Google Workspace'}
                                                 className="w-full"
@@ -1835,7 +1838,7 @@ export default function App() {
                                             onClick={handleGoogleSignOut}
                                             className="min-h-[34px] px-4 py-1.5 rounded-full glass-item text-sm font-medium text-red-500 hover:opacity-90 transition-all disabled:opacity-50"
                                         >
-                                            {authBusy ? 'Saindo...' : 'Sair da conta Google'}
+                                            {authBusy ? 'Saindo...' : 'Sair de todas as contas'}
                                         </button>
                                     </div>
                                 ) : (
@@ -1873,10 +1876,12 @@ export default function App() {
                                     </button>
                                 </div>
                                 {connectedAccounts.length > 0 ? (
-                                    <div className="max-h-36 overflow-y-auto space-y-1">
-                                        {connectedAccounts.map((acc) => (
+                                    <div className="max-h-40 overflow-y-auto space-y-1">
+                                        {connectedAccounts.map((acc) => {
+                                            const isConnected = acc.status === 'connected';
+                                            return (
                                             <div key={acc.id} className={`flex items-center justify-between gap-2 px-2 py-1.5 rounded-xl ${darkMode ? 'bg-white/[0.04]' : 'bg-black/[0.03]'}`}>
-                                                <div className="flex items-center gap-2 min-w-0">
+                                                <div className="flex items-center gap-2 min-w-0 flex-1">
                                                     {isPhotoUrl(acc.avatar) ? (
                                                         <img
                                                             src={acc.avatar}
@@ -1897,21 +1902,42 @@ export default function App() {
                                                             {(acc.name || acc.email || 'G').charAt(0).toUpperCase()}
                                                         </span>
                                                     )}
-                                                    <div className="min-w-0">
-                                                        <div className={`text-xs font-medium truncate ${textColor}`}>{acc.name || acc.email}</div>
+                                                    <div className="min-w-0 flex-1">
+                                                        <div className={`text-xs font-medium truncate flex items-center gap-1.5 ${textColor}`}>
+                                                            <span className="truncate">{acc.name || acc.email}</span>
+                                                            <span
+                                                                title={isConnected ? 'Conectada' : 'Reconectar'}
+                                                                className={`w-1.5 h-1.5 rounded-full shrink-0 ${isConnected ? 'bg-emerald-500' : 'bg-amber-500'}`}
+                                                            />
+                                                        </div>
                                                         <div className={`text-[10px] truncate ${subTextColor}`}>{acc.email}</div>
                                                     </div>
                                                 </div>
-                                                <button
-                                                    type="button"
-                                                    onClick={() => handleRemoveGoogleAccount(acc.id)}
-                                                    aria-label={`Remover ${acc.email}`}
-                                                    className={`p-1.5 rounded-lg shrink-0 ${darkMode ? 'text-white/50 hover:text-red-400 hover:bg-red-500/10' : 'text-black/45 hover:text-red-600 hover:bg-red-500/10'}`}
-                                                >
-                                                    <Trash2 size={13} />
-                                                </button>
+                                                <div className="flex items-center gap-1 shrink-0">
+                                                    {!isConnected && (
+                                                        <button
+                                                            type="button"
+                                                            disabled={authBusy}
+                                                            onClick={() => { setShowProfileMenu(false); handleAddGoogleAccount(acc.email); }}
+                                                            aria-label={`Reconectar ${acc.email}`}
+                                                            title={`Reconectar ${acc.email}`}
+                                                            className="min-h-[28px] px-2 py-1 rounded-lg text-[11px] font-medium text-amber-600 dark:text-amber-400 hover:bg-amber-500/10 inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                                        >
+                                                            <RefreshCw size={11} />
+                                                            <span>Reconectar</span>
+                                                        </button>
+                                                    )}
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => handleRemoveGoogleAccount(acc.id)}
+                                                        aria-label={`Remover ${acc.email}`}
+                                                        className={`min-w-[28px] min-h-[28px] p-1.5 rounded-lg inline-flex items-center justify-center shrink-0 cursor-pointer ${darkMode ? 'text-white/50 hover:text-red-400 hover:bg-red-500/10' : 'text-black/45 hover:text-red-600 hover:bg-red-500/10'}`}
+                                                    >
+                                                        <Trash2 size={13} />
+                                                    </button>
+                                                </div>
                                             </div>
-                                        ))}
+                                        )})}
                                     </div>
                                 ) : (
                                     <p className={`text-xs px-1.5 ${subTextColor}`}>

@@ -48,6 +48,7 @@ import { registerConnector, resolveAccountStatus } from './connectorRegistry';
 import {
   disconnectServerGoogleOAuth,
   fetchPersistentGoogleTokens,
+  isServerOAuthAvailable,
   startServerGoogleOAuthPopup,
 } from './serverOAuth';
 import { hasActiveByokGoogleClientId, loadByokGoogleOAuthConfig } from './byokConfig';
@@ -615,6 +616,11 @@ export async function signInWithGoogle(options?: {
       isSigningIn = false;
     }
   }
+  if (auth.currentUser) {
+    return addGoogleAccountWithPopup(options?.loginHint, {
+      forceConsent: options?.forceConsent,
+    });
+  }
   try {
     isSigningIn = true;
     const provider = buildGoogleProvider(options);
@@ -701,57 +707,59 @@ export async function addGoogleAccountWithPopup(
     });
   }
 
-  // Prefer server-side offline OAuth (encrypted refresh token in Neon) so the account survives F5.
-  // Automatically falls back to the isolated client Firebase popup if server OAuth is not configured yet.
-  try {
-    isSigningIn = true;
-    const serverOAuth = await startServerGoogleOAuthPopup(loginHint);
-    if (serverOAuth.configured) {
-      if (serverOAuth.ok && serverOAuth.account) {
-        const acc = serverOAuth.account;
-        const accountId = normalizeAccountId(acc.email);
-        const now = Date.now();
-        const ttlMs = Math.max(5 * 60_000, Math.min(WORKSPACE_TOKEN_TTL_MS, (acc.expiresIn || 3300) * 1000 - 60_000));
-        accountTokenMap.set(accountId, {
-          token: acc.accessToken,
-          issuedAt: now,
-          expiresAt: now + ttlMs,
-        });
-        if (!primaryAccountId) primaryAccountId = accountId;
-        notifyTokenExpiry(false);
-        scheduleNextSilentRefresh();
+  // Prefer server-side offline OAuth (encrypted refresh token in Neon) ONLY when confirmed active,
+  // avoiding async network delays before signInWithPopup that trigger browser popup blockers.
+  if (isServerOAuthAvailable()) {
+    try {
+      isSigningIn = true;
+      const serverOAuth = await startServerGoogleOAuthPopup(loginHint);
+      if (serverOAuth.configured) {
+        if (serverOAuth.ok && serverOAuth.account) {
+          const acc = serverOAuth.account;
+          const accountId = normalizeAccountId(acc.email);
+          const now = Date.now();
+          const ttlMs = Math.max(5 * 60_000, Math.min(WORKSPACE_TOKEN_TTL_MS, (acc.expiresIn || 3300) * 1000 - 60_000));
+          accountTokenMap.set(accountId, {
+            token: acc.accessToken,
+            issuedAt: now,
+            expiresAt: now + ttlMs,
+          });
+          if (!primaryAccountId) primaryAccountId = accountId;
+          notifyTokenExpiry(false);
+          scheduleNextSilentRefresh();
 
-        const updated = upsertAccountRecord(loadStoredAccounts(), {
-          provider: 'google',
-          identifier: acc.email,
-          email: acc.email,
-          name: acc.name || acc.email.split('@')[0] || 'Usuário',
-          avatar: acc.avatar,
-          externalId: auth.currentUser.uid,
-          capabilities: [...DEFAULT_GOOGLE_CAPABILITIES],
-          status: 'connected',
-        });
-        saveStoredAccounts(updated);
-        const savedAccount = updated.find((a) => a.id === accountId) || null;
-        notifyAccountsChanged();
-        if (auth.currentUser?.uid) {
-          void persistWorkspaceStore(
-            auth.currentUser.uid,
-            CONNECTED_ACCOUNTS_STORAGE_KEY,
-            serializeAccountsForStorage(updated),
-          );
+          const updated = upsertAccountRecord(loadStoredAccounts(), {
+            provider: 'google',
+            identifier: acc.email,
+            email: acc.email,
+            name: acc.name || acc.email.split('@')[0] || 'Usuário',
+            avatar: acc.avatar,
+            externalId: auth.currentUser.uid,
+            capabilities: [...DEFAULT_GOOGLE_CAPABILITIES],
+            status: 'connected',
+          });
+          saveStoredAccounts(updated);
+          const savedAccount = updated.find((a) => a.id === accountId) || null;
+          notifyAccountsChanged();
+          if (auth.currentUser?.uid) {
+            void persistWorkspaceStore(
+              auth.currentUser.uid,
+              CONNECTED_ACCOUNTS_STORAGE_KEY,
+              serializeAccountsForStorage(updated),
+            );
+          }
+          return { user: auth.currentUser, accessToken: acc.accessToken, account: savedAccount };
         }
-        return { user: auth.currentUser, accessToken: acc.accessToken, account: savedAccount };
+        if (serverOAuth.cancelled) {
+          throw new Error('Autenticação cancelada.');
+        }
+        if (serverOAuth.error) {
+          throw new Error(serverOAuth.error);
+        }
       }
-      if (serverOAuth.cancelled) {
-        throw new Error('Autenticação cancelada.');
-      }
-      if (serverOAuth.error) {
-        throw new Error(serverOAuth.error);
-      }
+    } finally {
+      isSigningIn = false;
     }
-  } finally {
-    isSigningIn = false;
   }
 
   // Use an isolated in-memory secondary Auth instance so adding 2nd/3rd/corporate Google accounts
@@ -761,7 +769,7 @@ export async function addGoogleAccountWithPopup(
     isSigningIn = true;
     const provider = buildGoogleProvider({
       forceAccountPicker: true,
-      forceConsent: options?.forceConsent ?? true,
+      forceConsent: options?.forceConsent ?? false,
       loginHint,
     });
     const result = await signInWithPopup(secondaryAuth, provider);
@@ -807,9 +815,12 @@ export async function addGoogleAccountWithPopup(
     }
 
     // Clear the ephemeral secondary auth session immediately so the next "+ Adicionar conta" starts fresh.
-    void signOut(secondaryAuth).catch(() => {});
+    await signOut(secondaryAuth).catch(() => {});
     return { user: result.user, accessToken, account };
   } catch (err) {
+    if (secondaryAuth.currentUser) {
+      await signOut(secondaryAuth).catch(() => {});
+    }
     const friendly = formatGoogleAuthError(err);
     if (!friendly) throw err;
     throw new Error(friendly);

@@ -39,6 +39,7 @@ import {
   Copy,
   Upload,
   Eye,
+  Plus,
 } from 'lucide-react';
 import MinimalSelect from '../MinimalSelect';
 import {
@@ -86,10 +87,10 @@ import {
   validateGeminiApiKey,
   type ByokGoogleOAuthConfig,
 } from '../../utils/byokConfig';
-import { GoogleSignInButton } from '../GoogleSignInButton';
 import { PWAInstallButton } from '../PWAStatusBar';
 import { useOnlineStatus } from '../../hooks/usePWAInstall';
-import { makeInitialsAvatar, resolvePreferredAvatar } from '../../utils/avatars';
+import { isPhotoUrl, makeInitialsAvatar, resolvePreferredAvatar } from '../../utils/avatars';
+import type { ConnectedAccountRecord } from '../../utils/accountsStore';
 
 interface SettingsAppProps {
   onClose: () => void;
@@ -108,6 +109,9 @@ interface SettingsAppProps {
   onSignInGoogle?: () => void;
   onSignOutGoogle?: () => void;
   onSyncGoogleWorkspace?: () => void;
+  connectedAccounts?: ConnectedAccountRecord[];
+  onAddGoogleAccount?: (loginHint?: string) => void | Promise<void>;
+  onRemoveGoogleAccount?: (accountId: string) => void | Promise<void>;
 }
 
 export default function SettingsApp({
@@ -127,6 +131,9 @@ export default function SettingsApp({
   onSignInGoogle,
   onSignOutGoogle,
   onSyncGoogleWorkspace,
+  connectedAccounts = [],
+  onAddGoogleAccount,
+  onRemoveGoogleAccount,
 }: SettingsAppProps) {
   const [activeTab, setActiveTab] = useState<'profile' | 'appearance' | 'notifications' | 'storage' | 'privacy' | 'ai-offline'>('profile');
   const isOnline = useOnlineStatus();
@@ -1365,83 +1372,201 @@ export default function SettingsApp({
             {/* TAB 6: IA, CONTA GOOGLE DIRETA E MODO OFFLINE */}
             {activeTab === 'ai-offline' && (
               <div className="space-y-5">
-                {/* 1. Conexão Direta Google Workspace (Zero-Server) */}
-                <div className={`rounded-2xl border p-5 space-y-4 ${cardSurface}`}>
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div className="min-w-0 flex-1">
-                      <h3 className="text-sm font-semibold">Conta Google Workspace (Conexão Direta)</h3>
-                      <p className={`text-xs ${mutedText} mt-1 leading-relaxed`}>
-                        {cloudUser && hasWorkspaceToken
-                          ? `Conectado diretamente como ${cloudUser.email}. Seus dados trafegam só entre seu navegador e o Google — nada é armazenado em servidores da plataforma.`
-                          : 'Conecte sua conta Google pessoal para sincronizar e operar seus apps reais. O token fica apenas na memória da aba e nunca é salvo em servidor.'}
-                      </p>
-                    </div>
-                    <span
-                      className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-semibold shrink-0 ${
-                        cloudUser && hasWorkspaceToken
-                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                          : isDarkMode
-                          ? 'bg-white/10 text-white/75'
-                          : 'bg-gray-100 text-gray-700'
-                      }`}
-                    >
-                      {cloudUser && hasWorkspaceToken ? (
-                        <>
-                          <CheckCircle2 size={13} /> Conectado
-                        </>
-                      ) : (
-                        <>Modo local isolado</>
+                {/* 1. Conexão Direta Google Workspace Multi-Contas */}
+                {(() => {
+                  const activeCount = connectedAccounts.filter((acc) => acc.status === 'connected').length;
+                  const statusBadgeLabel =
+                    activeCount > 1
+                      ? `${activeCount} conectadas`
+                      : activeCount === 1
+                        ? '1 conectada'
+                        : cloudUser && hasWorkspaceToken
+                          ? '1 conectada'
+                          : 'Nenhuma conectada';
+                  const hasAnyActive = activeCount > 0 || Boolean(cloudUser && hasWorkspaceToken);
+
+                  return (
+                    <div className={`rounded-2xl border p-5 space-y-4 ${cardSurface}`}>
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="min-w-0 flex-1">
+                          <h3 className="text-sm font-semibold">Contas Google Workspace</h3>
+                          <p className={`text-xs ${mutedText} mt-1 leading-relaxed`}>
+                            {connectedAccounts.length > 0
+                              ? 'Gerencie todas as suas contas pessoais e corporativas conectadas em um único lugar. Os tokens ficam só na memória do navegador.'
+                              : 'Conecte suas contas Google (pessoal e corporativas) para sincronizar seus apps em um só lugar.'}
+                          </p>
+                        </div>
+                        <span
+                          data-testid="settings-google-accounts-badge"
+                          className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-semibold shrink-0 ${
+                            hasAnyActive
+                              ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                              : isDarkMode
+                                ? 'bg-white/10 text-white/75'
+                                : 'bg-gray-100 text-gray-700'
+                          }`}
+                        >
+                          {hasAnyActive && <CheckCircle2 size={13} />}
+                          <span>{statusBadgeLabel}</span>
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap gap-1.5 text-[11px]">
+                        {['Gmail', 'Drive', 'Agenda', 'Chat', 'Tarefas', 'Docs', 'Planilhas', 'Slides', 'Meet'].map((svc) => (
+                          <span
+                            key={svc}
+                            className={`px-2.5 py-0.5 rounded-full border ${
+                              isDarkMode
+                                ? 'border-white/10 bg-white/5 text-white/75'
+                                : 'border-gray-200 bg-gray-50 text-gray-700'
+                            }`}
+                          >
+                            {svc}
+                          </span>
+                        ))}
+                      </div>
+
+                      {connectedAccounts.length > 0 && (
+                        <div className="space-y-2" data-testid="settings-connected-accounts-list">
+                          {connectedAccounts.map((acc) => {
+                            const isAccConnected = acc.status === 'connected';
+                            return (
+                              <div
+                                key={acc.id}
+                                className={`flex flex-wrap items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl border ${
+                                  isDarkMode
+                                    ? 'border-white/10 bg-white/[0.04]'
+                                    : 'border-black/10 bg-black/[0.025]'
+                                }`}
+                              >
+                                <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                                  {isPhotoUrl(acc.avatar) ? (
+                                    <img
+                                      src={acc.avatar}
+                                      alt={acc.name || acc.email}
+                                      referrerPolicy="no-referrer"
+                                      onError={(e) => {
+                                        e.currentTarget.onerror = null;
+                                        e.currentTarget.src = makeInitialsAvatar(acc.name || acc.email || 'G', acc.color || '#1A73E8');
+                                      }}
+                                      className="w-8 h-8 rounded-full object-cover shrink-0 ring-1 ring-black/10 dark:ring-white/15"
+                                    />
+                                  ) : (
+                                    <span
+                                      className="w-8 h-8 rounded-full shrink-0 flex items-center justify-center text-xs font-semibold text-white"
+                                      style={{ backgroundColor: acc.color || '#1A73E8' }}
+                                      aria-hidden="true"
+                                    >
+                                      {(acc.name || acc.email || 'G').charAt(0).toUpperCase()}
+                                    </span>
+                                  )}
+                                  <div className="min-w-0 flex-1">
+                                    <div className="text-xs font-semibold truncate">{acc.name || acc.email}</div>
+                                    <div className={`text-[11px] truncate ${mutedText}`}>{acc.email}</div>
+                                  </div>
+                                </div>
+
+                                <div className="flex items-center gap-2 shrink-0">
+                                  <span
+                                    className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium ${
+                                      isAccConnected
+                                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                        : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                                    }`}
+                                  >
+                                    <span
+                                      className={`w-1.5 h-1.5 rounded-full ${isAccConnected ? 'bg-emerald-500' : 'bg-amber-500'}`}
+                                      aria-hidden="true"
+                                    />
+                                    {isAccConnected ? 'Conectada' : 'Reconectar'}
+                                  </span>
+
+                                  {!isAccConnected && onAddGoogleAccount && (
+                                    <button
+                                      type="button"
+                                      onClick={() => onAddGoogleAccount(acc.email)}
+                                      disabled={authBusy}
+                                      className="min-h-[30px] px-3 py-1 rounded-full bg-amber-500/15 hover:bg-amber-500/25 text-amber-700 dark:text-amber-300 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                    >
+                                      <RefreshCw size={12} className={authBusy ? 'animate-spin' : ''} />
+                                      <span>Reconectar</span>
+                                    </button>
+                                  )}
+
+                                  {onRemoveGoogleAccount && (
+                                    <button
+                                      type="button"
+                                      onClick={() => onRemoveGoogleAccount(acc.id)}
+                                      disabled={authBusy}
+                                      aria-label={`Remover ${acc.email}`}
+                                      title={`Remover ${acc.email}`}
+                                      className={`min-w-[30px] min-h-[30px] p-1.5 rounded-full inline-flex items-center justify-center cursor-pointer transition-colors disabled:opacity-50 ${
+                                        isDarkMode
+                                          ? 'text-white/55 hover:text-red-400 hover:bg-red-500/10'
+                                          : 'text-black/45 hover:text-red-600 hover:bg-red-500/10'
+                                      }`}
+                                    >
+                                      <Trash2 size={14} />
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
                       )}
-                    </span>
-                  </div>
 
-                  <div className="flex flex-wrap gap-1.5 text-[11px]">
-                    {['Gmail', 'Drive', 'Agenda', 'Tarefas', 'Docs', 'Planilhas', 'Slides', 'Meet'].map((svc) => (
-                      <span
-                        key={svc}
-                        className={`px-2 py-0.5 rounded-md border ${
-                          isDarkMode
-                            ? 'border-white/10 bg-white/5 text-white/75'
-                            : 'border-gray-200 bg-gray-50 text-gray-700'
-                        }`}
-                      >
-                        {svc}
-                      </span>
-                    ))}
-                  </div>
-
-                  <div className={`pt-3 border-t ${rowDivider} flex flex-wrap items-center justify-end gap-2.5`}>
-                    {cloudUser && hasWorkspaceToken ? (
-                      <>
-                        {onSignOutGoogle && (
+                      <div className={`pt-3 border-t ${rowDivider} flex flex-wrap items-center justify-between gap-2.5`}>
+                        {onAddGoogleAccount || onSignInGoogle ? (
                           <button
                             type="button"
-                            onClick={onSignOutGoogle}
+                            data-testid="settings-add-google-account"
+                            onClick={() => {
+                              if (cloudUser && onAddGoogleAccount) {
+                                void onAddGoogleAccount();
+                              } else if (onSignInGoogle) {
+                                onSignInGoogle();
+                              } else if (onAddGoogleAccount) {
+                                void onAddGoogleAccount();
+                              }
+                            }}
                             disabled={authBusy}
-                            className="px-3.5 py-2 rounded-lg border border-red-500/30 text-red-600 dark:text-red-400 hover:bg-red-500/10 text-xs font-semibold transition-colors cursor-pointer"
+                            className="min-h-[34px] inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full border border-[#1A73E8]/35 text-[#1A73E8] dark:text-[#8AB4F8] dark:border-[#8AB4F8]/35 hover:bg-[#1A73E8]/10 text-xs font-semibold transition-colors disabled:opacity-60 cursor-pointer"
                           >
-                            Desconectar conta
+                            <Plus size={14} />
+                            <span>Adicionar conta Google</span>
                           </button>
+                        ) : (
+                          <div />
                         )}
-                        {onSyncGoogleWorkspace && (
-                          <button
-                            type="button"
-                            onClick={onSyncGoogleWorkspace}
-                            disabled={authBusy}
-                            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#1A73E8] hover:bg-[#1557B0] text-white text-xs font-semibold transition-colors disabled:opacity-60 cursor-pointer"
-                          >
-                            <RefreshCw size={13} className={authBusy ? 'animate-spin' : ''} />
-                            <span>Sincronizar agora</span>
-                          </button>
-                        )}
-                      </>
-                    ) : (
-                      onSignInGoogle && (
-                        <GoogleSignInButton onClick={onSignInGoogle} disabled={authBusy} />
-                      )
-                    )}
-                  </div>
-                </div>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          {cloudUser && onSignOutGoogle && (
+                            <button
+                              type="button"
+                              onClick={onSignOutGoogle}
+                              disabled={authBusy}
+                              className="min-h-[34px] px-3.5 py-1.5 rounded-full border border-red-500/30 text-red-600 dark:text-red-400 hover:bg-red-500/10 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                            >
+                              Sair de todas
+                            </button>
+                          )}
+                          {cloudUser && hasWorkspaceToken && onSyncGoogleWorkspace && (
+                            <button
+                              type="button"
+                              onClick={onSyncGoogleWorkspace}
+                              disabled={authBusy}
+                              className="min-h-[34px] inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full bg-[#1A73E8] hover:bg-[#1557B0] text-white text-xs font-semibold transition-colors disabled:opacity-60 cursor-pointer"
+                            >
+                              <RefreshCw size={13} className={authBusy ? 'animate-spin' : ''} />
+                              <span>Sincronizar agora</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {/* 1B. Assistente de Chave Própria do Google (OAuth BYOK, custo zero) */}
                 <form
