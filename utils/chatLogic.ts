@@ -14,6 +14,7 @@ export interface ChatSpace {
   id: string; // namespaced `${accountId}::${spaceName}` or demo id
   spaceName: string; // Google Chat resource name e.g. "spaces/AAAABBBB"
   displayName: string;
+  description?: string;
   spaceType: ChatSpaceType;
   accountId: string;
   accountEmail: string;
@@ -34,6 +35,9 @@ export interface ChatAttachmentItem {
   driveFileId?: string;
   thumbnailUri?: string;
   downloadUri?: string;
+  previewDataUrl?: string;
+  sizeBytes?: number;
+  attachmentUploadToken?: string;
 }
 
 export interface ChatReactionSummary {
@@ -43,7 +47,9 @@ export interface ChatReactionSummary {
 
 export interface ChatSpaceMember {
   id: string;
+  membershipName?: string;
   displayName: string;
+  email?: string;
   avatar?: string;
   type?: string;
   role?: string;
@@ -97,6 +103,10 @@ export interface RawGoogleChatSpace {
   type?: string;
   singleUserBotDm?: boolean;
   lastActiveTime?: string;
+  spaceDetails?: {
+    description?: string;
+    guidelines?: string;
+  };
   membershipCount?: {
     joinedDirectHumanUserCount?: number;
     joinedGroupCount?: number;
@@ -195,11 +205,13 @@ export function normalizeGoogleChatSpace(
       : 'Espaço Google Chat');
 
   const humanCount = raw.membershipCount?.joinedDirectHumanUserCount;
+  const description = raw.spaceDetails?.description?.trim() || undefined;
 
   return {
     id: buildNamespacedChatSpaceId(account.accountId, spaceName),
     spaceName,
     displayName,
+    ...(description ? { description } : {}),
     spaceType,
     accountId: normalizeAccountId(account.accountId),
     accountEmail: account.accountEmail,
@@ -360,9 +372,76 @@ export function mergeChatMessages(existing: ChatMessage[], incoming: ChatMessage
     if (msg?.id) byId.set(msg.id, msg);
   }
   for (const msg of incoming) {
-    if (msg?.id) byId.set(msg.id, msg);
+    if (!msg?.id) continue;
+    const prev = byId.get(msg.id);
+    if (prev?.attachments && msg.attachments && prev.attachments.length > 0 && msg.attachments.length > 0) {
+      const mergedAtts = msg.attachments.map((att, idx) => {
+        const prevAtt = prev.attachments?.[idx];
+        if (!prevAtt) return att;
+        return {
+          ...att,
+          ...(att.previewDataUrl ? {} : prevAtt.previewDataUrl ? { previewDataUrl: prevAtt.previewDataUrl } : {}),
+          ...(typeof att.sizeBytes === 'number' ? {} : typeof prevAtt.sizeBytes === 'number' ? { sizeBytes: prevAtt.sizeBytes } : {}),
+          ...(att.attachmentUploadToken ? {} : prevAtt.attachmentUploadToken ? { attachmentUploadToken: prevAtt.attachmentUploadToken } : {}),
+        };
+      });
+      byId.set(msg.id, { ...msg, attachments: mergedAtts });
+    } else {
+      byId.set(msg.id, msg);
+    }
   }
   return Array.from(byId.values()).sort((a, b) => a.timestampMs - b.timestampMs);
+}
+
+export interface ChatAccountGroup {
+  accountId: string;
+  accountEmail: string;
+  accountColor: string;
+  spaces: ChatSpace[];
+  unreadSpacesCount: number;
+  latestMessageTimeMs: number;
+}
+
+export function findMatchingMessageSnippet(
+  messages: ChatMessage[] | undefined,
+  query: string,
+): ChatMessage | null {
+  const q = (query || '').trim().toLowerCase();
+  if (!q || !messages || messages.length === 0) return null;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i];
+    if (!msg?.text) continue;
+    if (msg.text.toLowerCase().includes(q) || msg.senderName.toLowerCase().includes(q)) {
+      return msg;
+    }
+  }
+  return null;
+}
+
+export function groupChatSpacesByAccount(spaces: ChatSpace[]): ChatAccountGroup[] {
+  const byAccount = new Map<string, ChatAccountGroup>();
+  for (const sp of spaces) {
+    const normAcc = normalizeAccountId(sp.accountId || sp.accountEmail) || 'local';
+    const existing = byAccount.get(normAcc);
+    const isUnread = (sp.unreadCount || 0) > 0;
+    if (existing) {
+      existing.spaces.push(sp);
+      if (isUnread) existing.unreadSpacesCount += 1;
+      existing.latestMessageTimeMs = Math.max(existing.latestMessageTimeMs, sp.lastMessageTimeMs || 0);
+    } else {
+      byAccount.set(normAcc, {
+        accountId: normAcc,
+        accountEmail: sp.accountEmail || normAcc,
+        accountColor: sp.accountColor || '#1a73e8',
+        spaces: [sp],
+        unreadSpacesCount: isUnread ? 1 : 0,
+        latestMessageTimeMs: sp.lastMessageTimeMs || 0,
+      });
+    }
+  }
+  return Array.from(byAccount.values()).sort(
+    (a, b) => b.latestMessageTimeMs - a.latestMessageTimeMs,
+  );
 }
 
 export function filterChatSpaces(
@@ -372,7 +451,9 @@ export function filterChatSpaces(
     spaceType?: 'all' | ChatSpaceType;
     unreadOnly?: boolean;
     pinnedIds?: Set<string>;
+    mutedIds?: Set<string>;
     query?: string;
+    messagesBySpace?: Record<string, ChatMessage[]>;
   },
 ): ChatSpace[] {
   const normAccount =
@@ -387,12 +468,16 @@ export function filterChatSpaces(
       if (options.spaceType && options.spaceType !== 'all' && sp.spaceType !== options.spaceType) {
         return false;
       }
-      if (options.unreadOnly && (sp.unreadCount || 0) <= 0) {
-        return false;
+      if (options.unreadOnly) {
+        if ((sp.unreadCount || 0) <= 0) return false;
+        if (options.mutedIds?.has(sp.id)) return false;
       }
       if (q) {
         const hay = `${sp.displayName} ${sp.lastMessageText || ''} ${sp.lastMessageSender || ''} ${sp.accountEmail}`.toLowerCase();
-        if (!hay.includes(q)) return false;
+        if (!hay.includes(q)) {
+          const hit = findMatchingMessageSnippet(options.messagesBySpace?.[sp.id], q);
+          if (!hit) return false;
+        }
       }
       return true;
     })
@@ -402,6 +487,201 @@ export function filterChatSpaces(
       if (aPinned !== bPinned) return bPinned - aPinned;
       return b.lastMessageTimeMs - a.lastMessageTimeMs;
     });
+}
+
+export interface ChatThreadSummary {
+  threadName: string;
+  rootMessageId: string;
+  replyCount: number;
+  lastReplyAtMs: number;
+  participantNames: string[];
+  messages: ChatMessage[];
+}
+
+export function buildChatThreadSummaries(
+  messages: ChatMessage[],
+): Map<string, ChatThreadSummary> {
+  const grouped = new Map<string, ChatMessage[]>();
+  for (const msg of messages) {
+    const key = (msg.threadName || '').trim();
+    if (!key) continue;
+    const bucket = grouped.get(key);
+    if (bucket) bucket.push(msg);
+    else grouped.set(key, [msg]);
+  }
+  const summaries = new Map<string, ChatThreadSummary>();
+  for (const [threadName, list] of grouped.entries()) {
+    if (list.length < 2) continue;
+    const sorted = [...list].sort((a, b) => a.timestampMs - b.timestampMs);
+    const root = sorted[0];
+    const last = sorted[sorted.length - 1];
+    const participantNames = Array.from(
+      new Set(sorted.map((m) => (m.isFromMe ? 'Você' : m.senderName || 'Participante'))),
+    );
+    summaries.set(threadName, {
+      threadName,
+      rootMessageId: root.id,
+      replyCount: sorted.length - 1,
+      lastReplyAtMs: last.timestampMs,
+      participantNames,
+      messages: sorted,
+    });
+  }
+  return summaries;
+}
+
+export interface ChatSharedResource {
+  id: string;
+  kind: 'file' | 'media' | 'link';
+  title: string;
+  url?: string;
+  contentType?: string;
+  thumbnailUri?: string;
+  messageId: string;
+  senderName: string;
+  timestampMs: number;
+}
+
+function isDirectMediaUrl(url: string): boolean {
+  return /\.(gif|png|jpe?g|webp|svg|mp4|webm)(\?.*)?$/i.test(url) ||
+    /(media\.tenor\.com|media\d*\.giphy\.com)/i.test(url);
+}
+
+function isSafeHttpUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+export function extractSharedChatResources(
+  messages: ChatMessage[],
+): ChatSharedResource[] {
+  const results: ChatSharedResource[] = [];
+  const seen = new Set<string>();
+  const urlRegex = /https?:\/\/[^\s<>"')]+/gi;
+
+  for (const msg of messages) {
+    const senderLabel = msg.isFromMe ? 'Você' : msg.senderName || 'Participante';
+    if (msg.attachments && msg.attachments.length > 0) {
+      for (let idx = 0; idx < msg.attachments.length; idx += 1) {
+        const att = msg.attachments[idx];
+        const mime = (att.contentType || '').toLowerCase();
+        const isMedia =
+          mime.startsWith('image/') ||
+          mime.startsWith('video/') ||
+          Boolean(att.previewDataUrl?.startsWith('data:image/')) ||
+          /\.(gif|png|jpe?g|webp|mp4|webm)$/i.test(att.name || '');
+        const kind: ChatSharedResource['kind'] = isMedia ? 'media' : 'file';
+        const safeUrl =
+          att.downloadUri && isSafeHttpUrl(att.downloadUri)
+            ? att.downloadUri
+            : att.driveFileId
+              ? `https://drive.google.com/file/d/${encodeURIComponent(att.driveFileId)}/view`
+              : undefined;
+        const dedupeKey = `${kind}::${safeUrl || `${att.name}::${msg.id}`}`;
+        if (seen.has(dedupeKey)) continue;
+        seen.add(dedupeKey);
+        const safePreview =
+          att.previewDataUrl && att.previewDataUrl.startsWith('data:image/')
+            ? att.previewDataUrl
+            : undefined;
+        results.push({
+          id: `${msg.id}_att_${idx}`,
+          kind,
+          title: att.name || 'Anexo',
+          ...(safeUrl ? { url: safeUrl } : {}),
+          ...(att.contentType ? { contentType: att.contentType } : {}),
+          ...(safePreview || (att.thumbnailUri && isSafeHttpUrl(att.thumbnailUri))
+            ? { thumbnailUri: safePreview || att.thumbnailUri }
+            : {}),
+          messageId: msg.id,
+          senderName: senderLabel,
+          timestampMs: msg.timestampMs,
+        });
+      }
+    }
+
+    if (msg.text) {
+      const matches = msg.text.match(urlRegex) || [];
+      for (let idx = 0; idx < matches.length; idx += 1) {
+        const cleanUrl = matches[idx].replace(/[.,;:!?]+$/, '');
+        if (!isSafeHttpUrl(cleanUrl)) continue;
+        const kind: ChatSharedResource['kind'] = isDirectMediaUrl(cleanUrl) ? 'media' : 'link';
+        const dedupeKey = `${kind}::${cleanUrl}`;
+        if (seen.has(dedupeKey)) continue;
+        seen.add(dedupeKey);
+        let title = cleanUrl;
+        try {
+          const parsed = new URL(cleanUrl);
+          const tail = parsed.pathname.split('/').filter(Boolean).pop();
+          title = tail && kind === 'media' ? decodeURIComponent(tail) : parsed.hostname + (tail ? `/${tail}` : '');
+        } catch {
+          title = cleanUrl;
+        }
+        results.push({
+          id: `${msg.id}_url_${idx}`,
+          kind,
+          title,
+          url: cleanUrl,
+          ...(kind === 'media' ? { thumbnailUri: cleanUrl } : {}),
+          messageId: msg.id,
+          senderName: senderLabel,
+          timestampMs: msg.timestampMs,
+        });
+      }
+    }
+  }
+
+  return results.sort((a, b) => b.timestampMs - a.timestampMs);
+}
+
+export function detectInlineMentionQuery(
+  text: string,
+  cursorPos: number,
+): { start: number; end: number; query: string } | null {
+  if (!text) return null;
+  const safeCursor = Math.max(0, Math.min(text.length, cursorPos));
+  const before = text.slice(0, safeCursor);
+  const atIndex = before.lastIndexOf('@');
+  if (atIndex === -1) return null;
+  if (atIndex > 0) {
+    const prevChar = before[atIndex - 1];
+    // Reject email addresses like foo@bar.com
+    if (/[a-zA-Z0-9._+-]/.test(prevChar)) return null;
+  }
+  const query = before.slice(atIndex + 1);
+  if (/\s/.test(query) || query.length > 40) return null;
+  return { start: atIndex, end: safeCursor, query };
+}
+
+export type ChatSlashCommandKind = 'meet' | 'agendar' | 'tarefa' | 'gif';
+
+export interface ChatSlashCommandDef {
+  command: ChatSlashCommandKind;
+  label: string;
+  description: string;
+}
+
+export const CHAT_SLASH_COMMANDS: readonly ChatSlashCommandDef[] = [
+  { command: 'meet', label: '/meet', description: 'Criar ou inserir link do Google Meet' },
+  { command: 'agendar', label: '/agendar', description: 'Abrir rascunho no Google Agenda desta conta' },
+  { command: 'tarefa', label: '/tarefa', description: 'Criar tarefa rápida no Google Tarefas' },
+  { command: 'gif', label: '/gif', description: 'Abrir seletor de GIF de reação' },
+] as const;
+
+export function parseChatSlashCommand(
+  text: string,
+): { command: ChatSlashCommandKind; args: string } | null {
+  const trimmed = (text || '').trim();
+  const match = trimmed.match(/^\/(meet|agendar|tarefa|gif)(?:\s+([\s\S]*))?$/i);
+  if (!match) return null;
+  return {
+    command: match[1].toLowerCase() as ChatSlashCommandKind,
+    args: (match[2] || '').trim(),
+  };
 }
 
 export function isSameChatCalendarDay(aMs: number, bMs: number): boolean {

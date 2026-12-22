@@ -41,6 +41,7 @@ import {
   Layers,
 } from 'lucide-react';
 import MinimalSelect from '../MinimalSelect';
+import { CustomDatePickerField, CustomTimePickerField } from '../DateTimePickerField';
 import {
   AppOpenPayload,
   bridge,
@@ -79,6 +80,7 @@ import {
   isSystemSharedCalendarId,
   findConflictingEvents,
   findNextFreeSlotsAcrossAccounts,
+  formatFreeSlotsSummaryText,
   detectCrossAccountConflicts,
   suggestAvailableSlots,
   exportEventsToICS,
@@ -88,6 +90,7 @@ import {
 import AccountSwitcherBar from '../AccountSwitcherBar';
 import {
   ACCOUNT_COLOR_PALETTE,
+  formatShortAccountTag,
   normalizeAccountId,
   pickAccountColor,
   type ConnectedAccountRecord,
@@ -95,7 +98,9 @@ import {
 import {
   extractAccountOrganization,
   filterCalendarsByAccount,
+  formatUnifiedAccountPillLabel,
   parseNamespacedCalendarId,
+  resolveCalendarOriginAccount,
 } from '../../utils/multiAccountLogic';
 
 interface CalendarAppProps {
@@ -238,6 +243,17 @@ export default function CalendarApp({
       return true;
     }
   });
+  const [colorByAccount, setColorByAccount] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('workspace_calendar_color_by_account_v1');
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
+  const [collapsedCalGroups, setCollapsedCalGroups] = useState<Record<string, boolean>>({});
+  const [showFreeSlotsPopover, setShowFreeSlotsPopover] = useState(false);
+  const [freeSlotsDurationMins, setFreeSlotsDurationMins] = useState(60);
   const [undoDeletedEvent, setUndoDeletedEvent] = useState<EnrichedCalendarEvent | null>(null);
   const [nowTick, setNowTick] = useState<Date>(() => new Date());
 
@@ -316,6 +332,8 @@ export default function CalendarApp({
   const calSearchRef = useRef<HTMLDivElement>(null);
   const calendarSettingsRef = useRef<HTMLDivElement>(null);
   const mobileViewMenuRef = useRef<HTMLDivElement>(null);
+  const freeSlotsPopoverRef = useRef<HTMLDivElement>(null);
+  const consumedDraftRef = useRef<unknown>(null);
   const undoTimerRef = useRef<number | null>(null);
   const notifiedRemindersRef = useRef<Set<string>>(new Set());
 
@@ -342,6 +360,12 @@ export default function CalendarApp({
   }, [dedupeCrossAccountEvents]);
 
   useEffect(() => {
+    try {
+      localStorage.setItem('workspace_calendar_color_by_account_v1', colorByAccount ? 'true' : 'false');
+    } catch { /* storage unavailable */ }
+  }, [colorByAccount]);
+
+  useEffect(() => {
     const onOutside = (ev: MouseEvent) => {
       const target = ev.target as Node;
       if (calSearchRef.current && !calSearchRef.current.contains(target)) {
@@ -352,6 +376,9 @@ export default function CalendarApp({
       }
       if (mobileViewMenuRef.current && !mobileViewMenuRef.current.contains(target)) {
         setShowMobileViewMenu(false);
+      }
+      if (freeSlotsPopoverRef.current && !freeSlotsPopoverRef.current.contains(target)) {
+        setShowFreeSlotsPopover(false);
       }
     };
     document.addEventListener('mousedown', onOutside);
@@ -417,6 +444,62 @@ export default function CalendarApp({
       setSelectedEvent(data.event);
     }
   }, [data?.event]);
+
+  useEffect(() => {
+    const draft = data?.eventDraft;
+    if (!draft || consumedDraftRef.current === draft) return;
+    consumedDraftRef.current = draft;
+
+    const baseDate = new Date();
+    const startH = Math.min(22, Math.max(8, baseDate.getHours() + 1));
+    const endH = Math.min(23, startH + 1);
+    const yyyy = baseDate.getFullYear();
+    const mm = String(baseDate.getMonth() + 1).padStart(2, '0');
+    const dd = String(baseDate.getDate()).padStart(2, '0');
+    const dateKey = `${yyyy}-${mm}-${dd}`;
+
+    const normTarget = normalizeAccountId(draft.accountId || draft.accountEmail || '');
+    const matchingCal =
+      (normTarget
+        ? calendars.find((c) => {
+            const cAcc = normalizeAccountId(c.accountId || c.accountEmail || parseNamespacedCalendarId(c.id).accountId);
+            return cAcc === normTarget && (c.rawCalendarId === 'primary' || c.id.endsWith('::primary'));
+          }) ||
+          calendars.find((c) => {
+            const cAcc = normalizeAccountId(c.accountId || c.accountEmail || parseNamespacedCalendarId(c.id).accountId);
+            return cAcc === normTarget;
+          })
+        : undefined) ||
+      calendars.find((c) => c.id === 'primary' || c.rawCalendarId === 'primary') ||
+      calendars[0];
+
+    setEditingId(null);
+    setEditingEventKey(null);
+    setEntryType('event');
+    setModalTab('details');
+    setEvTitle(draft.title || '');
+    setEvDesc(draft.description || '');
+    setEvMeetLink(draft.meetLink || '');
+    setEvDate(dateKey);
+    setEvEndDate(dateKey);
+    setEvStartTime(`${String(startH).padStart(2, '0')}:00`);
+    setEvEndTime(`${String(endH).padStart(2, '0')}:00`);
+    setEvIsAllDay(false);
+    setEvRecurrence('none');
+    setEvRecurrenceUntil('');
+    setEvCalendarId(matchingCal?.id || 'primary');
+    setEvColor(matchingCal?.accountColor || matchingCal?.color || '#039BE5');
+    setEvGuests(
+      (draft.guestEmails || [])
+        .filter((em) => typeof em === 'string' && em.includes('@'))
+        .map((email) => ({
+          email: email.trim(),
+          name: email.trim().split('@')[0],
+          responseStatus: 'needsAction' as const,
+        })),
+    );
+    setShowEventModal(true);
+  }, [data?.eventDraft, calendars]);
 
   useEffect(() => {
     if (data?.tasks) setTasks(data.tasks);
@@ -763,17 +846,113 @@ export default function CalendarApp({
     return map;
   }, [effectiveAccounts]);
 
-  const resolveEventAccountVisual = (ev: Pick<EnrichedCalendarEvent, 'accountId' | 'accountEmail' | 'calendarId' | 'accountColor'>) => {
-    const rawEmail = (ev.accountEmail || ev.accountId || parseNamespacedCalendarId(ev.calendarId).accountId || '').trim();
-    const norm = normalizeAccountId(rawEmail);
+  const accountColorMap = useMemo(() => {
+    const map = new Map<string, string>();
+    const used = new Set<string>();
+    const register = (rawId?: string | null, preferredColor?: string | null) => {
+      const norm = normalizeAccountId(rawId);
+      if (!norm || map.has(norm)) return;
+      const cleanPref = (preferredColor || '').trim();
+      const canKeep = Boolean(cleanPref) && !used.has(cleanPref.toLowerCase());
+      const resolved = canKeep
+        ? cleanPref
+        : ACCOUNT_COLOR_PALETTE.find((c) => !used.has(c.toLowerCase())) ||
+          pickAccountColor(norm, []);
+      used.add(resolved.toLowerCase());
+      map.set(norm, resolved);
+    };
+    for (const acc of effectiveAccounts) {
+      register(acc.id || acc.email, acc.color);
+    }
+    for (const cal of calendars) {
+      register(cal.accountEmail || cal.accountId, cal.accountColor);
+    }
+    for (const ev of events) {
+      register(ev.accountEmail || ev.accountId, ev.accountColor);
+    }
+    return map;
+  }, [effectiveAccounts, calendars, events]);
+
+  const calendarById = useMemo(() => {
+    const map = new Map<string, CalendarListEntry>();
+    for (const cal of calendars) {
+      map.set(cal.id, cal);
+    }
+    return map;
+  }, [calendars]);
+
+  const allAccountEmails = useMemo(() => {
+    const set = new Set<string>();
+    for (const acc of effectiveAccounts) {
+      if (acc.email) set.add(acc.email);
+    }
+    for (const cal of calendars) {
+      if (cal.accountEmail) set.add(cal.accountEmail);
+      const raw = (cal.rawCalendarId || '').trim().toLowerCase();
+      if (raw.includes('@') && !raw.includes('@group.') && !raw.includes('@resource.')) {
+        set.add(raw);
+      }
+    }
+    return Array.from(set);
+  }, [effectiveAccounts, calendars]);
+
+  const disconnectedCalendarAccounts = useMemo(
+    () =>
+      connectedAccounts.filter(
+        (acc) => acc.provider === 'google' && (acc.status === 'disconnected' || acc.status === 'permission_needed'),
+      ),
+    [connectedAccounts],
+  );
+
+  const resolveEventAccountVisual = (ev: Pick<EnrichedCalendarEvent, 'accountId' | 'accountEmail' | 'calendarId' | 'rawCalendarId' | 'accountColor'>) => {
+    const matchedCal = calendarById.get(ev.calendarId);
+    const ownerEmail = (ev.accountEmail || ev.accountId || parseNamespacedCalendarId(ev.calendarId).accountId || '').trim();
+    const originEmail = resolveCalendarOriginAccount({
+      rawCalendarId: ev.rawCalendarId || matchedCal?.rawCalendarId,
+      calendarId: ev.calendarId,
+      accountId: ev.accountId,
+      accountEmail: ev.accountEmail,
+    });
+    const norm = normalizeAccountId(originEmail);
     if (!norm) return null;
+    const isExternalOriginCal = Boolean(ownerEmail) && normalizeAccountId(ownerEmail) !== norm;
     const record = accountById.get(norm);
-    const fullEmail = record?.email || rawEmail;
-    const org = extractAccountOrganization(fullEmail);
-    const localPart = fullEmail.split('@')[0] || norm;
-    const shortLabel = org.kind === 'workspace' ? `${org.label} · ${localPart}` : localPart;
-    const color = ev.accountColor || record?.color || pickAccountColor(norm, connectedAccounts);
+    const fullEmail = record?.email || originEmail;
+    const shortLabel = formatUnifiedAccountPillLabel(fullEmail, allAccountEmails);
+    const subCalIsDistinct = isExternalOriginCal && Boolean(matchedCal?.color);
+    const color =
+      (subCalIsDistinct ? matchedCal?.color : undefined) ||
+      accountColorMap.get(norm) ||
+      matchedCal?.color ||
+      (!isExternalOriginCal ? ev.accountColor : undefined) ||
+      record?.color ||
+      pickAccountColor(norm, connectedAccounts);
     return { accountId: norm, email: fullEmail, shortLabel, color };
+  };
+
+  const isUntitledBusyEvent = (ev: Pick<EnrichedCalendarEvent, 'title'>): boolean => {
+    const t = (ev.title || '').trim().toLowerCase();
+    return !t || t === '(sem título)' || t === 'sem título';
+  };
+
+  const formatEventDisplayTitle = (
+    ev: Pick<EnrichedCalendarEvent, 'title'>,
+    accVisual: ReturnType<typeof resolveEventAccountVisual>,
+  ): string => {
+    if (isUntitledBusyEvent(ev)) {
+      return accVisual ? `Ocupado · ${accVisual.shortLabel}` : 'Ocupado';
+    }
+    return ev.title;
+  };
+
+  const resolveEventDisplayColor = (
+    ev: Pick<EnrichedCalendarEvent, 'color' | 'accountId' | 'accountEmail' | 'calendarId' | 'rawCalendarId' | 'accountColor'>,
+    accVisual: ReturnType<typeof resolveEventAccountVisual>,
+  ): string => {
+    if (colorByAccount && selectedAccountId === 'all' && accVisual?.color) {
+      return accVisual.color;
+    }
+    return ev.color || accVisual?.color || '#039BE5';
   };
 
   const groupedAccountCalendars = useMemo(() => {
@@ -855,12 +1034,22 @@ export default function CalendarApp({
   const handleCreateNewCalendar = async () => {
     const name = newCalendarName.trim();
     if (!name) return;
+    const ownerAccount =
+      (selectedAccountId !== 'all'
+        ? effectiveAccounts.find((a) => normalizeAccountId(a.id || a.email) === normalizeAccountId(selectedAccountId))
+        : effectiveAccounts[0]) || null;
+    const ownerNorm = ownerAccount ? normalizeAccountId(ownerAccount.id || ownerAccount.email) : '';
+    const rawId = `cal_${Date.now()}`;
     const newCal: CalendarListEntry = {
-      id: `cal_${Date.now()}`,
+      id: ownerNorm ? `${ownerNorm}::${rawId}` : rawId,
+      rawCalendarId: rawId,
       name,
       color: newCalendarColor,
       checked: true,
       accessRole: 'owner',
+      accountId: ownerNorm || undefined,
+      accountEmail: ownerAccount?.email,
+      accountColor: ownerAccount?.color || newCalendarColor,
     };
     const next = [...calendars, newCal];
     setCalendars(next);
@@ -1588,6 +1777,58 @@ export default function CalendarApp({
     return list;
   }, [currentDate, events, tasks, includeTasksInCalendar, visibleCalendarIds, searchQuery, dedupeCrossAccountEvents]);
 
+  const globalFreeSlots = useMemo(
+    () =>
+      findNextFreeSlotsAcrossAccounts(events, {
+        date: currentDate,
+        durationMinutes: freeSlotsDurationMins,
+        maxSlots: 6,
+        minStartMs: Date.now(),
+      }),
+    [events, currentDate, freeSlotsDurationMins],
+  );
+
+  const handleMoveEventToNextFreeSlot = async (ev: EnrichedCalendarEvent) => {
+    const startMs = new Date(ev.start).getTime();
+    const endMs = new Date(ev.end).getTime();
+    const durationMins = Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs
+      ? Math.max(15, Math.round((endMs - startMs) / 60_000))
+      : 60;
+    const slots = findNextFreeSlotsAcrossAccounts(events, {
+      date: new Date(ev.start),
+      durationMinutes: durationMins,
+      maxSlots: 3,
+      excludeEventId: getBaseEventId(ev.id),
+      minStartMs: Math.max(Date.now(), endMs),
+    });
+    const nextSlot = slots[0];
+    if (!nextSlot) {
+      showToast?.('Nenhum horário livre encontrado nos próximos 3 dias.');
+      return;
+    }
+    const baseId = getBaseEventId(ev.id);
+    const res = await bridge.updateCalendarEvent({
+      ...ev,
+      id: baseId,
+      start: nextSlot.startIso,
+      end: nextSlot.endIso,
+      isAllDay: false,
+    });
+    if (res.success) {
+      const targetKey = getBaseEventKey(ev);
+      const nextList = events.map((item) =>
+        getBaseEventKey(item) === targetKey
+          ? { ...item, start: nextSlot.startIso, end: nextSlot.endIso, isAllDay: false, ...(res.event || {}) }
+          : item,
+      );
+      await syncEventsEverywhere(nextList);
+      setSelectedEvent((prev) =>
+        prev ? { ...prev, start: nextSlot.startIso, end: nextSlot.endIso, isAllDay: false } : null,
+      );
+      showToast?.(`Movido para ${nextSlot.label}.`);
+    }
+  };
+
   const crossAccountConflictInfo = useMemo(() => {
     const mergedMap = new Map<string, EnrichedCalendarEvent[]>();
     const targetDays =
@@ -1598,10 +1839,11 @@ export default function CalendarApp({
           : activeColumns;
 
     for (const dayDate of targetDays) {
-      const dayEvents = filterCalendarEvents(
+      const matched = filterCalendarEvents(
         expandEventsForDay(events, dayDate, tasks, includeTasksInCalendar),
         { visibleCalendarIds, searchQuery },
       );
+      const dayEvents = dedupeCrossAccountEvents ? deduplicateUnifiedCalendarEvents(matched) : matched;
       const dayMap = detectCrossAccountConflicts(dayEvents);
       for (const [k, list] of dayMap.entries()) {
         if (!mergedMap.has(k)) {
@@ -1615,10 +1857,11 @@ export default function CalendarApp({
       const firstKey = mergedMap.keys().next().value;
       if (firstKey) {
         for (const dayDate of targetDays) {
-          const dayEvents = filterCalendarEvents(
+          const matched = filterCalendarEvents(
             expandEventsForDay(events, dayDate, tasks, includeTasksInCalendar),
             { visibleCalendarIds, searchQuery },
           );
+          const dayEvents = dedupeCrossAccountEvents ? deduplicateUnifiedCalendarEvents(matched) : matched;
           const match = dayEvents.find((ev) => getCalendarEventKey(ev) === firstKey);
           if (match) {
             firstConflictingEvent = match;
@@ -1633,7 +1876,7 @@ export default function CalendarApp({
       firstConflictingEvent,
       totalConflictingEvents: mergedMap.size,
     };
-  }, [viewMode, monthGridDays, scheduleDays, activeColumns, events, tasks, includeTasksInCalendar, visibleCalendarIds, searchQuery]);
+  }, [viewMode, monthGridDays, scheduleDays, activeColumns, events, tasks, includeTasksInCalendar, visibleCalendarIds, searchQuery, dedupeCrossAccountEvents]);
 
   // Theme tokens
   const bgMain = isDarkMode ? 'bg-[#14161A]/95 text-[#E8EAED]' : 'bg-white/95 text-[#202124]';
@@ -1872,7 +2115,11 @@ export default function CalendarApp({
           )}
 
           <div className="space-y-2">
-            {groupedAccountCalendars.map((group) => (
+            {groupedAccountCalendars.map((group) => {
+              const isCollapsed = Boolean(collapsedCalGroups[group.groupKey]);
+              const checkedCount = group.items.filter((c) => c.checked).length;
+              const isAccountGroup = group.groupKey !== '__system_shared__' && group.groupKey !== 'local';
+              return (
               <div
                 key={group.groupKey}
                 className={`rounded-2xl border p-2 space-y-1 ${
@@ -1880,27 +2127,48 @@ export default function CalendarApp({
                 }`}
               >
                 {groupedAccountCalendars.length > 1 && (
-                  <div className="flex items-center justify-between gap-1.5 px-1.5 pb-1">
-                    <div className={`flex items-center gap-1.5 min-w-0 text-[11px] font-semibold ${textMuted}`}>
+                  <div className="group/hdr flex items-center justify-between gap-1 px-1 pb-0.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setCollapsedCalGroups((prev) => ({
+                          ...prev,
+                          [group.groupKey]: !prev[group.groupKey],
+                        }))
+                      }
+                      className={`flex items-center gap-1.5 min-w-0 flex-1 text-left text-[11px] font-semibold cursor-pointer ${textMuted} hover:opacity-100`}
+                    >
+                      {isCollapsed ? (
+                        <ChevronRight size={12} className="shrink-0 opacity-70" />
+                      ) : (
+                        <ChevronDown size={12} className="shrink-0 opacity-70" />
+                      )}
                       <span
                         className="w-2 h-2 rounded-full shrink-0"
                         style={{ backgroundColor: group.color }}
                         aria-hidden="true"
                       />
-                      <span className="truncate">{group.label}</span>
-                    </div>
+                      <span className="truncate">
+                        {isAccountGroup
+                          ? formatUnifiedAccountPillLabel(group.label, allAccountEmails)
+                          : group.label}
+                      </span>
+                      <span className="text-[10px] opacity-65 tabular-nums shrink-0">
+                        {checkedCount}/{group.items.length}
+                      </span>
+                    </button>
                     {group.items.length > 1 && (
                       <button
                         type="button"
                         onClick={() => void toggleAccountCalendars(group.items)}
-                        className={`text-[10px] font-medium px-1.5 py-0.5 rounded-full shrink-0 cursor-pointer ${hoverItem} ${textMuted}`}
+                        className={`text-[10px] font-medium px-1.5 py-0.5 rounded-full shrink-0 opacity-70 sm:opacity-0 sm:group-hover/hdr:opacity-100 focus:opacity-100 transition-opacity cursor-pointer ${hoverItem} ${textMuted}`}
                       >
                         {group.items.every((c) => c.checked) ? 'Ocultar' : 'Mostrar'}
                       </button>
                     )}
                   </div>
                 )}
-                {group.items.map((cal) => {
+                {!isCollapsed && group.items.map((cal) => {
                   const canDelete =
                     cal.accessRole === 'owner' &&
                     !['primary', 'tasks'].includes(cal.id) &&
@@ -1951,7 +2219,8 @@ export default function CalendarApp({
                   );
                 })}
               </div>
-            ))}
+            );
+            })}
           </div>
         </div>
       </div>
@@ -2310,6 +2579,19 @@ export default function CalendarApp({
                   <label className={`flex items-center justify-between gap-2 px-2 py-1.5 rounded-full cursor-pointer text-xs ${hoverItem}`}>
                     <span className="flex items-center gap-2 font-medium">
                       <Layers size={14} className={textMuted} />
+                      <span>Colorir eventos por conta</span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      data-testid="calendar-color-by-account-toggle"
+                      checked={colorByAccount}
+                      onChange={(e) => setColorByAccount(e.target.checked)}
+                      className="rounded accent-[#1A73E8]"
+                    />
+                  </label>
+                  <label className={`flex items-center justify-between gap-2 px-2 py-1.5 rounded-full cursor-pointer text-xs ${hoverItem}`}>
+                    <span className="flex items-center gap-2 font-medium">
+                      <Layers size={14} className={textMuted} />
                       <span>Agrupar eventos duplicados</span>
                     </span>
                     <input
@@ -2393,6 +2675,226 @@ export default function CalendarApp({
           </button>
         </div>
       </header>
+
+      {/* DISCONNECTED ACCOUNT BANNER */}
+      {disconnectedCalendarAccounts.length > 0 && (
+        <div
+          className={`px-3 sm:px-5 py-2 border-b ${borderSubtle} flex flex-wrap items-center justify-between gap-2 text-xs shrink-0 ${
+            isDarkMode ? 'bg-amber-500/10 text-amber-100' : 'bg-amber-50 text-amber-900'
+          }`}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle size={14} className="text-amber-500 shrink-0" />
+            <span className="truncate">
+              Conta desconectada: {disconnectedCalendarAccounts.map((a) => a.email).join(', ')}
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {disconnectedCalendarAccounts.map((acc) => (
+              <button
+                key={acc.id}
+                type="button"
+                disabled={isAddingAccount}
+                onClick={() => handleAddGoogleAccount(acc.email)}
+                className="px-3 py-1 rounded-full bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+              >
+                Reconectar {formatUnifiedAccountPillLabel(acc.email, allAccountEmails)}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* UNIFIED MULTI-ACCOUNT CONTROL SUB-BAR */}
+      {effectiveAccounts.length > 0 && (
+        <div
+          className={`px-3 sm:px-5 py-1.5 border-b ${borderSubtle} flex flex-wrap items-center justify-between gap-2 shrink-0 relative z-30 ${
+            isDarkMode ? 'bg-[#171A21]/90' : 'bg-[#F8FAFD]/90'
+          }`}
+        >
+          <div className="flex flex-wrap items-center gap-1.5 min-w-0" data-testid="calendar-account-pills">
+            {effectiveAccounts.length > 1 && (
+              <button
+                type="button"
+                onClick={() => setSelectedAccountId('all')}
+                className={`inline-flex items-center gap-1 px-2.5 h-7 rounded-full text-[11px] font-medium border transition-colors cursor-pointer ${
+                  selectedAccountId === 'all'
+                    ? isDarkMode
+                      ? 'bg-[#8ab4f8]/20 border-[#8ab4f8]/50 text-[#8ab4f8]'
+                      : 'bg-[#e8f0fe] border-[#1a73e8]/40 text-[#1967d2]'
+                    : isDarkMode
+                      ? 'border-white/10 text-white/75 hover:bg-white/[0.06]'
+                      : 'border-black/10 text-gray-700 hover:bg-black/[0.04]'
+                }`}
+              >
+                Todas ({effectiveAccounts.length})
+              </button>
+            )}
+            {effectiveAccounts.map((acc) => {
+              const normAcc = normalizeAccountId(acc.id || acc.email);
+              const color =
+                accountColorMap.get(normAcc) || acc.color || pickAccountColor(normAcc, connectedAccounts);
+              const isSel = selectedAccountId === normAcc;
+              return (
+                <button
+                  key={acc.id}
+                  type="button"
+                  onClick={() => setSelectedAccountId(isSel ? 'all' : normAcc)}
+                  title={acc.email}
+                  style={
+                    isSel
+                      ? { backgroundColor: `${color}22`, borderColor: color, color: isDarkMode ? '#ffffff' : color }
+                      : undefined
+                  }
+                  className={`inline-flex items-center gap-1.5 px-2.5 h-7 rounded-full text-[11px] font-medium border transition-colors cursor-pointer ${
+                    isSel
+                      ? ''
+                      : isDarkMode
+                        ? 'border-white/10 text-white/80 hover:bg-white/[0.06]'
+                        : 'border-black/10 text-gray-700 hover:bg-black/[0.04]'
+                  }`}
+                >
+                  <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: color }} />
+                  <span className="truncate max-w-[160px]">
+                    {formatUnifiedAccountPillLabel(acc.email, allAccountEmails)}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0 ml-auto">
+            {crossAccountConflictInfo.totalConflictingEvents > 0 && (
+              <button
+                type="button"
+                data-testid="calendar-conflict-summary-pill"
+                onClick={() => {
+                  const first = crossAccountConflictInfo.firstConflictingEvent;
+                  if (first) {
+                    setCurrentDate(new Date(first.start));
+                    setMiniCalMonth(new Date(first.start));
+                    setSelectedEvent(first);
+                  }
+                }}
+                className={`inline-flex items-center gap-1 px-2.5 h-7 rounded-full text-[11px] font-semibold border cursor-pointer transition-colors ${
+                  isDarkMode
+                    ? 'bg-amber-500/15 border-amber-500/40 text-amber-300 hover:bg-amber-500/25'
+                    : 'bg-amber-50 border-amber-300 text-amber-800 hover:bg-amber-100'
+                }`}
+              >
+                <AlertTriangle size={12} />
+                <span>
+                  {crossAccountConflictInfo.totalConflictingEvents}{' '}
+                  {crossAccountConflictInfo.totalConflictingEvents === 1 ? 'conflito' : 'conflitos'}
+                </span>
+              </button>
+            )}
+
+            <div ref={freeSlotsPopoverRef} className="relative">
+              <button
+                type="button"
+                data-testid="calendar-free-slots-trigger"
+                onClick={() => setShowFreeSlotsPopover((v) => !v)}
+                className={`inline-flex items-center gap-1.5 px-2.5 h-7 rounded-full text-[11px] font-medium border cursor-pointer transition-colors ${
+                  showFreeSlotsPopover
+                    ? isDarkMode
+                      ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
+                      : 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                    : isDarkMode
+                      ? 'border-white/15 bg-white/[0.04] text-white/85 hover:bg-white/[0.08]'
+                      : 'border-black/10 bg-white text-[#202124] hover:bg-black/[0.03]'
+                }`}
+              >
+                <Clock size={12} className="text-emerald-500 shrink-0" />
+                <span>Horários livres</span>
+              </button>
+
+              {showFreeSlotsPopover && (
+                <div
+                  data-testid="calendar-free-slots-popover"
+                  className={`absolute right-0 top-full mt-1.5 w-72 sm:w-80 rounded-2xl border ${cardSurface} shadow-2xl z-50 p-3 space-y-2.5`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold">Livres em todas as contas</span>
+                    <button
+                      type="button"
+                      aria-label="Fechar horários livres"
+                      onClick={() => setShowFreeSlotsPopover(false)}
+                      className={`w-6 h-6 rounded-full flex items-center justify-center ${hoverItem}`}
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+
+                  <div className="flex items-center gap-1">
+                    {[30, 45, 60, 90].map((mins) => (
+                      <button
+                        key={mins}
+                        type="button"
+                        onClick={() => setFreeSlotsDurationMins(mins)}
+                        className={`px-2.5 py-1 rounded-full text-[11px] font-medium cursor-pointer transition-colors ${
+                          freeSlotsDurationMins === mins
+                            ? 'bg-[#1A73E8] text-white'
+                            : `border ${borderSubtle} ${hoverItem}`
+                        }`}
+                      >
+                        {mins}m
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="space-y-1 max-h-56 overflow-y-auto custom-scrollbar">
+                    {globalFreeSlots.length === 0 ? (
+                      <p className={`text-xs py-3 text-center ${textMuted}`}>
+                        Sem horários livres encontrados nos próximos dias.
+                      </p>
+                    ) : (
+                      globalFreeSlots.map((slot) => (
+                        <button
+                          key={`${slot.dateStr}_${slot.startTime}`}
+                          type="button"
+                          onClick={() => {
+                            openCreateModal('event', new Date(slot.startIso));
+                            setEvDate(slot.dateStr);
+                            setEvEndDate(slot.dateStr);
+                            setEvStartTime(slot.startTime);
+                            setEvEndTime(slot.endTime);
+                            setShowFreeSlotsPopover(false);
+                          }}
+                          className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl border ${borderSubtle} ${hoverItem} text-left text-xs cursor-pointer`}
+                        >
+                          <span className="font-medium tabular-nums">{slot.label}</span>
+                          <span className="text-[11px] font-semibold text-[#1A73E8] shrink-0">Agendar</span>
+                        </button>
+                      ))
+                    )}
+                  </div>
+
+                  {globalFreeSlots.length > 0 && (
+                    <button
+                      type="button"
+                      data-testid="calendar-copy-free-slots-btn"
+                      onClick={async () => {
+                        const summary = formatFreeSlotsSummaryText(globalFreeSlots);
+                        try {
+                          await navigator.clipboard.writeText(summary);
+                          showToast?.('Horários livres copiados para colar no Chat ou E-mail.');
+                        } catch {
+                          showToast?.('Não foi possível copiar automaticamente.');
+                        }
+                      }}
+                      className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-full bg-[#1A73E8] hover:bg-[#1557B0] text-white text-xs font-semibold cursor-pointer transition-colors"
+                    >
+                      <Copy size={13} />
+                      <span>Copiar horários</span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* BODY: LEFT SIDEBAR + MAIN VIEWPORT */}
       <div className="flex-1 flex overflow-hidden relative">
@@ -2506,7 +3008,10 @@ export default function CalendarApp({
                           {/* All-day chips */}
                           {allDayEvents.length > 0 && (
                             <div className="w-full mt-1.5 space-y-1">
-                              {allDayEvents.slice(0, 2).map((ade) => (
+                              {allDayEvents.slice(0, 2).map((ade) => {
+                                const adeVisual = resolveEventAccountVisual(ade);
+                                const adeColor = resolveEventDisplayColor(ade, adeVisual);
+                                return (
                                 <button
                                   key={getCalendarEventKey(ade)}
                                   onClick={(e) => {
@@ -2514,12 +3019,13 @@ export default function CalendarApp({
                                     setSelectedEvent(ade);
                                   }}
                                   className="w-full text-left px-2 min-h-[24px] py-0.5 rounded-lg text-[11px] font-medium text-white truncate shadow-sm"
-                                  style={{ backgroundColor: ade.color || '#039BE5' }}
+                                  style={{ backgroundColor: adeColor }}
                                 >
                                   {ade.entryType === 'outOfOffice' && '✈ '}
-                                  {ade.title}
+                                  {formatEventDisplayTitle(ade, adeVisual)}
                                 </button>
-                              ))}
+                                );
+                              })}
                             </div>
                           )}
                         </div>
@@ -2641,13 +3147,15 @@ export default function CalendarApp({
                               }}
                               className={`group/card absolute z-10 rounded-lg px-2 py-1 text-white shadow-md cursor-pointer overflow-hidden hover:brightness-110 transition-all border ${
                                 hasCrossConflict ? 'border-amber-300 ring-2 ring-amber-400/80' : 'border-white/20'
-                              } ${isBeingResized ? 'ring-2 ring-white z-30' : ''}`}
+                              } ${isBeingResized ? 'ring-2 ring-white z-30' : ''} ${
+                                isUntitledBusyEvent(ev) ? 'opacity-85' : ''
+                              }`}
                               style={{
                                 top: `${topPx}px`,
                                 height: `${heightPx}px`,
                                 left: `calc(${leftPct}% + 2px)`,
                                 width: `calc(${widthPct}% - 4px)`,
-                                backgroundColor: ev.color || accVisual?.color || '#039BE5',
+                                backgroundColor: resolveEventDisplayColor(ev, accVisual),
                                 borderLeftWidth: accVisual ? '4px' : undefined,
                                 borderLeftColor: accVisual ? accVisual.color : undefined,
                               }}
@@ -2658,15 +3166,15 @@ export default function CalendarApp({
                                 )}
                                 {ev.entryType === 'focusTime' && <Headphones size={11} className="shrink-0" />}
                                 {ev.entryType === 'outOfOffice' && <Plane size={11} className="shrink-0" />}
-                                <span className="truncate">{ev.title}</span>
+                                <span className="truncate">{formatEventDisplayTitle(ev, accVisual)}</span>
                               </div>
                               {heightPx >= 36 && (
                                 <div className="flex items-center gap-1.5 text-[10px] opacity-95 truncate mt-0.5">
                                   <span className="tabular-nums shrink-0">
                                     {isBeingResized ? `${timeStr} - ${endTimeStr}` : timeStr}
                                   </span>
-                                  {accVisual && (
-                                    <span className="px-1 py-0 rounded bg-black/25 text-white/95 font-medium truncate">
+                                  {accVisual && ev.totalCols === 1 && heightPx >= 42 && !formatEventDisplayTitle(ev, accVisual).includes(accVisual.shortLabel) && (
+                                    <span className="px-1.5 py-0 rounded bg-black/25 text-white/95 font-medium truncate">
                                       {accVisual.shortLabel}
                                     </span>
                                   )}
@@ -2774,14 +3282,14 @@ export default function CalendarApp({
                                 conflicts.length > 0 ? 'ring-1 ring-amber-300' : ''
                               }`}
                               style={{
-                                backgroundColor: ev.color || accVisual?.color || '#039BE5',
+                                backgroundColor: resolveEventDisplayColor(ev, accVisual),
                                 borderLeftWidth: accVisual ? '3px' : undefined,
                                 borderLeftColor: accVisual?.color,
                               }}
                             >
                               {conflicts.length > 0 && <AlertTriangle size={10} className="shrink-0 text-amber-200" />}
-                              <span className="truncate">{ev.title}</span>
-                              {accVisual && (
+                              <span className="truncate">{formatEventDisplayTitle(ev, accVisual)}</span>
+                              {accVisual && !formatEventDisplayTitle(ev, accVisual).includes(accVisual.shortLabel) && (
                                 <span className="ml-auto text-[9px] opacity-85 shrink-0 hidden sm:inline">
                                   {accVisual.shortLabel}
                                 </span>
@@ -2914,12 +3422,12 @@ export default function CalendarApp({
                                 <div className="flex items-center gap-2.5 min-w-0 flex-1">
                                   <span
                                     className="w-3 h-3 rounded-full shrink-0"
-                                    style={{ backgroundColor: ev.color || accVisual?.color || '#039BE5' }}
+                                    style={{ backgroundColor: resolveEventDisplayColor(ev, accVisual) }}
                                   />
                                   <span className={`text-xs font-mono shrink-0 ${textMuted}`}>
                                     {timeLabel}
                                   </span>
-                                  <span className="text-sm font-medium truncate">{ev.title}</span>
+                                  <span className="text-sm font-medium truncate">{formatEventDisplayTitle(ev, accVisual)}</span>
                                   {accVisual && (
                                     <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold border shrink-0 ${borderSubtle}`}>
                                       <span className="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: accVisual.color }} />
@@ -2998,7 +3506,12 @@ export default function CalendarApp({
                 {/* Top Color Header */}
                 <div
                   className="px-5 py-4 text-white flex items-start justify-between gap-3 shrink-0"
-                  style={{ backgroundColor: selectedEvent.color || '#039BE5' }}
+                  style={{
+                    backgroundColor: resolveEventDisplayColor(
+                      selectedEvent,
+                      resolveEventAccountVisual(selectedEvent),
+                    ),
+                  }}
                 >
                   <div className="min-w-0">
                     <span className="inline-block px-2 py-0.5 rounded-full bg-black/20 text-[11px] font-semibold mb-1">
@@ -3030,6 +3543,12 @@ export default function CalendarApp({
                     {selectedEvent.alsoInAccounts && selectedEvent.alsoInAccounts.length > 0 && (
                       <p className="text-[11px] opacity-90 mt-0.5">
                         Também em: {selectedEvent.alsoInAccounts.join(', ')}
+                      </p>
+                    )}
+                    {selectedEvent.mirroredInAccounts && selectedEvent.mirroredInAccounts.length > 0 && (
+                      <p className="text-[11px] opacity-90 mt-0.5 inline-flex items-center gap-1" data-testid="event-mirrored-badge">
+                        <Lock size={11} className="shrink-0" />
+                        <span>Bloqueado em: {selectedEvent.mirroredInAccounts.join(', ')}</span>
                       </p>
                     )}
                   </div>
@@ -3074,6 +3593,49 @@ export default function CalendarApp({
 
                 {/* Details Body */}
                 <div className="p-5 space-y-4 text-xs overflow-y-auto custom-scrollbar">
+                  {(() => {
+                    const detailConflicts =
+                      crossAccountConflictInfo.conflictsByKey.get(getCalendarEventKey(selectedEvent)) || [];
+                    if (detailConflicts.length === 0 || selectedEvent.entryType === 'task') return null;
+                    return (
+                      <div
+                        data-testid="event-detail-conflict-box"
+                        className={`p-3 rounded-2xl border space-y-2 ${
+                          isDarkMode
+                            ? 'border-amber-500/40 bg-amber-500/10 text-amber-100'
+                            : 'border-amber-300 bg-amber-50 text-amber-950'
+                        }`}
+                      >
+                        <div className="flex items-start gap-2">
+                          <AlertTriangle size={14} className="text-amber-500 shrink-0 mt-0.5" />
+                          <div className="min-w-0">
+                            <div className="font-semibold">Conflito entre contas</div>
+                            <div className="text-[11px] opacity-85 truncate">
+                              {detailConflicts.map((c) => `${c.title} (${c.accountEmail || 'outra conta'})`).join(', ')}
+                            </div>
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            data-testid="event-resolve-conflict-next-free-btn"
+                            onClick={() => void handleMoveEventToNextFreeSlot(selectedEvent)}
+                            className="px-3 py-1.5 rounded-full bg-[#1A73E8] hover:bg-[#1557B0] text-white text-[11px] font-semibold cursor-pointer"
+                          >
+                            Mover para próximo horário livre
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setSelectedEvent(detailConflicts[0])}
+                            className={`px-3 py-1.5 rounded-full border ${borderSubtle} ${hoverItem} text-[11px] font-medium cursor-pointer`}
+                          >
+                            Ver conflito
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })()}
+
                   {/* Metadata Badges (Recurrence, Notification, Busy/Free) */}
                   {(selectedEvent.recurrenceRule && selectedEvent.recurrenceRule !== 'none') ||
                   selectedEvent.notificationMinutes ||
@@ -3495,56 +4057,134 @@ export default function CalendarApp({
                         autoFocus
                       />
 
+                      {entryType !== 'task' && calendars.length > 1 && (
+                        <div className="flex flex-wrap items-center gap-1.5" data-testid="modal-account-picker-pills">
+                          <span className={`text-[11px] font-medium ${textMuted}`}>Conta destino:</span>
+                          {calendars
+                            .filter((c) => c.id !== 'tasks' && !isSystemSharedCalendarId(c.rawCalendarId || c.id))
+                            .filter((c) => c.rawCalendarId === 'primary' || c.id === 'primary' || c.id === evCalendarId)
+                            .slice(0, 5)
+                            .map((cal) => {
+                              const accVis = resolveEventAccountVisual({
+                                accountId: cal.accountId,
+                                accountEmail: cal.accountEmail,
+                                calendarId: cal.id,
+                                accountColor: cal.accountColor || cal.color,
+                              });
+                              const chipColor = accVis?.color || cal.color || '#1A73E8';
+                              const active = evCalendarId === cal.id;
+                              return (
+                                <button
+                                  key={cal.id}
+                                  type="button"
+                                  onClick={() => {
+                                    setEvCalendarId(cal.id);
+                                    if (colorByAccount) setEvColor(chipColor);
+                                  }}
+                                  style={
+                                    active
+                                      ? { backgroundColor: `${chipColor}22`, borderColor: chipColor, color: isDarkMode ? '#fff' : chipColor }
+                                      : undefined
+                                  }
+                                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium border cursor-pointer transition-colors ${
+                                    active
+                                      ? ''
+                                      : `${borderSubtle} ${hoverItem} ${textMuted}`
+                                  }`}
+                                >
+                                  <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: chipColor }} />
+                                  <span className="truncate max-w-[130px]">
+                                    {cal.accountEmail
+                                      ? formatUnifiedAccountPillLabel(cal.accountEmail, allAccountEmails)
+                                      : cal.name}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                        </div>
+                      )}
+
                       {/* Date & Time Row (with Multi-day End Date) */}
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                         <div>
                           <label className={`block text-[11px] mb-1 ${textMuted}`}>Data de início</label>
-                          <input
-                            data-testid="event-date-input"
-                            type="date"
+                          <CustomDatePickerField
+                            testId="event-date-input"
+                            ariaLabel="Data de início"
                             value={evDate}
-                            onChange={(e) => {
-                              const nextStart = e.target.value;
+                            isDarkMode={isDarkMode}
+                            onChange={(nextStart) => {
                               setEvDate(nextStart);
                               if (!evEndDate || evEndDate < nextStart) setEvEndDate(nextStart);
                             }}
-                            className={`w-full px-3 py-2 rounded-xl border ${borderSubtle} bg-transparent outline-none`}
                           />
                         </div>
                         <div>
                           <label className={`block text-[11px] mb-1 ${textMuted}`}>Data de término</label>
-                          <input
-                            data-testid="event-end-date-input"
-                            type="date"
+                          <CustomDatePickerField
+                            testId="event-end-date-input"
+                            ariaLabel="Data de término"
                             min={evDate || undefined}
                             value={evEndDate || evDate}
-                            onChange={(e) => setEvEndDate(e.target.value)}
-                            className={`w-full px-3 py-2 rounded-xl border ${borderSubtle} bg-transparent outline-none`}
+                            isDarkMode={isDarkMode}
+                            alignRight
+                            onChange={setEvEndDate}
                           />
                         </div>
                         {!evIsAllDay && (
                           <>
                             <div>
                               <label className={`block text-[11px] mb-1 ${textMuted}`}>Hora de início</label>
-                              <input
-                                data-testid="event-start-time-input"
-                                type="time"
+                              <CustomTimePickerField
+                                testId="event-start-time-input"
+                                ariaLabel="Hora de início"
                                 value={evStartTime}
-                                onChange={(e) => setEvStartTime(e.target.value)}
-                                className={`w-full px-3 py-2 rounded-xl border ${borderSubtle} bg-transparent outline-none`}
+                                isDarkMode={isDarkMode}
+                                onChange={setEvStartTime}
                               />
                             </div>
                             <div>
                               <label className={`block text-[11px] mb-1 ${textMuted}`}>Hora de término</label>
-                              <input
-                                data-testid="event-end-time-input"
-                                type="time"
+                              <CustomTimePickerField
+                                testId="event-end-time-input"
+                                ariaLabel="Hora de término"
                                 value={evEndTime}
-                                onChange={(e) => setEvEndTime(e.target.value)}
-                                className={`w-full px-3 py-2 rounded-xl border ${borderSubtle} bg-transparent outline-none`}
+                                isDarkMode={isDarkMode}
+                                onChange={setEvEndTime}
                               />
                             </div>
                           </>
+                        )}
+                        {!evIsAllDay && (
+                          <div className="sm:col-span-2 flex flex-wrap items-center gap-1.5">
+                            <span className={`text-[11px] ${textMuted}`}>Duração rápida:</span>
+                            {[
+                              { label: '30m', mins: 30 },
+                              { label: '1h', mins: 60 },
+                              { label: '1h30', mins: 90 },
+                              { label: '2h', mins: 120 },
+                            ].map((opt) => (
+                              <button
+                                key={opt.mins}
+                                type="button"
+                                onClick={() => {
+                                  const [sh, sm] = evStartTime.split(':').map(Number);
+                                  const baseMins = (Number.isFinite(sh) ? sh : 9) * 60 + (Number.isFinite(sm) ? sm : 0);
+                                  const endTotal = Math.min(23 * 60 + 55, baseMins + opt.mins);
+                                  const eh = Math.floor(endTotal / 60);
+                                  const em = endTotal % 60;
+                                  setEvEndTime(`${String(eh).padStart(2, '0')}:${String(em).padStart(2, '0')}`);
+                                }}
+                                className={`px-2.5 py-0.5 rounded-full text-[11px] font-medium border cursor-pointer transition-colors ${
+                                  modalDurationMins === opt.mins
+                                    ? 'bg-[#1A73E8] border-[#1A73E8] text-white'
+                                    : `${borderSubtle} ${hoverItem}`
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            ))}
+                          </div>
                         )}
                       </div>
 
@@ -3661,13 +4301,16 @@ export default function CalendarApp({
                         {evRecurrence !== 'none' && (
                           <div className="flex items-center gap-1.5">
                             <span className={`text-[11px] ${textMuted}`}>Até</span>
-                            <input
-                              data-testid="event-recurrence-until-input"
-                              type="date"
+                            <CustomDatePickerField
+                              testId="event-recurrence-until-input"
+                              ariaLabel="Repetir até"
                               min={evDate || undefined}
                               value={evRecurrenceUntil}
-                              onChange={(e) => setEvRecurrenceUntil(e.target.value)}
-                              className={`px-2.5 py-1.5 rounded-xl border ${borderSubtle} bg-transparent outline-none text-xs`}
+                              onChange={setEvRecurrenceUntil}
+                              isDarkMode={isDarkMode}
+                              compact
+                              clearable
+                              placeholder="Sem limite"
                             />
                           </div>
                         )}

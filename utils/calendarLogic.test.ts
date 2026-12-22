@@ -4,10 +4,12 @@ import {
   EnrichedCalendarEvent,
   deduplicateCrossAccountCalendars,
   deduplicateUnifiedCalendarEvents,
+  detectCrossAccountConflicts,
   expandEventsForDay,
   arrangeEventsForDay,
   filterCalendarEvents,
   findConflictingEvents,
+  formatFreeSlotsSummaryText,
   suggestAvailableSlots,
   exportEventsToICS,
   parseICSContent,
@@ -686,6 +688,128 @@ test('deduplicateUnifiedCalendarEvents collapses cross-invited iCalUID events an
   assert.ok(synced);
   assert.equal(synced.meetLink, 'https://meet.google.com/abc-defg-hij');
   assert.deepEqual(synced.alsoInAccounts, ['site@diaestudio.com']);
+});
+
+test('deduplicateUnifiedCalendarEvents collapses mirrored busy holds into mirroredInAccounts', () => {
+  const start = new Date(2026, 11, 14, 14, 0).toISOString();
+  const end = new Date(2026, 11, 14, 15, 0).toISOString();
+  const events: EnrichedCalendarEvent[] = [
+    {
+      id: 'ev_real_gobots',
+      title: 'Planning Sprint 12',
+      start,
+      end,
+      calendarId: 'chris@gobots.com.br::primary',
+      accountId: 'chris@gobots.com.br',
+      accountEmail: 'chris@gobots.com.br',
+      meetLink: 'https://meet.google.com/pln-sp12-ok',
+    },
+    {
+      id: 'ev_hold_dia',
+      title: 'Ocupado (Compromisso em outra conta)',
+      start,
+      end,
+      calendarId: 'site@diaestudio.com::primary',
+      accountId: 'site@diaestudio.com',
+      accountEmail: 'site@diaestudio.com',
+      mirroredFromEventId: 'ev_real_gobots',
+      busyStatus: 'busy',
+    },
+    {
+      id: 'ev_hold_personal_by_title',
+      title: 'Ocupado (Compromisso em outra conta)',
+      start,
+      end,
+      calendarId: 'chris@gmail.com::primary',
+      accountId: 'chris@gmail.com',
+      accountEmail: 'chris@gmail.com',
+      busyStatus: 'busy',
+    },
+  ];
+
+  const unified = deduplicateUnifiedCalendarEvents(events);
+  assert.equal(unified.length, 1);
+  assert.equal(unified[0].id, 'ev_real_gobots');
+  assert.deepEqual(
+    [...(unified[0].mirroredInAccounts || [])].sort(),
+    ['chris@gmail.com', 'site@diaestudio.com'],
+  );
+  assert.equal(unified[0].alsoInAccounts, undefined);
+});
+
+test('deduplicateUnifiedCalendarEvents merges identical cross-account titles without iCalUID and formats free slots', () => {
+  const start = new Date(2026, 11, 15, 11, 0).toISOString();
+  const end = new Date(2026, 11, 15, 12, 0).toISOString();
+  const input: EnrichedCalendarEvent[] = [
+    {
+      id: 'ev_a',
+      title: '1:1 Produto',
+      start,
+      end,
+      calendarId: 'chris@gobots.com.br::primary',
+      accountId: 'chris@gobots.com.br',
+      accountEmail: 'chris@gobots.com.br',
+    },
+    {
+      id: 'ev_b',
+      title: '1:1 Produto',
+      start,
+      end,
+      calendarId: 'site@diaestudio.com::primary',
+      accountId: 'site@diaestudio.com',
+      accountEmail: 'site@diaestudio.com',
+      description: 'Pauta detalhada',
+    },
+  ];
+  const unified = deduplicateUnifiedCalendarEvents(input);
+
+  assert.equal(unified.length, 1);
+  assert.equal(unified[0].description, 'Pauta detalhada');
+  assert.deepEqual(unified[0].alsoInAccounts, ['chris@gobots.com.br']);
+
+  const emptySummary = formatFreeSlotsSummaryText([]);
+  assert.match(emptySummary, /Não há horários livres/);
+
+  const filledSummary = formatFreeSlotsSummaryText([
+    {
+      dateStr: '2026-12-15',
+      startTime: '14:00',
+      endTime: '15:00',
+      startIso: start,
+      endIso: end,
+      label: 'Hoje 14:00 - 15:00',
+    },
+  ]);
+  assert.match(filledSummary, /• Hoje 14:00 - 15:00/);
+});
+
+test('detectCrossAccountConflicts flags overlap between personal event and subscribed corporate sub-calendar', () => {
+  const start = new Date(2026, 11, 19, 12, 0).toISOString();
+  const end = new Date(2026, 11, 19, 13, 0).toISOString();
+  const conflicts = detectCrossAccountConflicts([
+    {
+      id: 'ev_lunch',
+      title: 'Almoço',
+      start,
+      end,
+      calendarId: 'chrisllan.santos@gmail.com::primary',
+      rawCalendarId: 'primary',
+      accountId: 'chrisllan.santos@gmail.com',
+      accountEmail: 'chrisllan.santos@gmail.com',
+    },
+    {
+      id: 'ev_gobots_sub',
+      title: 'Ocupado',
+      start,
+      end,
+      calendarId: 'chrisllan.santos@gmail.com::chris@gobots.com.br',
+      rawCalendarId: 'chris@gobots.com.br',
+      accountId: 'chrisllan.santos@gmail.com',
+      accountEmail: 'chrisllan.santos@gmail.com',
+    },
+  ]);
+
+  assert.equal(conflicts.size, 2);
 });
 
 

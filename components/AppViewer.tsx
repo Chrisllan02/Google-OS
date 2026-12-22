@@ -120,6 +120,7 @@ export default function AppViewer({
           <ChatApp
             onClose={onClose}
             data={data}
+            onOpenApp={onOpenApp}
             onUpdateChatSpaces={onUpdateChatSpaces}
             onRefreshDashboard={onRefreshDashboard}
             showToast={showToast}

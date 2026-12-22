@@ -23,8 +23,8 @@ import {
   isScopeOrPermission401Error,
 } from './googleWorkspaceApi';
 
-test('WORKSPACE_SCOPES includes all 23 approved Google Workspace scopes', () => {
-  assert.equal(WORKSPACE_SCOPES.length, 23);
+test('WORKSPACE_SCOPES includes all 27 approved Google Workspace scopes', () => {
+  assert.equal(WORKSPACE_SCOPES.length, 27);
   assert.ok(WORKSPACE_SCOPES.includes('https://www.googleapis.com/auth/gmail.modify'));
   assert.ok(WORKSPACE_SCOPES.includes('https://www.googleapis.com/auth/gmail.settings.basic'));
   assert.ok(WORKSPACE_SCOPES.includes('https://www.googleapis.com/auth/drive'));
@@ -43,9 +43,13 @@ test('WORKSPACE_SCOPES includes all 23 approved Google Workspace scopes', () => 
   assert.ok(WORKSPACE_SCOPES.includes('https://www.googleapis.com/auth/meetings.space.created'));
   assert.ok(WORKSPACE_SCOPES.includes('https://www.googleapis.com/auth/contacts.readonly'));
   assert.ok(WORKSPACE_SCOPES.includes('https://www.googleapis.com/auth/contacts.other.readonly'));
+  assert.ok(WORKSPACE_SCOPES.includes('https://www.googleapis.com/auth/chat.spaces'));
   assert.ok(WORKSPACE_SCOPES.includes('https://www.googleapis.com/auth/chat.spaces.readonly'));
+  assert.ok(WORKSPACE_SCOPES.includes('https://www.googleapis.com/auth/chat.messages'));
   assert.ok(WORKSPACE_SCOPES.includes('https://www.googleapis.com/auth/chat.messages.readonly'));
   assert.ok(WORKSPACE_SCOPES.includes('https://www.googleapis.com/auth/chat.messages.create'));
+  assert.ok(WORKSPACE_SCOPES.includes('https://www.googleapis.com/auth/chat.messages.reactions'));
+  assert.ok(WORKSPACE_SCOPES.includes('https://www.googleapis.com/auth/chat.memberships'));
   assert.ok(WORKSPACE_SCOPES.includes('https://www.googleapis.com/auth/chat.memberships.readonly'));
   assert.ok(WORKSPACE_SCOPES.includes('https://www.googleapis.com/auth/chat.users.readstate'));
 });
@@ -1565,6 +1569,98 @@ test('isScopeOrPermission401Error distinguishes insufficient scope 401 from expi
     isScopeOrPermission401Error('{"error":{"code":401,"message":"Invalid Credentials","status":"UNAUTHENTICATED"}}'),
     false,
   );
+});
+
+test('Google Chat v1 write endpoints (setup, upload, send with attachments, update space, members, reactions) send expected payloads', async () => {
+  const api = await import('./googleWorkspaceApi');
+  const calls: Array<{ url: string; method: string; body?: string; contentType?: string }> = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const headers = (init?.headers || {}) as Record<string, string>;
+    calls.push({
+      url,
+      method: init?.method || 'GET',
+      body: typeof init?.body === 'string' ? init.body : undefined,
+      contentType: headers['Content-Type'],
+    });
+    if (url.includes('attachments:upload')) {
+      return new Response(
+        JSON.stringify({ attachmentDataRef: { attachmentUploadToken: 'tok-upload-1' } }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    if (url.includes('/reactions?')) {
+      return new Response(
+        JSON.stringify({
+          reactions: [
+            {
+              name: 'spaces/s1/messages/m1/reactions/r1',
+              user: { displayName: 'Chris Franco' },
+              emoji: { unicode: '👍' },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    return new Response(JSON.stringify({ name: 'spaces/s1' }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  try {
+    await api.setupChatSpaceRemote('tok', {
+      spaceType: 'DIRECT_MESSAGE',
+      memberEmails: ['Ana@Empresa.com', 'ana@empresa.com', 'invalido'],
+    });
+    const upload = await api.uploadChatAttachmentRemote('tok', 'spaces/s1', {
+      name: 'print tela.png',
+      mimeType: 'image/png',
+      bytes: new Uint8Array([1, 2, 3]),
+    });
+    assert.equal(upload.attachmentUploadToken, 'tok-upload-1');
+
+    await api.sendChatMessageRemote('tok', 'spaces/s1', '', {
+      threadName: 'spaces/s1/threads/t1',
+      attachments: [
+        {
+          contentName: 'print tela.png',
+          contentType: 'image/png',
+          attachmentDataRef: { attachmentUploadToken: upload.attachmentUploadToken },
+        },
+      ],
+    });
+    await api.updateChatSpaceRemote('tok', 'spaces/s1', {
+      displayName: 'Equipe Produto',
+      description: 'Canal principal',
+    });
+    await api.addChatMemberRemote('tok', 'spaces/s1', 'Novo@Empresa.com');
+    await api.removeChatMemberRemote('tok', 'spaces/s1/members/m2');
+    const reactions = await api.listChatReactionsRemote('tok', 'spaces/s1/messages/m1', '👍');
+    assert.equal(reactions[0]?.name, 'spaces/s1/messages/m1/reactions/r1');
+    await api.deleteChatReactionRemote('tok', 'spaces/s1/messages/m1/reactions/r1');
+
+    assert.equal(calls[0].url, 'https://chat.googleapis.com/v1/spaces:setup');
+    assert.deepEqual(JSON.parse(calls[0].body || '{}'), {
+      space: { spaceType: 'DIRECT_MESSAGE' },
+      memberships: [{ member: { name: 'users/ana@empresa.com', type: 'HUMAN' } }],
+    });
+    assert.ok(calls[1].url.includes('/upload/v1/spaces/s1/attachments:upload?filename=print%20tela.png'));
+    assert.equal(calls[1].contentType, 'image/png');
+    const sentBody = JSON.parse(calls[2].body || '{}');
+    assert.equal(sentBody.text, undefined);
+    assert.equal(sentBody.thread.name, 'spaces/s1/threads/t1');
+    assert.equal(sentBody.attachment[0].attachmentDataRef.attachmentUploadToken, 'tok-upload-1');
+    assert.ok(calls[3].url.includes('updateMask=displayName%2CspaceDetails.description'));
+    assert.equal(JSON.parse(calls[4].body || '{}').member.name, 'users/novo@empresa.com');
+    assert.equal(calls[5].method, 'DELETE');
+    assert.ok(calls[6].url.includes('filter=emoji.unicode'));
+    assert.equal(calls[7].method, 'DELETE');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });
 
 

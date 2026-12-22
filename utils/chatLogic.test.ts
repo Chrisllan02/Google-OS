@@ -1,20 +1,26 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildChatThreadSummaries,
   buildNamespacedChatSpaceId,
   computeChatSpaceUnreadCount,
   createDemoChatBundle,
   deduplicateChatSpaces,
   deleteChatMessageFromList,
+  detectInlineMentionQuery,
   editChatMessageInList,
+  extractSharedChatResources,
   filterChatMessagesByQuery,
   filterChatSpaces,
+  findMatchingMessageSnippet,
   formatChatDateDivider,
   getDemoChatSpaceMembers,
+  groupChatSpacesByAccount,
   isConsumerGmailAddress,
   mergeChatMessages,
   normalizeGoogleChatMessage,
   normalizeGoogleChatSpace,
+  parseChatSlashCommand,
   parseNamespacedChatSpaceId,
   toggleChatMessageReaction,
 } from './chatLogic';
@@ -234,4 +240,194 @@ test('computeChatSpaceUnreadCount synchronizes spaceReadState and preserves fall
     existingLastMessageMs: Date.parse('2026-12-14T10:05:00Z'),
   });
   assert.equal(case5.unreadCount, 2);
+});
+
+test('filterChatSpaces matches message history and findMatchingMessageSnippet returns latest hit', () => {
+  const spA = normalizeGoogleChatSpace(
+    { name: 'spaces/a', displayName: 'Time Produto', spaceType: 'SPACE', lastActiveTime: '2026-12-14T11:00:00Z' },
+    { accountId: 'chris@gobots.com.br', accountEmail: 'chris@gobots.com.br', accountColor: '#2563EB' },
+  );
+  spA.lastMessageText = 'Combinado!';
+
+  const spB = normalizeGoogleChatSpace(
+    { name: 'spaces/b', displayName: 'Design Dia', spaceType: 'SPACE', lastActiveTime: '2026-12-14T12:00:00Z' },
+    { accountId: 'site@diaestudio.com', accountEmail: 'site@diaestudio.com', accountColor: '#7C3AED' },
+  );
+  spB.lastMessageText = 'Tudo certo por aqui.';
+
+  const olderMsg = normalizeGoogleChatMessage(
+    {
+      name: 'spaces/a/messages/1',
+      text: 'Aprovamos o orçamento de Q1 para o módulo multi-conta',
+      createTime: '2026-12-14T09:00:00Z',
+      sender: { displayName: 'Ana' },
+    },
+    spA.id,
+    spA.spaceName,
+    { accountId: spA.accountId, accountEmail: spA.accountEmail, accountColor: spA.accountColor },
+  );
+  const newerMsg = normalizeGoogleChatMessage(
+    {
+      name: 'spaces/a/messages/2',
+      text: 'Combinado!',
+      createTime: '2026-12-14T11:00:00Z',
+      sender: { displayName: 'Ana' },
+    },
+    spA.id,
+    spA.spaceName,
+    { accountId: spA.accountId, accountEmail: spA.accountEmail, accountColor: spA.accountColor },
+  );
+
+  const messagesBySpace = { [spA.id]: [olderMsg, newerMsg], [spB.id]: [] };
+  const matched = filterChatSpaces([spA, spB], { query: 'orçamento', messagesBySpace });
+  assert.deepEqual(matched.map((s) => s.id), [spA.id]);
+
+  const hit = findMatchingMessageSnippet(messagesBySpace[spA.id], 'ORÇAMENTO');
+  assert.equal(hit?.id, olderMsg.id);
+  assert.equal(findMatchingMessageSnippet(messagesBySpace[spA.id], 'inexistente'), null);
+});
+
+test('groupChatSpacesByAccount groups conversations by account sorted by latest activity', () => {
+  const sp1 = normalizeGoogleChatSpace(
+    { name: 'spaces/1', displayName: 'Geral', spaceType: 'SPACE', lastActiveTime: '2026-12-14T10:00:00Z' },
+    { accountId: 'chris@gobots.com.br', accountEmail: 'chris@gobots.com.br', accountColor: '#2563EB' },
+  );
+  sp1.unreadCount = 2;
+  const sp2 = normalizeGoogleChatSpace(
+    { name: 'spaces/2', displayName: 'Diretoria', spaceType: 'SPACE', lastActiveTime: '2026-12-14T12:00:00Z' },
+    { accountId: 'site@diaestudio.com', accountEmail: 'site@diaestudio.com', accountColor: '#7C3AED' },
+  );
+  sp2.unreadCount = 0;
+  const sp3 = normalizeGoogleChatSpace(
+    { name: 'spaces/3', displayName: 'Ops', spaceType: 'SPACE', lastActiveTime: '2026-12-14T09:00:00Z' },
+    { accountId: 'chris@gobots.com.br', accountEmail: 'chris@gobots.com.br', accountColor: '#2563EB' },
+  );
+  sp3.unreadCount = 1;
+
+  const groups = groupChatSpacesByAccount([sp1, sp2, sp3]);
+  assert.equal(groups.length, 2);
+  assert.equal(groups[0].accountId, 'site@diaestudio.com');
+  assert.equal(groups[0].unreadSpacesCount, 0);
+  assert.equal(groups[1].accountId, 'chris@gobots.com.br');
+  assert.equal(groups[1].spaces.length, 2);
+  assert.equal(groups[1].unreadSpacesCount, 2);
+});
+
+test('filterChatSpaces excludes muted conversations when unreadOnly is enabled', () => {
+  const { spaces } = createDemoChatBundle();
+  const unreadBefore = filterChatSpaces(spaces, { unreadOnly: true });
+  assert.ok(unreadBefore.length >= 2);
+  const mutedId = unreadBefore[0].id;
+  const unreadAfter = filterChatSpaces(spaces, { unreadOnly: true, mutedIds: new Set([mutedId]) });
+  assert.equal(unreadAfter.length, unreadBefore.length - 1);
+  assert.ok(unreadAfter.every((s) => s.id !== mutedId));
+});
+
+test('buildChatThreadSummaries groups replies only for threads with at least two messages', () => {
+  const ctx = { accountId: 'a@corp.com', accountEmail: 'a@corp.com', accountColor: '#2563EB', currentUserName: 'Você' };
+  const root = normalizeGoogleChatMessage(
+    { name: 'spaces/s/messages/1', text: 'Proposta inicial', thread: { name: 'spaces/s/threads/t1' }, createTime: '2026-12-14T10:00:00Z', sender: { displayName: 'Ana' } },
+    'a@corp.com::spaces/s',
+    'spaces/s',
+    ctx,
+  );
+  const reply = normalizeGoogleChatMessage(
+    { name: 'spaces/s/messages/2', text: 'Aprovado!', thread: { name: 'spaces/s/threads/t1' }, createTime: '2026-12-14T10:05:00Z', sender: { displayName: 'Você' } },
+    'a@corp.com::spaces/s',
+    'spaces/s',
+    ctx,
+  );
+  const single = normalizeGoogleChatMessage(
+    { name: 'spaces/s/messages/3', text: 'Mensagem solta', thread: { name: 'spaces/s/threads/t2' }, createTime: '2026-12-14T10:10:00Z', sender: { displayName: 'Bruno' } },
+    'a@corp.com::spaces/s',
+    'spaces/s',
+    ctx,
+  );
+
+  const summaries = buildChatThreadSummaries([reply, single, root]);
+  assert.equal(summaries.size, 1);
+  const t1 = summaries.get('spaces/s/threads/t1');
+  assert.equal(t1?.rootMessageId, root.id);
+  assert.equal(t1?.replyCount, 1);
+  assert.deepEqual(t1?.participantNames, ['Ana', 'Você']);
+  assert.equal(summaries.get('spaces/s/threads/t2'), undefined);
+});
+
+test('extractSharedChatResources classifies files, media, and safe links without duplicates', () => {
+  const ctx = { accountId: 'a@corp.com', accountEmail: 'a@corp.com', accountColor: '#2563EB' };
+  const msg1 = normalizeGoogleChatMessage(
+    {
+      name: 'spaces/s/messages/1',
+      text: 'Veja https://example.com/doc e https://media.tenor.com/abc/ok.gif e javascript:alert(1)',
+      createTime: '2026-12-14T10:00:00Z',
+      sender: { displayName: 'Ana' },
+      attachment: [
+        { contentName: 'contrato.pdf', contentType: 'application/pdf', driveDataRef: { driveFileId: 'drv1' } },
+        { contentName: 'print.png', contentType: 'image/png' },
+      ],
+    },
+    'a@corp.com::spaces/s',
+    'spaces/s',
+    ctx,
+  );
+  const msg2 = normalizeGoogleChatMessage(
+    {
+      name: 'spaces/s/messages/2',
+      text: 'Reenviando https://example.com/doc.',
+      createTime: '2026-12-14T11:00:00Z',
+      sender: { displayName: 'Bruno' },
+    },
+    'a@corp.com::spaces/s',
+    'spaces/s',
+    ctx,
+  );
+
+  const shared = extractSharedChatResources([msg1, msg2]);
+  assert.equal(shared.filter((r) => r.kind === 'link').length, 1);
+  assert.equal(shared.filter((r) => r.kind === 'media').length, 2);
+  assert.equal(shared.filter((r) => r.kind === 'file').length, 1);
+  assert.ok(shared.every((r) => !String(r.url || '').startsWith('javascript:')));
+});
+
+test('detectInlineMentionQuery and parseChatSlashCommand handle edge cases accurately', () => {
+  assert.deepEqual(detectInlineMentionQuery('Oi @an', 6), { start: 3, end: 6, query: 'an' });
+  assert.deepEqual(detectInlineMentionQuery('@', 1), { start: 0, end: 1, query: '' });
+  assert.equal(detectInlineMentionQuery('envie para ana@empresa.com', 20), null);
+  assert.equal(detectInlineMentionQuery('sem arroba aqui', 10), null);
+
+  assert.deepEqual(parseChatSlashCommand('/meet'), { command: 'meet', args: '' });
+  assert.deepEqual(parseChatSlashCommand('/tarefa Revisar contrato até sexta'), {
+    command: 'tarefa',
+    args: 'Revisar contrato até sexta',
+  });
+  assert.deepEqual(parseChatSlashCommand('/gif festa'), { command: 'gif', args: 'festa' });
+  assert.equal(parseChatSlashCommand('Oi /meet'), null);
+  assert.equal(parseChatSlashCommand('/desconhecido teste'), null);
+});
+
+test('mergeChatMessages preserves local previewDataUrl when incoming remote message omits it', () => {
+  const localMsg = {
+    ...normalizeGoogleChatMessage(
+      { name: 'spaces/s/messages/1', text: '', createTime: '2026-12-14T10:00:00Z', sender: { displayName: 'Eu' } },
+      'a@corp.com::spaces/s',
+      'spaces/s',
+      { accountId: 'a@corp.com', accountEmail: 'a@corp.com', accountColor: '#2563EB' },
+    ),
+    attachments: [{ name: 'foto.png', contentType: 'image/png', previewDataUrl: 'data:image/png;base64,AAA', sizeBytes: 120 }],
+  };
+  const remoteMsg = normalizeGoogleChatMessage(
+    {
+      name: 'spaces/s/messages/1',
+      text: '',
+      createTime: '2026-12-14T10:00:00Z',
+      sender: { displayName: 'Eu' },
+      attachment: [{ contentName: 'foto.png', contentType: 'image/png' }],
+    },
+    'a@corp.com::spaces/s',
+    'spaces/s',
+    { accountId: 'a@corp.com', accountEmail: 'a@corp.com', accountColor: '#2563EB' },
+  );
+  const merged = mergeChatMessages([localMsg], [remoteMsg]);
+  assert.equal(merged[0].attachments?.[0].previewDataUrl, 'data:image/png;base64,AAA');
+  assert.equal(merged[0].attachments?.[0].sizeBytes, 120);
 });

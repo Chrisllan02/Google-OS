@@ -1,4 +1,5 @@
 import type { CalendarEvent, CalendarListEntry, TaskItem } from './GASBridge';
+import { resolveCalendarOriginAccount } from './multiAccountLogic';
 
 export type CalendarViewMode = 'day' | 'fourDays' | 'week' | 'month' | 'year' | 'schedule';
 
@@ -373,8 +374,20 @@ function getUnifiedEventAccountEmail(ev: CalendarEvent): string {
   return idx !== -1 ? cal.slice(0, idx).trim().toLowerCase() : '';
 }
 
+function isAutoBusyHoldEvent(ev: CalendarEvent): boolean {
+  if (ev.mirroredFromEventId) return true;
+  const title = (ev.title || '').trim().toLowerCase();
+  return title.startsWith('ocupado (compromisso em outra conta)');
+}
+
+function isGenericBusyTitle(title: string): boolean {
+  const clean = title.trim().toLowerCase();
+  return !clean || clean === 'ocupado' || clean === 'busy' || clean.startsWith('ocupado (');
+}
+
 function eventRichnessScore(ev: CalendarEvent): number {
   let score = 0;
+  if (!isAutoBusyHoldEvent(ev)) score += 100;
   if (ev.meetLink) score += 4;
   if (ev.description?.trim()) score += 2;
   if (ev.location?.trim()) score += 1;
@@ -386,22 +399,34 @@ function eventRichnessScore(ev: CalendarEvent): number {
 function areUnifiedCalendarEventsDuplicate(a: CalendarEvent, b: CalendarEvent): boolean {
   const aStart = new Date(a.start).getTime();
   const bStart = new Date(b.start).getTime();
-  if (!Number.isFinite(aStart) || !Number.isFinite(bStart) || aStart !== bStart) return false;
+  if (!Number.isFinite(aStart) || !Number.isFinite(bStart) || Math.abs(aStart - bStart) > 60_000) return false;
+
+  const aEnd = new Date(a.end).getTime();
+  const bEnd = new Date(b.end).getTime();
+  const sameWindow = Number.isFinite(aEnd) && Number.isFinite(bEnd) && Math.abs(aEnd - bEnd) <= 60_000;
+
+  const aBaseId = getBaseCalendarEventId(a.id);
+  const bBaseId = getBaseCalendarEventId(b.id);
+  const aHold = isAutoBusyHoldEvent(a);
+  const bHold = isAutoBusyHoldEvent(b);
+
+  // Collapse mirrored busy holds into their source event or matching real event in the same window
+  if ((aHold || bHold) && sameWindow) {
+    if (a.mirroredFromEventId && a.mirroredFromEventId === bBaseId) return true;
+    if (b.mirroredFromEventId && b.mirroredFromEventId === aBaseId) return true;
+    if (aHold !== bHold) return true;
+  }
 
   const aUid = (a.iCalUID || '').trim();
   const bUid = (b.iCalUID || '').trim();
   if (aUid && bUid && aUid === bUid) return true;
 
-  const aBaseId = getBaseCalendarEventId(a.id);
-  const bBaseId = getBaseCalendarEventId(b.id);
   const aTitle = (a.title || '').trim().toLowerCase();
   const bTitle = (b.title || '').trim().toLowerCase();
 
   if (aBaseId && bBaseId && aBaseId === bBaseId && aTitle === bTitle) return true;
 
-  const aEnd = new Date(a.end).getTime();
-  const bEnd = new Date(b.end).getTime();
-  if (!aTitle || aTitle !== bTitle || aEnd !== bEnd) return false;
+  if (!aTitle || aTitle !== bTitle || !sameWindow) return false;
 
   if (a.isAllDay && b.isAllDay) return true;
 
@@ -417,43 +442,60 @@ function areUnifiedCalendarEventsDuplicate(a: CalendarEvent, b: CalendarEvent): 
   const bGuests = (b.guests || []).map((g) => (g.email || '').trim().toLowerCase()).filter(Boolean);
   if (aGuests.size > 0 && bGuests.some((g) => aGuests.has(g))) return true;
 
+  // Different accounts with identical non-generic title and exact same time window (within 60s)
+  const aAcc = getUnifiedEventAccountEmail(a);
+  const bAcc = getUnifiedEventAccountEmail(b);
+  if (aAcc && bAcc && aAcc !== bAcc && !isGenericBusyTitle(aTitle)) {
+    return true;
+  }
+
   return false;
 }
 
 export function deduplicateUnifiedCalendarEvents<T extends CalendarEvent>(events: T[]): T[] {
   const dedupedByKey = deduplicateCalendarEvents(events);
-  const buckets = new Map<number, T[]>();
+  const result: T[] = [];
 
   for (const ev of dedupedByKey) {
     const startMs = new Date(ev.start).getTime();
     if (!Number.isFinite(startMs)) continue;
-    const bucket = buckets.get(startMs) || [];
-    const matchIdx = bucket.findIndex((existing) => areUnifiedCalendarEventsDuplicate(existing, ev));
+    const matchIdx = result.findIndex((existing) => areUnifiedCalendarEventsDuplicate(existing, ev));
 
     if (matchIdx === -1) {
-      bucket.push(ev);
-      buckets.set(startMs, bucket);
+      result.push(ev);
       continue;
     }
 
-    const existing = bucket[matchIdx];
+    const existing = result[matchIdx];
     const candidateWins = eventRichnessScore(ev) > eventRichnessScore(existing);
     const primary = candidateWins ? ev : existing;
     const secondary = candidateWins ? existing : ev;
 
     const primaryAcc = getUnifiedEventAccountEmail(primary);
     const secondaryAcc = getUnifiedEventAccountEmail(secondary);
+    const secondaryIsHold = isAutoBusyHoldEvent(secondary);
+
+    const mergedMirrored = Array.from(
+      new Set(
+        [
+          ...(existing.mirroredInAccounts || []),
+          ...(ev.mirroredInAccounts || []),
+          ...(secondaryIsHold && secondaryAcc && secondaryAcc !== primaryAcc ? [secondaryAcc] : []),
+        ].filter((acc) => acc && acc !== primaryAcc),
+      ),
+    );
+    const mirroredSet = new Set(mergedMirrored);
     const mergedSecondary = Array.from(
       new Set(
         [
           ...(existing.alsoInAccounts || []),
           ...(ev.alsoInAccounts || []),
-          ...(secondaryAcc && secondaryAcc !== primaryAcc ? [secondaryAcc] : []),
-        ].filter((acc) => acc && acc !== primaryAcc),
+          ...(!secondaryIsHold && secondaryAcc && secondaryAcc !== primaryAcc ? [secondaryAcc] : []),
+        ].filter((acc) => acc && acc !== primaryAcc && !mirroredSet.has(acc)),
       ),
     );
 
-    bucket[matchIdx] = {
+    result[matchIdx] = {
       ...secondary,
       ...primary,
       guests: primary.guests && primary.guests.length > 0 ? primary.guests : secondary.guests,
@@ -461,13 +503,13 @@ export function deduplicateUnifiedCalendarEvents<T extends CalendarEvent>(events
       description: primary.description || secondary.description,
       location: primary.location || secondary.location,
       iCalUID: primary.iCalUID || secondary.iCalUID,
+      mirroredFromEventId: isAutoBusyHoldEvent(primary) ? primary.mirroredFromEventId : undefined,
       alsoInAccounts: mergedSecondary.length > 0 ? mergedSecondary : undefined,
+      mirroredInAccounts: mergedMirrored.length > 0 ? mergedMirrored : undefined,
     };
   }
 
-  return Array.from(buckets.values())
-    .flat()
-    .sort((a, b) => new Date(a.start).getTime() - new Date(b.start).getTime());
+  return result.sort((a, b) => new Date(a.start).getTime() - new Date(b.start).getTime());
 }
 
 export function expandEventsForDay(
@@ -772,20 +814,12 @@ export function detectCrossAccountConflicts(
 ): Map<string, EnrichedCalendarEvent[]> {
   const conflictsByKey = new Map<string, EnrichedCalendarEvent[]>();
 
-  const resolveAccount = (ev: EnrichedCalendarEvent): string => {
-    const raw = (ev.accountId || ev.accountEmail || '').trim().toLowerCase();
-    if (raw) return raw;
-    const calId = (ev.calendarId || '').trim();
-    const sepIdx = calId.indexOf('::');
-    return sepIdx !== -1 ? calId.slice(0, sepIdx).trim().toLowerCase() : '';
-  };
-
   const candidates = dayEvents
     .filter((ev) => {
       if (ev.entryType === 'task') return false;
       if (ev.busyStatus === 'free') return false;
       if (ev.isAllDay && ev.entryType !== 'outOfOffice') return false;
-      const account = resolveAccount(ev);
+      const account = resolveCalendarOriginAccount(ev);
       if (!account) return false;
       const s = new Date(ev.start).getTime();
       const e = new Date(ev.end).getTime();
@@ -794,7 +828,7 @@ export function detectCrossAccountConflicts(
     .map((ev) => ({
       ev,
       key: getCalendarEventKey(ev),
-      account: resolveAccount(ev),
+      account: resolveCalendarOriginAccount(ev),
       startMs: new Date(ev.start).getTime(),
       endMs: new Date(ev.end).getTime(),
     }));
@@ -1418,4 +1452,12 @@ export function findNextFreeSlotsAcrossAccounts(
   }
 
   return suggestions;
+}
+
+export function formatFreeSlotsSummaryText(slots: FreeSlotSuggestion[]): string {
+  if (!slots || slots.length === 0) {
+    return 'Não há horários livres encontrados nas minhas agendas para este período.';
+  }
+  const lines = slots.map((slot) => `• ${slot.label}`);
+  return `Horários livres em todas as minhas agendas:\n${lines.join('\n')}`;
 }

@@ -2052,7 +2052,7 @@ export default function App() {
                 const dueTodayTasksCount = pendingTasks.filter((t: TaskItem) => isTaskDueToday(t.date)).length;
 
                 const allChatSpaces: ChatSpace[] = data.chatSpaces || [];
-                const unreadChatsCount = allChatSpaces.reduce((acc, s) => acc + Math.max(0, s.unreadCount || 0), 0);
+                const unreadChatsCount = allChatSpaces.filter((s) => (s.unreadCount || 0) > 0).length;
                 const latestChatSpace =
                     allChatSpaces.find((s) => (s.unreadCount || 0) > 0) || allChatSpaces[0] || null;
 
@@ -2921,7 +2921,7 @@ export default function App() {
                                             {unreadChatsCount}
                                         </span>
                                         <span className={`text-xs font-medium ${subTextColor}`}>
-                                            {unreadChatsCount === 1 ? 'mensagem nova' : 'mensagens novas'}
+                                            {unreadChatsCount === 1 ? 'conversa não lida' : 'conversas não lidas'}
                                         </span>
                                     </div>
                                     <p className={`text-xs mt-1 truncate ${subTextColor}`}>

@@ -12,8 +12,11 @@ import {
   filterEventsByAccount,
   filterEventsByOrganization,
   filterLauncherAppsByOrganization,
+  formatUnifiedAccountPillLabel,
   groupAccountsByOrganization,
   parseNamespacedCalendarId,
+  resolveCalendarListOriginAccount,
+  resolveCalendarOriginAccount,
   tagCalendarWithAccount,
   tagEventWithAccount,
 } from './multiAccountLogic';
@@ -358,4 +361,118 @@ test('organization filters scope active widgets and Google-OS launcher apps accu
   assert.equal(filterEventsByOrganization(events, 'personal')[0].title, 'Academia');
   assert.equal(filterChatSpacesByOrganization(spaces, 'org:acme.com').length, 1);
   assert.equal(filterChatSpacesByOrganization(spaces, 'personal').length, 0);
+});
+
+test('formatUnifiedAccountPillLabel formats clean short labels for personal and workspace accounts', () => {
+  const emails = [
+    'chrisllan.santos@gmail.com',
+    'chris@gobots.com.br',
+    'site@diaestudio.com',
+    'contato@lojaexemplo.com.br',
+  ];
+  assert.equal(formatUnifiedAccountPillLabel('chrisllan.santos@gmail.com', emails), 'Pessoal');
+  assert.equal(formatUnifiedAccountPillLabel('chris@gobots.com.br', emails), 'Gobots');
+  assert.equal(formatUnifiedAccountPillLabel('site@diaestudio.com', emails), 'Diaestudio');
+  assert.equal(formatUnifiedAccountPillLabel('contato@lojaexemplo.com.br', emails), 'Lojaexemplo');
+
+  const dupEmails = ['ana@gobots.com.br', 'chris@gobots.com.br', 'a@gmail.com', 'b@gmail.com'];
+  assert.equal(formatUnifiedAccountPillLabel('ana@gobots.com.br', dupEmails), 'Gobots (ana)');
+  assert.equal(formatUnifiedAccountPillLabel('a@gmail.com', dupEmails), 'A');
+});
+
+test('resolveCalendarOriginAccount and account filters isolate subscribed corporate sub-calendars', () => {
+  const cals: CalendarListEntry[] = [
+    {
+      id: 'chrisllan.santos@gmail.com::primary',
+      rawCalendarId: 'primary',
+      name: 'Pessoal',
+      color: '#2563EB',
+      checked: true,
+      accessRole: 'owner',
+      accountId: 'chrisllan.santos@gmail.com',
+      accountEmail: 'chrisllan.santos@gmail.com',
+    },
+    {
+      id: 'chrisllan.santos@gmail.com::chris@gobots.com.br',
+      rawCalendarId: 'chris@gobots.com.br',
+      name: 'GoBots compartilhada',
+      color: '#0891B2',
+      checked: true,
+      accessRole: 'reader',
+      accountId: 'chrisllan.santos@gmail.com',
+      accountEmail: 'chrisllan.santos@gmail.com',
+    },
+    {
+      id: 'chrisllan.santos@gmail.com::pt.brazilian#holiday@group.v.calendar.google.com',
+      rawCalendarId: 'pt.brazilian#holiday@group.v.calendar.google.com',
+      name: 'Feriados',
+      color: '#059669',
+      checked: true,
+      accessRole: 'reader',
+      accountId: 'chrisllan.santos@gmail.com',
+      accountEmail: 'chrisllan.santos@gmail.com',
+    },
+  ];
+
+  assert.equal(resolveCalendarListOriginAccount(cals[0]), 'chrisllan.santos@gmail.com');
+  assert.equal(resolveCalendarListOriginAccount(cals[1]), 'chris@gobots.com.br');
+  assert.equal(resolveCalendarListOriginAccount(cals[2]), 'chrisllan.santos@gmail.com');
+
+  const icsCal: CalendarListEntry = {
+    id: 'chrisllan.santos@gmail.com::abc@import.calendar.google.com',
+    rawCalendarId: 'abc@import.calendar.google.com',
+    name: 'Feed ICS',
+    color: '#D97706',
+    checked: true,
+    accessRole: 'reader',
+    accountId: 'chrisllan.santos@gmail.com',
+    accountEmail: 'chrisllan.santos@gmail.com',
+  };
+  assert.equal(resolveCalendarListOriginAccount(icsCal), 'chrisllan.santos@gmail.com');
+  assert.equal(filterCalendarsByAccount(cals, '   ').length, 3);
+
+  const eventWithEmailLikeId: CalendarEvent = {
+    id: 'uid-123@google.com',
+    title: 'Evento sem calendarId',
+    start: '2026-12-19T14:00:00Z',
+    end: '2026-12-19T15:00:00Z',
+    calendarId: '',
+    accountId: 'chrisllan.santos@gmail.com',
+    accountEmail: 'chrisllan.santos@gmail.com',
+  };
+  assert.equal(resolveCalendarOriginAccount(eventWithEmailLikeId), 'chrisllan.santos@gmail.com');
+  assert.equal(filterEventsByAccount([eventWithEmailLikeId], 'chrisllan.santos@gmail.com').length, 1);
+  assert.equal(filterEventsByAccount([eventWithEmailLikeId], '   ').length, 1);
+
+  const gobotsCals = filterCalendarsByAccount(cals, 'chris@gobots.com.br');
+  assert.deepEqual(gobotsCals.map((c) => c.rawCalendarId), ['chris@gobots.com.br']);
+
+  const personalCals = filterCalendarsByAccount(cals, 'chrisllan.santos@gmail.com');
+  assert.equal(personalCals.some((c) => c.rawCalendarId === 'chris@gobots.com.br'), false);
+  assert.equal(personalCals.length, 2);
+
+  const evs: CalendarEvent[] = [
+    {
+      id: 'e_pessoal',
+      title: 'Almoço',
+      start: '2026-12-19T12:00:00Z',
+      end: '2026-12-19T13:00:00Z',
+      calendarId: 'chrisllan.santos@gmail.com::primary',
+      rawCalendarId: 'primary',
+      accountId: 'chrisllan.santos@gmail.com',
+      accountEmail: 'chrisllan.santos@gmail.com',
+    },
+    {
+      id: 'e_gobots',
+      title: 'Ocupado',
+      start: '2026-12-19T12:00:00Z',
+      end: '2026-12-19T13:00:00Z',
+      calendarId: 'chrisllan.santos@gmail.com::chris@gobots.com.br',
+      rawCalendarId: 'chris@gobots.com.br',
+      accountId: 'chrisllan.santos@gmail.com',
+      accountEmail: 'chrisllan.santos@gmail.com',
+    },
+  ];
+  assert.deepEqual(filterEventsByAccount(evs, 'chris@gobots.com.br').map((e) => e.id), ['e_gobots']);
+  assert.deepEqual(filterEventsByAccount(evs, 'chrisllan.santos@gmail.com').map((e) => e.id), ['e_pessoal']);
 });

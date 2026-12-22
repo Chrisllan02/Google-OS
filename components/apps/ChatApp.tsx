@@ -6,17 +6,24 @@ import {
   AtSign,
   BellOff,
   Bold,
+  Calendar,
   Check,
   CheckSquare,
+  ChevronDown,
+  ChevronRight,
   ChevronUp,
   Code2,
   Copy,
   CornerDownRight,
   ExternalLink,
   Eye,
+  FileText,
+  Forward,
   HardDrive,
   Hash,
+  Image as ImageIcon,
   Italic,
+  Layers,
   Link2,
   List,
   ListOrdered,
@@ -37,6 +44,9 @@ import {
   SquareCode,
   Strikethrough,
   Trash2,
+  Upload,
+  UserMinus,
+  UserPlus,
   Users,
   Video,
   X,
@@ -45,6 +55,7 @@ import { GoogleIcons } from '../GoogleIcons';
 import AccountSwitcherBar from '../AccountSwitcherBar';
 import {
   bridge,
+  type AppOpenPayload,
   type ChatSpace,
   type ChatSpaceMember,
   type ChatSyncMeta,
@@ -59,12 +70,21 @@ import {
   type ConnectedAccountRecord,
 } from '../../utils/accountsStore';
 import {
+  buildChatThreadSummaries,
+  CHAT_SLASH_COMMANDS,
+  detectInlineMentionQuery,
+  extractSharedChatResources,
   filterChatMessagesByQuery,
   filterChatSpaces,
+  findMatchingMessageSnippet,
   formatChatDateDivider,
   formatChatTimeShort,
+  groupChatSpacesByAccount,
   isConsumerGmailAddress,
   isSameChatCalendarDay,
+  parseChatSlashCommand,
+  type ChatSharedResource,
+  type ChatSlashCommandKind,
 } from '../../utils/chatLogic';
 import {
   applyCodeBlock,
@@ -82,13 +102,17 @@ import {
   type ChatInlineToken,
 } from '../../utils/chatFormat';
 import { isPhotoUrl } from '../../utils/avatars';
-import { extractAccountOrganization } from '../../utils/multiAccountLogic';
+import {
+  extractAccountOrganization,
+  formatUnifiedAccountPillLabel,
+} from '../../utils/multiAccountLogic';
 import { GOOGLE_CHAT_CONSOLE_CONFIG_URL } from '../../utils/googleWorkspaceApi';
 import { buildOfficialMeetUrl, generateMeetingCode } from '../../utils/meetLogic';
 
 interface ChatAppProps {
   onClose: () => void;
   data: DashboardData;
+  onOpenApp?: (type: string, fileData?: AppOpenPayload) => void;
   onUpdateChatSpaces?: (spaces: ChatSpace[]) => void;
   onRefreshDashboard?: () => Promise<void> | void;
   showToast?: (msg: string) => void;
@@ -103,6 +127,105 @@ interface ChatSpacePrefs {
 }
 
 const CHAT_SPACE_PREFS_STORAGE_KEY = 'workspace_chat_space_prefs_v1';
+const CHAT_PRESENCE_STORAGE_KEY = 'google_os_chat_presence_v1';
+
+type ChatPresenceStatus = 'active' | 'dnd' | 'away';
+
+const CHAT_PRESENCE_OPTIONS: Array<{
+  id: ChatPresenceStatus;
+  label: string;
+  shortLabel: string;
+  dotColor: string;
+  description: string;
+}> = [
+  { id: 'active', label: 'Ativo', shortLabel: 'Ativo', dotColor: '#16a34a', description: 'Disponível para mensagens' },
+  { id: 'dnd', label: 'Não perturbe', shortLabel: 'Não perturbe', dotColor: '#dc2626', description: 'Silencia alertas visuais' },
+  { id: 'away', label: 'Ausente', shortLabel: 'Ausente', dotColor: '#d97706', description: 'Exibir como ausente' },
+];
+
+function loadChatPresence(): ChatPresenceStatus {
+  if (typeof window === 'undefined') return 'active';
+  try {
+    const raw = window.localStorage.getItem(CHAT_PRESENCE_STORAGE_KEY);
+    if (raw === 'active' || raw === 'dnd' || raw === 'away') return raw;
+  } catch {
+    // ignore storage errors
+  }
+  return 'active';
+}
+
+function renderHighlightedText(
+  text: string,
+  highlightQuery: string | undefined,
+  keyPrefix: string,
+  isFromMe: boolean,
+): React.ReactNode {
+  const q = (highlightQuery || '').trim();
+  if (!q || !text) return text;
+  const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const regex = new RegExp(`(${escaped})`, 'gi');
+  const parts = text.split(regex);
+  if (parts.length <= 1) return text;
+  const lowerQ = q.toLowerCase();
+  return parts.map((part, idx) =>
+    part.toLowerCase() === lowerQ ? (
+      <mark
+        key={`${keyPrefix}_hl_${idx}`}
+        className={`rounded px-0.5 font-semibold ${
+          isFromMe
+            ? 'bg-amber-300 text-[#1f1f1f]'
+            : 'bg-amber-200 dark:bg-amber-400/35 text-[#1f1f1f] dark:text-amber-100'
+        }`}
+      >
+        {part}
+      </mark>
+    ) : (
+      <React.Fragment key={`${keyPrefix}_tx_${idx}`}>{part}</React.Fragment>
+    ),
+  );
+}
+
+interface PendingChatAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  previewDataUrl?: string;
+  bytes: Uint8Array;
+}
+
+const MAX_CHAT_ATTACHMENTS = 5;
+const MAX_CHAT_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+const MAX_CHAT_PREVIEW_DATA_URL_LEN = 220_000;
+
+function formatFileSizeCompact(bytes?: number): string {
+  if (!bytes || bytes <= 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function readFileAsBytes(file: File): Promise<Uint8Array> {
+  return file.arrayBuffer().then((buf) => new Uint8Array(buf));
+}
+
+function readImagePreviewDataUrl(file: File): Promise<string | undefined> {
+  if (!file.type.startsWith('image/')) return Promise.resolve(undefined);
+  if (file.size > 2_000_000) return Promise.resolve(undefined);
+  return new Promise((resolve) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      if (result.startsWith('data:image/') && result.length <= MAX_CHAT_PREVIEW_DATA_URL_LEN) {
+        resolve(result);
+      } else {
+        resolve(undefined);
+      }
+    };
+    reader.onerror = () => resolve(undefined);
+    reader.readAsDataURL(file);
+  });
+}
 
 const CHAT_COMPOSER_EMOJIS = [
   '👍', '✅', '🙏', '🚀', '👏', '🎉',
@@ -142,14 +265,18 @@ function saveChatSpacePrefs(prefs: ChatSpacePrefs): void {
 function renderChatInlineTokens(
   tokens: ChatInlineToken[],
   keyPrefix: string,
-  options: { isFromMe: boolean; isDarkMode: boolean },
+  options: { isFromMe: boolean; isDarkMode: boolean; highlightQuery?: string },
 ): React.ReactNode[] {
-  const { isFromMe, isDarkMode } = options;
+  const { isFromMe, isDarkMode, highlightQuery } = options;
   return tokens.map((token, idx) => {
     const key = `${keyPrefix}_${idx}`;
     switch (token.type) {
       case 'text':
-        return <React.Fragment key={key}>{token.text}</React.Fragment>;
+        return (
+          <React.Fragment key={key}>
+            {renderHighlightedText(token.text, highlightQuery, key, isFromMe)}
+          </React.Fragment>
+        );
       case 'bold':
         return (
           <strong key={key} className="font-semibold">
@@ -282,6 +409,7 @@ function ChatFormattedMessageBody({
   isDarkMode,
   copiedCodeKey,
   onCopyCode,
+  highlightQuery,
 }: {
   text: string;
   attachments?: GoogleChatMessage['attachments'];
@@ -290,6 +418,7 @@ function ChatFormattedMessageBody({
   isDarkMode: boolean;
   copiedCodeKey: string | null;
   onCopyCode: (codeKey: string, code: string) => void;
+  highlightQuery?: string;
 }) {
   const blocks = useMemo(() => parseChatMessageBlocks(text), [text]);
   const rich = useMemo(() => extractChatRichPreviews(text, attachments), [text, attachments]);
@@ -357,7 +486,7 @@ function ChatFormattedMessageBody({
                   {block.lines.map((tokens, lIdx) => (
                     <div key={`${key}_ql_${lIdx}`}>
                       {tokens.length > 0
-                        ? renderChatInlineTokens(tokens, `${key}_ql_${lIdx}`, { isFromMe, isDarkMode })
+                        ? renderChatInlineTokens(tokens, `${key}_ql_${lIdx}`, { isFromMe, isDarkMode, highlightQuery })
                         : '\u00A0'}
                     </div>
                   ))}
@@ -370,7 +499,7 @@ function ChatFormattedMessageBody({
                 <ul key={key} className="list-disc pl-5 space-y-0.5">
                   {block.items.map((tokens, iIdx) => (
                     <li key={`${key}_li_${iIdx}`}>
-                      {renderChatInlineTokens(tokens, `${key}_li_${iIdx}`, { isFromMe, isDarkMode })}
+                      {renderChatInlineTokens(tokens, `${key}_li_${iIdx}`, { isFromMe, isDarkMode, highlightQuery })}
                     </li>
                   ))}
                 </ul>
@@ -382,7 +511,7 @@ function ChatFormattedMessageBody({
                 <ol key={key} className="list-decimal pl-5 space-y-0.5">
                   {block.items.map((tokens, iIdx) => (
                     <li key={`${key}_oli_${iIdx}`}>
-                      {renderChatInlineTokens(tokens, `${key}_oli_${iIdx}`, { isFromMe, isDarkMode })}
+                      {renderChatInlineTokens(tokens, `${key}_oli_${iIdx}`, { isFromMe, isDarkMode, highlightQuery })}
                     </li>
                   ))}
                 </ol>
@@ -393,7 +522,7 @@ function ChatFormattedMessageBody({
               <div key={key} className="space-y-0.5">
                 {block.lines.map((tokens, lIdx) => (
                   <p key={`${key}_pl_${lIdx}`} className="whitespace-pre-wrap break-words">
-                    {renderChatInlineTokens(tokens, `${key}_pl_${lIdx}`, { isFromMe, isDarkMode })}
+                    {renderChatInlineTokens(tokens, `${key}_pl_${lIdx}`, { isFromMe, isDarkMode, highlightQuery })}
                   </p>
                 ))}
               </div>
@@ -518,6 +647,7 @@ function ChatFormattedMessageBody({
 export default function ChatApp({
   onClose,
   data,
+  onOpenApp,
   onUpdateChatSpaces,
   onRefreshDashboard,
   showToast,
@@ -539,6 +669,14 @@ export default function ChatApp({
   const [mobileShowThread, setMobileShowThread] = useState(false);
   const [spaceTab, setSpaceTab] = useState<SpaceTab>('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const [groupByAccount, setGroupByAccount] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('workspace_chat_group_by_account_v1') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [collapsedAccountGroups, setCollapsedAccountGroups] = useState<Record<string, boolean>>({});
   const [draftBySpaceId, setDraftBySpaceId] = useState<Record<string, string>>({});
   const [spacePrefs, setSpacePrefs] = useState<ChatSpacePrefs>(() => loadChatSpacePrefs());
   const [isSyncing, setIsSyncing] = useState(false);
@@ -572,24 +710,57 @@ export default function ChatApp({
   const [showNewConversationModal, setShowNewConversationModal] = useState(false);
   const [newConvType, setNewConvType] = useState<'DIRECT_MESSAGE' | 'SPACE'>('DIRECT_MESSAGE');
   const [newConvTitle, setNewConvTitle] = useState('');
+  const [newConvDescription, setNewConvDescription] = useState('');
+  const [newConvMemberInput, setNewConvMemberInput] = useState('');
+  const [newConvMembers, setNewConvMembers] = useState<string[]>([]);
   const [newConvAccountId, setNewConvAccountId] = useState('');
   const [creatingConversation, setCreatingConversation] = useState(false);
+  const [contactSuggestions, setContactSuggestions] = useState<Array<{ name: string; email: string }>>([]);
+  const [presenceStatus, setPresenceStatus] = useState<ChatPresenceStatus>(() => loadChatPresence());
+  const [showPresencePopover, setShowPresencePopover] = useState(false);
+  const [activeViewTab, setActiveViewTab] = useState<'chat' | 'shared'>('chat');
+  const [sharedFilter, setSharedFilter] = useState<'all' | 'file' | 'media' | 'link'>('all');
+  const [openedLastReadTimeMs, setOpenedLastReadTimeMs] = useState<number | null>(null);
+  const [editingSpaceDetails, setEditingSpaceDetails] = useState(false);
+  const [spaceNameDraft, setSpaceNameDraft] = useState('');
+  const [spaceDescDraft, setSpaceDescDraft] = useState('');
+  const [savingSpaceDetails, setSavingSpaceDetails] = useState(false);
+  const [newMemberEmailInput, setNewMemberEmailInput] = useState('');
+  const [memberContactSuggestions, setMemberContactSuggestions] = useState<Array<{ name: string; email: string }>>([]);
+  const [mutatingMember, setMutatingMember] = useState(false);
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
   const [editingMessageText, setEditingMessageText] = useState('');
   const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null);
   const [copiedCodeKey, setCopiedCodeKey] = useState<string | null>(null);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
+  const [pendingAttachments, setPendingAttachments] = useState<PendingChatAttachment[]>([]);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const [inlineMention, setInlineMention] = useState<{ start: number; end: number; query: string } | null>(null);
+  const [slashQuery, setSlashQuery] = useState<string | null>(null);
+  const [openThreadDrawerName, setOpenThreadDrawerName] = useState<string | null>(null);
+  const [threadDrawerDraft, setThreadDrawerDraft] = useState('');
+  const [reactionPickerMsgId, setReactionPickerMsgId] = useState<string | null>(null);
+  const [forwardMsgTarget, setForwardMsgTarget] = useState<GoogleChatMessage | null>(null);
+  const [forwardSearchQuery, setForwardSearchQuery] = useState('');
+  const [forwardNote, setForwardNote] = useState('');
+  const [forwardingBusy, setForwardingBusy] = useState(false);
+  const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
+  const [previewModalImage, setPreviewModalImage] = useState<{ src: string; alt: string } | null>(null);
 
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const messagesContainerRef = useRef<HTMLDivElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const editTextareaRef = useRef<HTMLTextAreaElement>(null);
   const settingsPopoverRef = useRef<HTMLDivElement>(null);
+  const presencePopoverRef = useRef<HTMLDivElement>(null);
+  const newConvPopoverRef = useRef<HTMLDivElement>(null);
   const membersPopoverRef = useRef<HTMLDivElement>(null);
   const emojiPopoverRef = useRef<HTMLDivElement>(null);
   const gifPopoverRef = useRef<HTMLDivElement>(null);
   const linkPopoverRef = useRef<HTMLDivElement>(null);
   const mentionPopoverRef = useRef<HTMLDivElement>(null);
+  const pendingThreadSearchRef = useRef<string | null>(null);
   const initialSpacesFetchedRef = useRef(false);
   const pollInFlightRef = useRef(false);
   const activeSpaceIdRef = useRef<string | null>(activeSpaceId);
@@ -608,6 +779,12 @@ export default function ChatApp({
       if (settingsPopoverRef.current && !settingsPopoverRef.current.contains(target)) {
         setShowSettingsPopover(false);
       }
+      if (presencePopoverRef.current && !presencePopoverRef.current.contains(target)) {
+        setShowPresencePopover(false);
+      }
+      if (newConvPopoverRef.current && !newConvPopoverRef.current.contains(target)) {
+        setShowNewConversationModal(false);
+      }
       if (membersPopoverRef.current && !membersPopoverRef.current.contains(target)) {
         setShowMembersPopover(false);
       }
@@ -623,13 +800,105 @@ export default function ChatApp({
       if (mentionPopoverRef.current && !mentionPopoverRef.current.contains(target)) {
         setShowMentionPopover(false);
       }
+      if (!(target instanceof Element) || !target.closest('[data-chat-msg-popover="true"]')) {
+        setReactionPickerMsgId(null);
+        setForwardMsgTarget(null);
+      }
+    };
+    const onEscape = (ev: KeyboardEvent) => {
+      if (ev.key !== 'Escape') return;
+      setShowPresencePopover(false);
+      setShowNewConversationModal(false);
+      setShowSettingsPopover(false);
+      setShowMembersPopover(false);
+      setReactionPickerMsgId(null);
+      setForwardMsgTarget(null);
+      setInlineMention(null);
+      setSlashQuery(null);
+      setPreviewModalImage(null);
     };
     document.addEventListener('mousedown', onOutside);
+    document.addEventListener('keydown', onEscape);
     return () => {
       unsubscribe();
       document.removeEventListener('mousedown', onOutside);
+      document.removeEventListener('keydown', onEscape);
     };
   }, []);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(CHAT_PRESENCE_STORAGE_KEY, presenceStatus);
+    } catch {
+      // ignore storage errors
+    }
+  }, [presenceStatus]);
+
+  useEffect(() => {
+    if (!showNewConversationModal) {
+      setContactSuggestions([]);
+      return;
+    }
+    const q = (newConvType === 'DIRECT_MESSAGE' ? newConvTitle : newConvMemberInput).trim();
+    if (q.length < 2) {
+      setContactSuggestions([]);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void bridge
+        .searchContacts(q)
+        .then((list) => {
+          if (cancelled) return;
+          setContactSuggestions(
+            list
+              .filter((c) => Boolean(c.email))
+              .slice(0, 5)
+              .map((c) => ({ name: c.name || c.email, email: c.email })),
+          );
+        })
+        .catch(() => {
+          if (!cancelled) setContactSuggestions([]);
+        });
+    }, 180);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [showNewConversationModal, newConvType, newConvTitle, newConvMemberInput]);
+
+  useEffect(() => {
+    if (!showMembersPopover) {
+      setMemberContactSuggestions([]);
+      return;
+    }
+    const q = newMemberEmailInput.trim();
+    if (q.length < 2) {
+      setMemberContactSuggestions([]);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void bridge
+        .searchContacts(q)
+        .then((list) => {
+          if (cancelled) return;
+          setMemberContactSuggestions(
+            list
+              .filter((c) => Boolean(c.email))
+              .slice(0, 5)
+              .map((c) => ({ name: c.name || c.email, email: c.email })),
+          );
+        })
+        .catch(() => {
+          if (!cancelled) setMemberContactSuggestions([]);
+        });
+    }, 180);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [showMembersPopover, newMemberEmailInput]);
 
   useEffect(() => {
     const incoming = data.chatSpaces || [];
@@ -710,8 +979,27 @@ export default function ChatApp({
     setShowMentionPopover(false);
     setShowEmojiPicker(false);
     setShowGifPicker(false);
-    setThreadSearchOpen(false);
-    setThreadSearchQuery('');
+    setActiveViewTab('chat');
+    setSharedFilter('all');
+    setEditingSpaceDetails(false);
+    setNewMemberEmailInput('');
+    setPendingAttachments([]);
+    setInlineMention(null);
+    setSlashQuery(null);
+    setOpenThreadDrawerName(null);
+    setThreadDrawerDraft('');
+    setReactionPickerMsgId(null);
+    setForwardMsgTarget(null);
+    setIsDraggingFiles(false);
+    const pendingSearch = pendingThreadSearchRef.current;
+    if (pendingSearch && pendingSearch.trim()) {
+      setThreadSearchOpen(true);
+      setThreadSearchQuery(pendingSearch.trim());
+      pendingThreadSearchRef.current = null;
+    } else {
+      setThreadSearchOpen(false);
+      setThreadSearchQuery('');
+    }
     setEditingMessageId(null);
     setEditingMessageText('');
     setSpaceMembers([]);
@@ -753,6 +1041,16 @@ export default function ChatApp({
     return Array.from(seen.values());
   }, [accounts, spaces]);
 
+  const chatEligibleAccounts = useMemo(
+    () => effectiveAccounts.filter((acc) => !isConsumerGmailAddress(acc.email || acc.id)),
+    [effectiveAccounts],
+  );
+
+  const allAccountEmails = useMemo(
+    () => effectiveAccounts.map((acc) => acc.email || acc.id).filter(Boolean),
+    [effectiveAccounts],
+  );
+
   // Ensure every account/project gets a visually distinct palette color (never all the same green).
   const accountColorMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -786,9 +1084,10 @@ export default function ChatApp({
       spaces.filter(
         (sp) =>
           (sp.unreadCount || 0) > 0 &&
+          !mutedSet.has(sp.id) &&
           (selectedAccountId === 'all' || normalizeAccountId(sp.accountId) === normalizeAccountId(selectedAccountId)),
       ).length,
-    [spaces, selectedAccountId],
+    [spaces, selectedAccountId, mutedSet],
   );
 
   const accountById = useMemo(() => {
@@ -874,6 +1173,7 @@ export default function ChatApp({
   const unreadByAccount = useMemo(() => {
     const map: Record<string, number> = {};
     for (const sp of spaces) {
+      if (mutedSet.has(sp.id)) continue;
       const key = normalizeAccountId(sp.accountId || sp.accountEmail);
       if (!key) continue;
       if ((sp.unreadCount || 0) > 0) {
@@ -881,7 +1181,7 @@ export default function ChatApp({
       }
     }
     return map;
-  }, [spaces]);
+  }, [spaces, mutedSet]);
 
   const filteredSpaces = useMemo(
     () =>
@@ -890,6 +1190,8 @@ export default function ChatApp({
         query: searchQuery,
         unreadOnly: spaceTab === 'unread',
         pinnedIds: pinnedSet,
+        mutedIds: mutedSet,
+        messagesBySpace,
         spaceType:
           spaceTab === 'direct'
             ? 'DIRECT_MESSAGE'
@@ -897,8 +1199,21 @@ export default function ChatApp({
               ? 'SPACE'
               : 'all',
       }),
-    [spaces, selectedAccountId, searchQuery, spaceTab, pinnedSet],
+    [spaces, selectedAccountId, searchQuery, spaceTab, pinnedSet, mutedSet, messagesBySpace],
   );
+
+  const groupedSpaces = useMemo(
+    () => groupChatSpacesByAccount(filteredSpaces),
+    [filteredSpaces],
+  );
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('workspace_chat_group_by_account_v1', groupByAccount ? 'true' : 'false');
+    } catch {
+      // ignore storage errors
+    }
+  }, [groupByAccount]);
 
   const activeSpace = useMemo(
     () =>
@@ -914,10 +1229,41 @@ export default function ChatApp({
   }, [activeSpace, formatCorporateAccountLabel]);
 
   const activeMessages = activeSpace ? messagesBySpace[activeSpace.id] || [] : [];
+  const threadSummaries = useMemo(
+    () => buildChatThreadSummaries(activeMessages),
+    [activeMessages],
+  );
+  const activeThreadDrawerSummary = useMemo(
+    () => (openThreadDrawerName ? threadSummaries.get(openThreadDrawerName) || null : null),
+    [openThreadDrawerName, threadSummaries],
+  );
+  const activeThreadDrawerMessages = useMemo(() => {
+    if (!openThreadDrawerName) return [] as GoogleChatMessage[];
+    if (activeThreadDrawerSummary) return activeThreadDrawerSummary.messages;
+    return activeMessages.filter(
+      (m) => m.threadName === openThreadDrawerName || m.id === openThreadDrawerName,
+    );
+  }, [openThreadDrawerName, activeThreadDrawerSummary, activeMessages]);
+  const sharedResources = useMemo(
+    () => extractSharedChatResources(activeMessages),
+    [activeMessages],
+  );
+  const filteredSharedResources = useMemo(
+    () =>
+      sharedFilter === 'all'
+        ? sharedResources
+        : sharedResources.filter((r) => r.kind === sharedFilter),
+    [sharedResources, sharedFilter],
+  );
   const visibleMessages = useMemo(
     () => (threadSearchQuery.trim() ? filterChatMessagesByQuery(activeMessages, threadSearchQuery) : activeMessages),
     [activeMessages, threadSearchQuery],
   );
+  const firstUnreadMessageId = useMemo(() => {
+    if (openedLastReadTimeMs === null || threadSearchQuery.trim()) return null;
+    const hit = visibleMessages.find((m) => !m.isFromMe && m.timestampMs > openedLastReadTimeMs);
+    return hit ? hit.id : null;
+  }, [visibleMessages, openedLastReadTimeMs, threadSearchQuery]);
   const activeDraftText = activeSpace ? draftBySpaceId[activeSpace.id] || '' : '';
 
   // Auto-grow composer textarea smoothly up to 180px
@@ -996,6 +1342,18 @@ export default function ChatApp({
   }, [showToast]);
 
   const handleSelectSpace = async (space: ChatSpace) => {
+    const trimmedSearch = searchQuery.trim();
+    if (trimmedSearch) {
+      const hit = findMatchingMessageSnippet(messagesBySpace[space.id], trimmedSearch);
+      pendingThreadSearchRef.current = hit ? trimmedSearch : null;
+    } else {
+      pendingThreadSearchRef.current = null;
+    }
+    if (space.unreadCount > 0) {
+      setOpenedLastReadTimeMs(typeof space.lastReadTimeMs === 'number' ? space.lastReadTimeMs : 0);
+    } else {
+      setOpenedLastReadTimeMs(null);
+    }
     setActiveSpaceId(space.id);
     setMobileShowThread(true);
     if (space.unreadCount > 0) {
@@ -1004,6 +1362,86 @@ export default function ChatApp({
       onUpdateChatSpaces?.(updated);
     }
   };
+
+  const handleJumpToNextUnread = useCallback(async () => {
+    const candidates = spaces.filter(
+      (sp) =>
+        (sp.unreadCount || 0) > 0 &&
+        !mutedSet.has(sp.id) &&
+        (selectedAccountId === 'all' || normalizeAccountId(sp.accountId) === normalizeAccountId(selectedAccountId)),
+    );
+    if (candidates.length === 0) return;
+    const currentIdx = candidates.findIndex((sp) => sp.id === activeSpaceId);
+    const nextSpace = candidates[(currentIdx + 1) % candidates.length] || candidates[0];
+    if (!nextSpace) return;
+    setOpenedLastReadTimeMs(
+      nextSpace.unreadCount > 0 && typeof nextSpace.lastReadTimeMs === 'number'
+        ? nextSpace.lastReadTimeMs
+        : null,
+    );
+    setActiveSpaceId(nextSpace.id);
+    setMobileShowThread(true);
+    if (nextSpace.unreadCount > 0) {
+      const updated = await bridge.markChatSpaceRead(nextSpace.id);
+      setSpaces(updated);
+      onUpdateChatSpaces?.(updated);
+    }
+    if (typeof window !== 'undefined') {
+      window.requestAnimationFrame(() => textareaRef.current?.focus());
+    }
+  }, [spaces, selectedAccountId, activeSpaceId, mutedSet, onUpdateChatSpaces]);
+
+  const handleScheduleMeetingFromChat = useCallback(
+    (msg?: GoogleChatMessage) => {
+      if (!activeSpace) return;
+      if (!onOpenApp) {
+        showToast?.('Abra o Google Agenda para criar a reunião.');
+        return;
+      }
+      const title = msg
+        ? `Conversa: ${activeSpace.displayName}`
+        : `Reunião: ${activeSpace.displayName}`;
+      const snippet = msg?.text ? `\n\nContexto:\n${stripChatMarkupForPreview(msg.text).slice(0, 280)}` : '';
+      const guestEmails =
+        msg?.senderEmail && msg.senderEmail.includes('@') && !msg.isFromMe
+          ? [msg.senderEmail]
+          : undefined;
+      onOpenApp('calendar', {
+        eventDraft: {
+          title,
+          description: `Agendado a partir do Google Chat (${activeSpace.displayName}).${snippet}`,
+          accountId: activeSpace.accountId,
+          accountEmail: activeSpace.accountEmail,
+          guestEmails,
+        },
+      });
+    },
+    [activeSpace, onOpenApp, showToast],
+  );
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      const key = e.key.toLowerCase();
+      if (key === 'u') {
+        e.preventDefault();
+        void handleJumpToNextUnread();
+        return;
+      }
+      if (key === 'arrowdown' || key === 'arrowup') {
+        if (filteredSpaces.length === 0) return;
+        e.preventDefault();
+        const curIdx = filteredSpaces.findIndex((s) => s.id === activeSpaceId);
+        const delta = key === 'arrowdown' ? 1 : -1;
+        const nextIdx =
+          curIdx === -1 ? 0 : (curIdx + delta + filteredSpaces.length) % filteredSpaces.length;
+        const next = filteredSpaces[nextIdx];
+        if (next) void handleSelectSpace(next);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [filteredSpaces, activeSpaceId, handleJumpToNextUnread]);
 
   const handleMarkAllRead = async () => {
     const updated = await bridge.markAllChatSpacesRead(selectedAccountId);
@@ -1089,15 +1527,243 @@ export default function ChatApp({
     }
   };
 
+  const ingestAttachmentFiles = useCallback(
+    async (files: FileList | File[]) => {
+      const list = Array.from(files || []);
+      if (list.length === 0) return;
+      const room = Math.max(0, MAX_CHAT_ATTACHMENTS - pendingAttachments.length);
+      if (room <= 0) {
+        showToast?.(`Limite de ${MAX_CHAT_ATTACHMENTS} anexos por mensagem atingido.`);
+        return;
+      }
+      const nextItems: PendingChatAttachment[] = [];
+      for (const file of list.slice(0, room)) {
+        if (file.size > MAX_CHAT_ATTACHMENT_BYTES) {
+          showToast?.(`"${file.name}" excede o limite de 10 MB.`);
+          continue;
+        }
+        try {
+          const [bytes, previewDataUrl] = await Promise.all([
+            readFileAsBytes(file),
+            readImagePreviewDataUrl(file),
+          ]);
+          nextItems.push({
+            id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            name: file.name || `anexo-${Date.now()}.png`,
+            mimeType: file.type || 'application/octet-stream',
+            sizeBytes: file.size,
+            previewDataUrl,
+            bytes,
+          });
+        } catch {
+          showToast?.(`Não foi possível ler "${file.name}".`);
+        }
+      }
+      if (nextItems.length > 0) {
+        setPendingAttachments((prev) => [...prev, ...nextItems].slice(0, MAX_CHAT_ATTACHMENTS));
+      }
+    },
+    [pendingAttachments.length, showToast],
+  );
+
+  const handlePasteInComposer = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = Array.from(e.clipboardData?.items || []);
+    const imageFiles = items
+      .filter((it) => it.kind === 'file' && it.type.startsWith('image/'))
+      .map((it) => it.getAsFile())
+      .filter((f): f is File => Boolean(f));
+    if (imageFiles.length > 0) {
+      e.preventDefault();
+      void ingestAttachmentFiles(imageFiles);
+      showToast?.('Imagem colada como anexo.');
+    }
+  };
+
+  const executeSlashCommand = useCallback(
+    async (command: ChatSlashCommandKind, args: string) => {
+      if (!activeSpace) return;
+      setDraftText(activeSpace.id, '');
+      setSlashQuery(null);
+      if (command === 'meet') {
+        handleStartMeetCall();
+        return;
+      }
+      if (command === 'agendar') {
+        if (onOpenApp) {
+          onOpenApp('calendar', {
+            eventDraft: {
+              title: args || `Reunião: ${activeSpace.displayName}`,
+              description: `Agendado via /agendar no Google Chat (${activeSpace.displayName}).`,
+              accountId: activeSpace.accountId,
+              accountEmail: activeSpace.accountEmail,
+            },
+          });
+        } else {
+          showToast?.('Abra o Google Agenda para criar o evento.');
+        }
+        return;
+      }
+      if (command === 'tarefa') {
+        const title = args || `Tarefa de ${activeSpace.displayName}`;
+        try {
+          const [tasks, lists] = await Promise.all([bridge.getTasks('all'), bridge.getTaskLists()]);
+          const targetList =
+            lists.find((l) => normalizeAccountId(l.accountId || '') === normalizeAccountId(activeSpace.accountId)) ||
+            lists[0];
+          const newTask = {
+            id: `t_chat_${Date.now()}`,
+            listId: targetList?.id || 'default',
+            title: title.slice(0, 120),
+            details: `Criada via /tarefa em ${activeSpace.displayName} (${activeSpace.accountEmail})`,
+            completed: false,
+            date: new Date().toISOString().split('T')[0],
+            accountId: activeSpace.accountId,
+            accountEmail: activeSpace.accountEmail,
+          };
+          await bridge.saveAllTasks([newTask, ...tasks]);
+          await onRefreshDashboard?.();
+          showToast?.(`Tarefa "${title}" criada.`);
+        } catch {
+          showToast?.('Não foi possível criar a tarefa agora.');
+        }
+        return;
+      }
+      if (command === 'gif') {
+        setShowGifPicker(true);
+        setGifCategory('Todas');
+        setGifSearchQuery(args);
+      }
+    },
+    [activeSpace, setDraftText, onOpenApp, onRefreshDashboard, showToast],
+  );
+
+  const handleComposerChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
+    if (!activeSpace) return;
+    const val = e.target.value;
+    const cursor = e.target.selectionStart ?? val.length;
+    setDraftText(activeSpace.id, val);
+    const mentionHit = detectInlineMentionQuery(val, cursor);
+    if (mentionHit) {
+      setInlineMention(mentionHit);
+      setSlashQuery(null);
+      if (spaceMembers.length === 0) void ensureMembersLoaded(activeSpace.id);
+      return;
+    }
+    setInlineMention(null);
+    const slashMatch = val.match(/^\/([a-z]*)$/i);
+    if (slashMatch) {
+      setSlashQuery(slashMatch[1].toLowerCase());
+    } else {
+      setSlashQuery(null);
+    }
+  };
+
+  const applyInlineMentionCandidate = (handle: string) => {
+    if (!activeSpace || !inlineMention) return;
+    const current = draftBySpaceId[activeSpace.id] || '';
+    const before = current.slice(0, inlineMention.start);
+    const after = current.slice(inlineMention.end);
+    const inserted = `${handle} `;
+    const nextText = `${before}${inserted}${after}`;
+    setDraftText(activeSpace.id, nextText);
+    setInlineMention(null);
+    const nextPos = before.length + inserted.length;
+    window.requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(nextPos, nextPos);
+    });
+  };
+
+  const submitThreadDrawerReply = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeSpace || !openThreadDrawerName || !threadDrawerDraft.trim() || isSending) return;
+    setIsSending(true);
+    try {
+      const res = await bridge.sendChatMessage(activeSpace.id, threadDrawerDraft, {
+        threadName: openThreadDrawerName,
+      });
+      if (res.success) {
+        setThreadDrawerDraft('');
+        setSpaces(res.spaces);
+        setMessagesBySpace((prev) => ({ ...prev, [activeSpace.id]: res.messages }));
+        onUpdateChatSpaces?.(res.spaces);
+      }
+    } catch (err) {
+      showToast?.(err instanceof Error ? err.message : 'Falha ao responder no tópico.');
+    } finally {
+      setIsSending(false);
+    }
+  };
+
+  const handleConfirmForwardMessage = async (targetSpace: ChatSpace) => {
+    if (!forwardMsgTarget || forwardingBusy) return;
+    setForwardingBusy(true);
+    try {
+      const res = await bridge.forwardChatMessage(forwardMsgTarget, targetSpace.id, forwardNote);
+      if (res.success) {
+        setSpaces(res.spaces);
+        setMessagesBySpace((prev) => ({ ...prev, [targetSpace.id]: res.messages }));
+        onUpdateChatSpaces?.(res.spaces);
+        setForwardMsgTarget(null);
+        setForwardSearchQuery('');
+        setForwardNote('');
+        showToast?.(`Mensagem encaminhada para ${targetSpace.displayName}.`);
+      }
+    } catch (err) {
+      showToast?.(err instanceof Error ? err.message : 'Falha ao encaminhar mensagem.');
+    } finally {
+      setForwardingBusy(false);
+    }
+  };
+
+  const jumpToSharedMessage = (messageId: string) => {
+    setActiveViewTab('chat');
+    window.requestAnimationFrame(() => {
+      window.setTimeout(() => {
+        const el = messagesContainerRef.current?.querySelector<HTMLElement>(
+          `[data-message-id="${CSS.escape(messageId)}"]`,
+        );
+        if (el) {
+          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          setHighlightedMessageId(messageId);
+          window.setTimeout(() => {
+            setHighlightedMessageId((cur) => (cur === messageId ? null : cur));
+          }, 1800);
+        }
+      }, 60);
+    });
+  };
+
   const submitChatMessage = async () => {
-    if (!activeSpace || !activeDraftText.trim() || isSending) return;
+    if (!activeSpace || (!activeDraftText.trim() && pendingAttachments.length === 0) || isSending) return;
+    if (pendingAttachments.length === 0) {
+      const slash = parseChatSlashCommand(activeDraftText);
+      if (slash) {
+        await executeSlashCommand(slash.command, slash.args);
+        return;
+      }
+    }
     const targetSpaceId = activeSpace.id;
     const textToSend = activeDraftText;
+    const attsToSend = pendingAttachments;
     const targetThreadName = replyThread?.threadName;
     setIsSending(true);
     try {
       const result = await bridge.sendChatMessage(targetSpaceId, textToSend, {
         threadName: targetThreadName,
+        ...(attsToSend.length > 0
+          ? {
+              attachments: attsToSend.map((a) => ({
+                name: a.name,
+                mimeType: a.mimeType,
+                sizeBytes: a.sizeBytes,
+                previewDataUrl: a.previewDataUrl,
+                bytes: a.bytes,
+              })),
+            }
+          : {}),
       });
       if (result.success) {
         setDraftBySpaceId((prev) => {
@@ -1105,6 +1771,9 @@ export default function ChatApp({
           delete next[targetSpaceId];
           return next;
         });
+        setPendingAttachments([]);
+        setInlineMention(null);
+        setSlashQuery(null);
         setReplyThread(null);
         setShowDraftPreview(false);
         setShowLinkPopover(false);
@@ -1274,14 +1943,17 @@ export default function ChatApp({
     if (!cleanTitle || creatingConversation) return;
     setCreatingConversation(true);
     try {
+      const pool = chatEligibleAccounts.length > 0 ? chatEligibleAccounts : effectiveAccounts;
       const targetAccount =
         newConvAccountId ||
-        (selectedAccountId !== 'all' ? selectedAccountId : effectiveAccounts[0]?.id);
+        (selectedAccountId !== 'all' ? selectedAccountId : pool[0]?.id);
       const res = await bridge.createChatSpace({
         displayName: cleanTitle,
         spaceType: newConvType,
         accountId: targetAccount,
         recipientEmail: newConvType === 'DIRECT_MESSAGE' && cleanTitle.includes('@') ? cleanTitle : undefined,
+        description: newConvType === 'SPACE' && newConvDescription.trim() ? newConvDescription.trim() : undefined,
+        memberEmails: newConvType === 'SPACE' && newConvMembers.length > 0 ? newConvMembers : undefined,
       });
       setSpaces(res.spaces);
       setMessagesBySpace((prev) => ({ ...prev, [res.space.id]: prev[res.space.id] || [] }));
@@ -1290,11 +1962,90 @@ export default function ChatApp({
       onUpdateChatSpaces?.(res.spaces);
       setShowNewConversationModal(false);
       setNewConvTitle('');
-      showToast?.(newConvType === 'DIRECT_MESSAGE' ? `Conversa com "${res.space.displayName}" iniciada.` : `Espaço "${res.space.displayName}" criado.`);
+      setNewConvDescription('');
+      setNewConvMemberInput('');
+      setNewConvMembers([]);
+      if (res.remoteError) {
+        showToast?.(`Conversa criada localmente (${res.remoteError}).`);
+      } else {
+        showToast?.(
+          newConvType === 'DIRECT_MESSAGE'
+            ? `Conversa com "${res.space.displayName}" iniciada.`
+            : `Espaço "${res.space.displayName}" criado.`,
+        );
+      }
     } catch (err) {
       showToast?.(err instanceof Error ? err.message : 'Não foi possível criar a conversa.');
     } finally {
       setCreatingConversation(false);
+    }
+  };
+
+  const handleSaveSpaceDetails = async () => {
+    if (!activeSpace || savingSpaceDetails) return;
+    const nextName = spaceNameDraft.trim();
+    if (!nextName) return;
+    setSavingSpaceDetails(true);
+    try {
+      const res = await bridge.renameChatSpace(activeSpace.id, {
+        displayName: nextName,
+        description: spaceDescDraft,
+      });
+      if (res.success) {
+        setSpaces(res.spaces);
+        onUpdateChatSpaces?.(res.spaces);
+        setEditingSpaceDetails(false);
+        showToast?.('Espaço atualizado.');
+      } else {
+        showToast?.(res.error || 'Não foi possível atualizar o espaço.');
+      }
+    } finally {
+      setSavingSpaceDetails(false);
+    }
+  };
+
+  const handleAddMemberToSpace = async (emailOverride?: string) => {
+    if (!activeSpace || mutatingMember) return;
+    const email = (emailOverride ?? newMemberEmailInput).trim().toLowerCase();
+    if (!email.includes('@')) {
+      showToast?.('Informe um e-mail válido para adicionar.');
+      return;
+    }
+    setMutatingMember(true);
+    try {
+      const res = await bridge.addChatSpaceMember(activeSpace.id, email);
+      if (res.success) {
+        setSpaceMembers(res.members);
+        setNewMemberEmailInput('');
+        setMemberContactSuggestions([]);
+        const refreshed = await bridge.getChatSpaces();
+        setSpaces(refreshed);
+        onUpdateChatSpaces?.(refreshed);
+        showToast?.(`${email} adicionado ao espaço.`);
+      } else {
+        showToast?.(res.error || 'Não foi possível adicionar o participante.');
+      }
+    } finally {
+      setMutatingMember(false);
+    }
+  };
+
+  const handleRemoveMemberFromSpace = async (member: ChatSpaceMember) => {
+    if (!activeSpace || !member.membershipName || mutatingMember) return;
+    setMutatingMember(true);
+    try {
+      const res = await bridge.removeChatSpaceMember(activeSpace.id, member.membershipName);
+      if (res.success) {
+        setSpaceMembers(res.members);
+        const refreshed = await bridge.getChatSpaces();
+        setSpaces(refreshed);
+        onUpdateChatSpaces?.(refreshed);
+        showToast?.(`${member.displayName} removido do espaço.`);
+      } else {
+        showToast?.(res.error || 'Não foi possível remover o participante.');
+      }
+    } finally {
+      setMutatingMember(false);
     }
   };
 
@@ -1438,6 +2189,28 @@ export default function ChatApp({
       }
     }
 
+    if (e.key === 'Escape') {
+      if (inlineMention || slashQuery !== null) {
+        e.preventDefault();
+        setInlineMention(null);
+        setSlashQuery(null);
+        return;
+      }
+    }
+
+    if ((e.key === 'Enter' || e.key === 'Tab') && !e.shiftKey) {
+      if (inlineMention && inlineMentionCandidates.length > 0) {
+        e.preventDefault();
+        applyInlineMentionCandidate(inlineMentionCandidates[0].handle);
+        return;
+      }
+      if (slashQuery !== null && filteredSlashCommands.length > 0 && e.key === 'Enter') {
+        e.preventDefault();
+        void executeSlashCommand(filteredSlashCommands[0].command, '');
+        return;
+      }
+    }
+
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       void submitChatMessage();
@@ -1471,6 +2244,18 @@ export default function ChatApp({
     [syncMeta.accountDiagnostics, selectedAccountId, hasWorkspaceCorporateAccount],
   );
 
+  const disconnectedCorporateAccounts = useMemo(() => {
+    const covered = new Set(chatConfigAlerts.map((a) => normalizeAccountId(a.accountId || a.accountEmail)));
+    return accounts.filter((acc) => {
+      if (acc.provider !== 'google') return false;
+      if (isConsumerGmailAddress(acc.email || acc.id)) return false;
+      if (acc.status !== 'disconnected' && acc.status !== 'permission_needed') return false;
+      const norm = normalizeAccountId(acc.id || acc.email);
+      if (selectedAccountId !== 'all' && norm !== normalizeAccountId(selectedAccountId)) return false;
+      return !covered.has(norm);
+    });
+  }, [accounts, chatConfigAlerts, selectedAccountId]);
+
   const filteredReactionGifs = useMemo(() => {
     const q = gifSearchQuery.trim().toLowerCase();
     return CHAT_REACTION_GIFS.filter((gif) => {
@@ -1495,6 +2280,47 @@ export default function ChatApp({
     const q = mentionQuery.trim().toLowerCase();
     return q ? items.filter((it) => `${it.label} ${it.handle}`.toLowerCase().includes(q)) : items;
   }, [spaceMembers, mentionQuery]);
+
+  const inlineMentionCandidates = useMemo(() => {
+    if (!inlineMention) return [];
+    const items: Array<{ label: string; handle: string; role?: string }> = [
+      { label: 'Todos do espaço', handle: '@todos', role: 'Notifica o grupo' },
+    ];
+    for (const m of spaceMembers) {
+      const cleanName = (m.displayName || '').split('·')[0].trim();
+      if (!cleanName || cleanName.toLowerCase().startsWith('você')) continue;
+      const handle = `@${cleanName.replace(/\s+/g, '.')}`;
+      items.push({ label: cleanName, handle, role: m.role });
+    }
+    const q = inlineMention.query.trim().toLowerCase();
+    return q ? items.filter((it) => `${it.label} ${it.handle}`.toLowerCase().includes(q)) : items;
+  }, [spaceMembers, inlineMention]);
+
+  const filteredSlashCommands = useMemo(() => {
+    if (slashQuery === null) return [];
+    const q = slashQuery.trim().toLowerCase();
+    return q
+      ? CHAT_SLASH_COMMANDS.filter((c) => c.command.includes(q) || c.description.toLowerCase().includes(q))
+      : [...CHAT_SLASH_COMMANDS];
+  }, [slashQuery]);
+
+  const activeSpaceAccountAlert = useMemo(() => {
+    if (!activeSpace) return null;
+    const normAcc = normalizeAccountId(activeSpace.accountId || activeSpace.accountEmail);
+    const diag = syncMeta.accountDiagnostics.find(
+      (d) =>
+        normalizeAccountId(d.accountId || d.accountEmail) === normAcc &&
+        (d.status === 'disconnected' ||
+          d.status === 'needs_chat_permission' ||
+          d.status === 'needs_readstate_permission'),
+    );
+    if (diag) return { email: diag.accountEmail, message: diag.message };
+    const accRec = accounts.find((a) => normalizeAccountId(a.id || a.email) === normAcc);
+    if (accRec && accRec.provider === 'google' && (accRec.status === 'disconnected' || accRec.status === 'permission_needed')) {
+      return { email: accRec.email, message: 'Sessão expirada nesta conta. Reconecte para enviar mensagens.' };
+    }
+    return null;
+  }, [activeSpace, syncMeta.accountDiagnostics, accounts]);
 
   const surfaceBg = isDarkMode ? 'bg-[#12161e] text-[#e8eaed]' : 'bg-[#f8fafd] text-[#1f1f1f]';
   const cardBg = isDarkMode ? 'bg-[#191f2a] border-white/10' : 'bg-white border-black/10';
@@ -1543,6 +2369,79 @@ export default function ChatApp({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          <div ref={presencePopoverRef} className="relative">
+            {(() => {
+              const current = CHAT_PRESENCE_OPTIONS.find((p) => p.id === presenceStatus) || CHAT_PRESENCE_OPTIONS[0];
+              return (
+                <>
+                  <button
+                    type="button"
+                    data-testid="chat-presence-selector"
+                    onClick={() => setShowPresencePopover((v) => !v)}
+                    aria-label={`Status de presença: ${current.label}`}
+                    title={`Presença: ${current.label}`}
+                    className={`inline-flex items-center gap-1.5 h-9 px-3 rounded-full border text-xs font-medium transition-colors cursor-pointer ${
+                      isDarkMode
+                        ? 'border-white/15 bg-white/[0.06] hover:bg-white/[0.12] text-white'
+                        : 'border-black/10 bg-gray-100 hover:bg-gray-200 text-[#1f1f1f]'
+                    }`}
+                  >
+                    <span
+                      className="w-2 h-2 rounded-full shrink-0"
+                      style={{ backgroundColor: current.dotColor }}
+                      aria-hidden="true"
+                    />
+                    <span className="hidden sm:inline">{current.shortLabel}</span>
+                    <ChevronDown className="w-3.5 h-3.5 opacity-65 shrink-0" aria-hidden="true" />
+                  </button>
+                  {showPresencePopover && (
+                    <div
+                      data-testid="chat-presence-popover"
+                      className={`absolute right-0 top-full mt-2 w-56 rounded-2xl border shadow-2xl z-50 p-1.5 space-y-0.5 ${
+                        isDarkMode ? 'bg-[#191f2a] border-white/15 text-white' : 'bg-white border-black/10 text-[#1f1f1f]'
+                      }`}
+                    >
+                      {CHAT_PRESENCE_OPTIONS.map((opt) => {
+                        const active = opt.id === presenceStatus;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => {
+                              setPresenceStatus(opt.id);
+                              setShowPresencePopover(false);
+                              showToast?.(`Status alterado para ${opt.label}.`);
+                            }}
+                            className={`w-full text-left px-2.5 py-2 rounded-xl flex items-start gap-2.5 transition-colors cursor-pointer ${
+                              active
+                                ? isDarkMode
+                                  ? 'bg-white/12'
+                                  : 'bg-[#e8f0fe]'
+                                : isDarkMode
+                                  ? 'hover:bg-white/[0.06]'
+                                  : 'hover:bg-black/[0.04]'
+                            }`}
+                          >
+                            <span
+                              className="w-2.5 h-2.5 rounded-full mt-1 shrink-0"
+                              style={{ backgroundColor: opt.dotColor }}
+                              aria-hidden="true"
+                            />
+                            <span className="min-w-0 flex-1">
+                              <span className="block text-xs font-semibold leading-tight">{opt.label}</span>
+                              <span className={`block text-[10px] leading-tight mt-0.5 ${mutedText}`}>{opt.description}</span>
+                            </span>
+                            {active && <Check className="w-3.5 h-3.5 mt-0.5 shrink-0 text-[#1a73e8] dark:text-[#8ab4f8]" />}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </>
+              );
+            })()}
+          </div>
+
           <button
             type="button"
             onClick={handleSync}
@@ -1630,12 +2529,39 @@ export default function ChatApp({
       </header>
 
       {/* Prerequisite & diagnostic alerts */}
-      {chatConfigAlerts.length > 0 && (
+      {(chatConfigAlerts.length > 0 || disconnectedCorporateAccounts.length > 0) && (
         <div
           className={`px-3 sm:px-5 py-2.5 border-b space-y-2 shrink-0 ${borderClass} ${
             isDarkMode ? 'bg-amber-500/10' : 'bg-amber-50'
           }`}
         >
+          {disconnectedCorporateAccounts.map((acc) => (
+            <div
+              key={`disc_${acc.id}`}
+              data-testid={`chat-disconnected-alert-${acc.id}`}
+              className="flex flex-wrap items-center justify-between gap-2 text-xs sm:text-sm"
+            >
+              <div className="flex items-start gap-2 min-w-0 flex-1">
+                <AlertTriangle
+                  className="w-4 h-4 mt-0.5 shrink-0 text-amber-600 dark:text-amber-400"
+                  aria-hidden="true"
+                />
+                <p className="min-w-0">
+                  <span className="font-semibold">{acc.email}: </span>
+                  Sessão expirada ou desconectada. Reconecte para voltar a receber e enviar mensagens desta conta.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={isAddingAccount}
+                onClick={() => handleAddAccount(acc.email)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[34px] rounded-full bg-amber-600 hover:bg-amber-700 text-white text-xs font-medium cursor-pointer disabled:opacity-50 shrink-0"
+              >
+                <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                Reconectar
+              </button>
+            </div>
+          ))}
           {chatConfigAlerts.map((alert) => (
             <div
               key={alert.accountId}
@@ -1740,19 +2666,301 @@ export default function ChatApp({
                   }`}
                 />
               </div>
-              <button
-                type="button"
-                data-testid="chat-new-conversation-btn"
-                onClick={() => {
-                  setNewConvAccountId(selectedAccountId !== 'all' ? selectedAccountId : effectiveAccounts[0]?.id || '');
-                  setShowNewConversationModal(true);
-                }}
-                aria-label="Nova conversa"
-                title="Nova conversa ou espaço"
-                className="w-9 h-9 rounded-full bg-[#1a73e8] hover:bg-[#1557b0] text-white flex items-center justify-center shrink-0 transition-colors cursor-pointer shadow-xs"
-              >
-                <Plus className="w-4 h-4" aria-hidden="true" />
-              </button>
+              <div ref={newConvPopoverRef} className="relative shrink-0">
+                <button
+                  type="button"
+                  data-testid="chat-new-conversation-btn"
+                  aria-expanded={showNewConversationModal}
+                  onClick={() => {
+                    const pool = chatEligibleAccounts.length > 0 ? chatEligibleAccounts : effectiveAccounts;
+                    setNewConvAccountId(
+                      selectedAccountId !== 'all' ? selectedAccountId : pool[0]?.id || '',
+                    );
+                    setShowNewConversationModal((v) => !v);
+                  }}
+                  aria-label="Nova conversa"
+                  title="Nova conversa ou espaço"
+                  className="w-9 h-9 rounded-full bg-[#1a73e8] hover:bg-[#1557b0] text-white flex items-center justify-center shrink-0 transition-colors cursor-pointer shadow-xs"
+                >
+                  <Plus className="w-4 h-4" aria-hidden="true" />
+                </button>
+
+                {showNewConversationModal && (
+                  <form
+                    data-testid="chat-new-conversation-popover"
+                    onSubmit={handleCreateConversation}
+                    className={`absolute right-0 top-full mt-2 w-[310px] sm:w-[330px] rounded-2xl border shadow-2xl z-50 p-4 space-y-3 ${cardBg}`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="text-sm font-semibold">Nova conversa</h3>
+                      <button
+                        type="button"
+                        aria-label="Fechar nova conversa"
+                        onClick={() => setShowNewConversationModal(false)}
+                        className="w-7 h-7 rounded-full flex items-center justify-center hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-1 p-1 rounded-full bg-black/[0.04] dark:bg-white/[0.06]">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setNewConvType('DIRECT_MESSAGE');
+                          setContactSuggestions([]);
+                        }}
+                        className={`py-1.5 rounded-full text-xs font-semibold transition-colors cursor-pointer ${
+                          newConvType === 'DIRECT_MESSAGE'
+                            ? isDarkMode
+                              ? 'bg-white/15 text-white'
+                              : 'bg-white text-[#1a73e8] shadow-xs'
+                            : mutedText
+                        }`}
+                      >
+                        Mensagem direta
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setNewConvType('SPACE');
+                          setContactSuggestions([]);
+                        }}
+                        className={`py-1.5 rounded-full text-xs font-semibold transition-colors cursor-pointer ${
+                          newConvType === 'SPACE'
+                            ? isDarkMode
+                              ? 'bg-white/15 text-white'
+                              : 'bg-white text-[#1a73e8] shadow-xs'
+                            : mutedText
+                        }`}
+                      >
+                        Novo espaço
+                      </button>
+                    </div>
+
+                    {(chatEligibleAccounts.length > 0 ? chatEligibleAccounts : effectiveAccounts).length > 0 && (
+                      <div className="space-y-1.5">
+                        <span className={`text-[11px] font-medium ${mutedText}`}>Conta de origem</span>
+                        <div className="flex flex-wrap gap-1.5">
+                          {(chatEligibleAccounts.length > 0 ? chatEligibleAccounts : effectiveAccounts).map((acc) => {
+                            const pool = chatEligibleAccounts.length > 0 ? chatEligibleAccounts : effectiveAccounts;
+                            const active = (newConvAccountId || pool[0]?.id) === acc.id;
+                            const corpColor = formatCorporateAccountLabel(acc.email || acc.id, acc.color).color;
+                            return (
+                              <button
+                                key={acc.id}
+                                type="button"
+                                onClick={() => setNewConvAccountId(acc.id)}
+                                style={
+                                  active
+                                    ? {
+                                        backgroundColor: `${corpColor}20`,
+                                        borderColor: corpColor,
+                                        color: isDarkMode ? '#ffffff' : corpColor,
+                                      }
+                                    : undefined
+                                }
+                                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-medium transition-colors cursor-pointer ${
+                                  active
+                                    ? ''
+                                    : isDarkMode
+                                      ? 'border-white/15 text-white/80'
+                                      : 'border-gray-200 text-gray-700'
+                                }`}
+                              >
+                                <span className="w-2 h-2 rounded-full" style={{ backgroundColor: corpColor }} />
+                                <span>{formatUnifiedAccountPillLabel(acc.email || acc.id, allAccountEmails)}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="space-y-1 relative">
+                      <label className={`text-[11px] font-medium block ${mutedText}`}>
+                        {newConvType === 'DIRECT_MESSAGE' ? 'E-mail ou nome do contato' : 'Nome do espaço'}
+                      </label>
+                      <input
+                        type="text"
+                        autoFocus
+                        required
+                        value={newConvTitle}
+                        onChange={(e) => setNewConvTitle(e.target.value)}
+                        placeholder={
+                          newConvType === 'DIRECT_MESSAGE'
+                            ? 'camila@empresa.com'
+                            : 'Ex: Projeto Lançamento'
+                        }
+                        className={`w-full px-3 py-2 rounded-xl border text-xs outline-none ${
+                          isDarkMode
+                            ? 'bg-white/5 border-white/15 text-white focus:border-[#8ab4f8]'
+                            : 'bg-gray-50 border-gray-200 text-[#1f1f1f] focus:bg-white focus:border-[#1a73e8]'
+                        }`}
+                      />
+                      {newConvType === 'DIRECT_MESSAGE' && contactSuggestions.length > 0 && (
+                        <div
+                          className={`rounded-xl border p-1 space-y-0.5 max-h-36 overflow-y-auto ${
+                            isDarkMode ? 'bg-[#12161e] border-white/15' : 'bg-white border-black/10'
+                          }`}
+                        >
+                          {contactSuggestions.map((c) => (
+                            <button
+                              key={c.email}
+                              type="button"
+                              onClick={() => {
+                                setNewConvTitle(c.email);
+                                setContactSuggestions([]);
+                              }}
+                              className="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+                            >
+                              <div className="text-xs font-medium truncate">{c.name}</div>
+                              <div className={`text-[10px] truncate ${mutedText}`}>{c.email}</div>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    {newConvType === 'SPACE' && (
+                      <>
+                        <div className="space-y-1">
+                          <label className={`text-[11px] font-medium block ${mutedText}`}>
+                            Descrição (opcional)
+                          </label>
+                          <input
+                            type="text"
+                            value={newConvDescription}
+                            onChange={(e) => setNewConvDescription(e.target.value)}
+                            placeholder="Objetivo ou regras do espaço"
+                            className={`w-full px-3 py-2 rounded-xl border text-xs outline-none ${
+                              isDarkMode
+                                ? 'bg-white/5 border-white/15 text-white focus:border-[#8ab4f8]'
+                                : 'bg-gray-50 border-gray-200 text-[#1f1f1f] focus:bg-white focus:border-[#1a73e8]'
+                            }`}
+                          />
+                        </div>
+
+                        <div className="space-y-1.5">
+                          <label className={`text-[11px] font-medium block ${mutedText}`}>
+                            Adicionar participantes (opcional)
+                          </label>
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              type="email"
+                              value={newConvMemberInput}
+                              onChange={(e) => setNewConvMemberInput(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  const clean = newConvMemberInput.trim().toLowerCase();
+                                  if (clean.includes('@') && !newConvMembers.includes(clean)) {
+                                    setNewConvMembers((prev) => [...prev, clean]);
+                                    setNewConvMemberInput('');
+                                    setContactSuggestions([]);
+                                  }
+                                }
+                              }}
+                              placeholder="nome@empresa.com"
+                              className={`flex-1 min-w-0 px-3 py-1.5 rounded-xl border text-xs outline-none ${
+                                isDarkMode
+                                  ? 'bg-white/5 border-white/15 text-white'
+                                  : 'bg-gray-50 border-gray-200 text-[#1f1f1f]'
+                              }`}
+                            />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const clean = newConvMemberInput.trim().toLowerCase();
+                                if (clean.includes('@') && !newConvMembers.includes(clean)) {
+                                  setNewConvMembers((prev) => [...prev, clean]);
+                                  setNewConvMemberInput('');
+                                  setContactSuggestions([]);
+                                }
+                              }}
+                              aria-label="Adicionar e-mail à lista"
+                              className="w-8 h-8 rounded-full border border-black/10 dark:border-white/15 flex items-center justify-center hover:bg-black/5 dark:hover:bg-white/10 shrink-0 cursor-pointer"
+                            >
+                              <Plus className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                          {contactSuggestions.length > 0 && (
+                            <div
+                              className={`rounded-xl border p-1 space-y-0.5 max-h-28 overflow-y-auto ${
+                                isDarkMode ? 'bg-[#12161e] border-white/15' : 'bg-white border-black/10'
+                              }`}
+                            >
+                              {contactSuggestions.map((c) => (
+                                <button
+                                  key={c.email}
+                                  type="button"
+                                  onClick={() => {
+                                    const lower = c.email.toLowerCase();
+                                    if (!newConvMembers.includes(lower)) {
+                                      setNewConvMembers((prev) => [...prev, lower]);
+                                    }
+                                    setNewConvMemberInput('');
+                                    setContactSuggestions([]);
+                                  }}
+                                  className="w-full text-left px-2.5 py-1.5 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+                                >
+                                  <div className="text-xs font-medium truncate">{c.name}</div>
+                                  <div className={`text-[10px] truncate ${mutedText}`}>{c.email}</div>
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                          {newConvMembers.length > 0 && (
+                            <div className="flex flex-wrap gap-1 pt-0.5">
+                              {newConvMembers.map((email) => (
+                                <span
+                                  key={email}
+                                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium border ${
+                                    isDarkMode ? 'bg-white/10 border-white/15' : 'bg-gray-100 border-black/10'
+                                  }`}
+                                >
+                                  <span className="truncate max-w-[160px]">{email}</span>
+                                  <button
+                                    type="button"
+                                    aria-label={`Remover ${email}`}
+                                    onClick={() =>
+                                      setNewConvMembers((prev) => prev.filter((item) => item !== email))
+                                    }
+                                    className="opacity-65 hover:opacity-100 cursor-pointer"
+                                  >
+                                    <X className="w-2.5 h-2.5" />
+                                  </button>
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      </>
+                    )}
+
+                    <div className="flex items-center justify-end gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setShowNewConversationModal(false)}
+                        className={`px-3 py-1.5 rounded-full text-xs font-medium ${mutedText} hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer`}
+                      >
+                        Cancelar
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={!newConvTitle.trim() || creatingConversation}
+                        className="px-4 py-1.5 rounded-full bg-[#1a73e8] hover:bg-[#1557b0] text-white text-xs font-semibold disabled:opacity-50 cursor-pointer"
+                      >
+                        {creatingConversation
+                          ? 'Criando...'
+                          : newConvType === 'DIRECT_MESSAGE'
+                            ? 'Iniciar chat'
+                            : 'Criar espaço'}
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </div>
             </div>
 
             {/* 4 Filter Tabs: Todos, Não lidos, Diretas, Espaços */}
@@ -1799,8 +3007,8 @@ export default function ChatApp({
               })}
             </div>
 
-            {/* Distinct colored project/account pills when multiple accounts exist */}
-            {effectiveAccounts.length > 1 && (
+            {/* Distinct colored project/account pills (Workspace accounts only) */}
+            {chatEligibleAccounts.length > 1 && (
               <div className="flex flex-wrap items-center gap-1.5" data-testid="chat-account-pills">
                 <button
                   type="button"
@@ -1817,7 +3025,7 @@ export default function ChatApp({
                 >
                   Todas
                 </button>
-                {effectiveAccounts.map((acc) => {
+                {chatEligibleAccounts.map((acc) => {
                   const corp = formatCorporateAccountLabel(acc.email || acc.id, acc.color);
                   const normAcc = normalizeAccountId(acc.id || acc.email);
                   const isSel = selectedAccountId === normAcc;
@@ -1842,7 +3050,9 @@ export default function ChatApp({
                       }`}
                     >
                       <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: corp.color }} />
-                      <span className="truncate max-w-[100px]">{formatShortAccountTag(corp.email)}</span>
+                      <span className="truncate max-w-[130px]">
+                        {formatUnifiedAccountPillLabel(corp.email, allAccountEmails)}
+                      </span>
                       {accUnread > 0 && (
                         <span
                           className="px-1.5 rounded-full text-[10px] font-bold text-white tabular-nums"
@@ -1857,173 +3067,297 @@ export default function ChatApp({
               </div>
             )}
 
-            {/* Quick actions row: active filter pill or mark all read */}
-            {(totalUnreadChats > 0 || (effectiveAccounts.length <= 1 && selectedAccountId !== 'all')) && (
-              <div className="flex items-center justify-between gap-2">
-                {selectedAccountId !== 'all' && effectiveAccounts.length <= 1 ? (() => {
-                  const selAcc = effectiveAccounts.find((a) => a.id === selectedAccountId);
-                  if (!selAcc) return <span />;
-                  const corp = formatCorporateAccountLabel(selAcc.email, selAcc.color);
-                  return (
+            {/* Quick actions row: group toggle, next unread jump, mark all read */}
+            {(totalUnreadChats > 0 || chatEligibleAccounts.length > 1 || (effectiveAccounts.length <= 1 && selectedAccountId !== 'all')) && (
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  {chatEligibleAccounts.length > 1 && (
                     <button
                       type="button"
-                      onClick={() => setSelectedAccountId('all')}
-                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium border transition-colors cursor-pointer ${
-                        isDarkMode
-                          ? 'bg-white/10 hover:bg-white/15 border-white/20 text-white'
-                          : 'bg-gray-100 hover:bg-gray-200 border-gray-200 text-gray-800'
+                      data-testid="chat-group-by-account-toggle"
+                      aria-pressed={groupByAccount}
+                      onClick={() => setGroupByAccount((v) => !v)}
+                      title={groupByAccount ? 'Voltar para linha do tempo unificada' : 'Agrupar conversas por empresa'}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium border transition-colors cursor-pointer ${
+                        groupByAccount
+                          ? isDarkMode
+                            ? 'bg-[#8ab4f8]/20 border-[#8ab4f8]/50 text-[#8ab4f8]'
+                            : 'bg-[#e8f0fe] border-[#1a73e8]/40 text-[#1967d2]'
+                          : isDarkMode
+                            ? 'border-white/10 text-white/75 hover:bg-white/[0.06]'
+                            : 'border-gray-200 text-gray-600 hover:bg-gray-100'
                       }`}
                     >
-                      <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: corp.color }} />
-                      <span className="truncate max-w-[140px]">{formatShortAccountTag(corp.email)}</span>
-                      <X className="w-3 h-3 opacity-70 shrink-0" />
+                      <Layers className="w-3 h-3 shrink-0" aria-hidden="true" />
+                      <span>{groupByAccount ? 'Por empresa' : 'Unificado'}</span>
                     </button>
-                  );
-                })() : (
-                  <span />
-                )}
+                  )}
+
+                  {selectedAccountId !== 'all' && effectiveAccounts.length <= 1 && (() => {
+                    const selAcc = effectiveAccounts.find((a) => a.id === selectedAccountId);
+                    if (!selAcc) return null;
+                    const corp = formatCorporateAccountLabel(selAcc.email, selAcc.color);
+                    return (
+                      <button
+                        type="button"
+                        onClick={() => setSelectedAccountId('all')}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium border transition-colors cursor-pointer ${
+                          isDarkMode
+                            ? 'bg-white/10 hover:bg-white/15 border-white/20 text-white'
+                            : 'bg-gray-100 hover:bg-gray-200 border-gray-200 text-gray-800'
+                        }`}
+                      >
+                        <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: corp.color }} />
+                        <span className="truncate max-w-[120px]">{formatShortAccountTag(corp.email)}</span>
+                        <X className="w-3 h-3 opacity-70 shrink-0" />
+                      </button>
+                    );
+                  })()}
+                </div>
 
                 {totalUnreadChats > 0 && (
-                  <button
-                    type="button"
-                    data-testid="chat-mark-all-read"
-                    onClick={() => void handleMarkAllRead()}
-                    className={`text-[11px] font-medium hover:underline cursor-pointer ${
-                      isDarkMode ? 'text-[#8ab4f8]' : 'text-[#1a73e8]'
-                    }`}
-                  >
-                    Marcar todas como lidas
-                  </button>
+                  <div className="flex items-center gap-2 ml-auto">
+                    <button
+                      type="button"
+                      data-testid="chat-next-unread-btn"
+                      onClick={() => void handleJumpToNextUnread()}
+                      title="Ir para próxima conversa não lida (Alt+U)"
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium border transition-colors cursor-pointer ${
+                        isDarkMode
+                          ? 'bg-[#8ab4f8]/15 border-[#8ab4f8]/40 text-[#8ab4f8] hover:bg-[#8ab4f8]/25'
+                          : 'bg-[#e8f0fe] border-[#1a73e8]/30 text-[#1967d2] hover:bg-[#d2e3fc]'
+                      }`}
+                    >
+                      <span>Próxima</span>
+                      <span className="tabular-nums font-bold">{totalUnreadChats}</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="chat-mark-all-read"
+                      onClick={() => void handleMarkAllRead()}
+                      className={`text-[11px] font-medium hover:underline cursor-pointer ${
+                        isDarkMode ? 'text-[#8ab4f8]' : 'text-[#1a73e8]'
+                      }`}
+                    >
+                      Ler todas
+                    </button>
+                  </div>
                 )}
               </div>
             )}
           </div>
 
           <div className="flex-1 overflow-y-auto p-2 space-y-1">
-            {filteredSpaces.map((space) => {
-              const isActive = activeSpace?.id === space.id;
-              const corp = formatCorporateAccountLabel(space.accountEmail || space.accountId, space.accountColor);
-              const unread = space.unreadCount > 0;
-              const isPinned = pinnedSet.has(space.id);
-              const isMuted = mutedSet.has(space.id);
-              const previewText = stripChatMarkupForPreview(space.lastMessageText) || 'Sem mensagens recentes';
+            {(() => {
+              const renderSpaceRow = (space: ChatSpace) => {
+                const isActive = activeSpace?.id === space.id;
+                const corp = formatCorporateAccountLabel(space.accountEmail || space.accountId, space.accountColor);
+                const unread = space.unreadCount > 0;
+                const isPinned = pinnedSet.has(space.id);
+                const isMuted = mutedSet.has(space.id);
+                const qTrim = searchQuery.trim().toLowerCase();
+                const baseMatches =
+                  !qTrim ||
+                  `${space.displayName} ${space.lastMessageText || ''} ${space.lastMessageSender || ''}`
+                    .toLowerCase()
+                    .includes(qTrim);
+                const historyHit = !baseMatches
+                  ? findMatchingMessageSnippet(messagesBySpace[space.id], searchQuery)
+                  : null;
+                const previewSender = historyHit
+                  ? historyHit.isFromMe
+                    ? 'Você'
+                    : historyHit.senderName
+                  : space.lastMessageSender;
+                const previewText = historyHit
+                  ? stripChatMarkupForPreview(historyHit.text)
+                  : stripChatMarkupForPreview(space.lastMessageText) || 'Sem mensagens recentes';
 
-              return (
-                <div
-                  key={space.id}
-                  className={`group relative rounded-2xl transition-colors flex items-center gap-2.5 px-2.5 py-2.5 ${
-                    isActive
-                      ? isDarkMode
-                        ? 'bg-white/[0.1] text-white'
-                        : 'bg-[#e8f0fe] text-[#1f1f1f]'
-                      : isDarkMode
-                        ? 'hover:bg-white/[0.05]'
-                        : 'hover:bg-black/[0.035]'
-                  }`}
-                >
-                  <button
-                    type="button"
-                    onClick={() => void handleSelectSpace(space)}
-                    className="flex-1 min-w-0 text-left flex items-center gap-3 cursor-pointer"
+                return (
+                  <div
+                    key={space.id}
+                    className={`group relative rounded-2xl transition-colors flex items-center gap-2.5 px-2.5 py-2.5 ${
+                      isActive
+                        ? isDarkMode
+                          ? 'bg-white/[0.1] text-white'
+                          : 'bg-[#e8f0fe] text-[#1f1f1f]'
+                        : isDarkMode
+                          ? 'hover:bg-white/[0.05]'
+                          : 'hover:bg-black/[0.035]'
+                    }`}
                   >
-                    {space.spaceType === 'DIRECT_MESSAGE' ? (
-                      <ChatAvatar
-                        src={resolveAvatarFor(space.avatar, space.displayName)}
-                        name={space.displayName}
-                        color={corp.color}
-                        sizeClass="w-10 h-10 text-sm"
-                      />
-                    ) : (
-                      <div
-                        className="w-10 h-10 rounded-full flex items-center justify-center shrink-0 font-semibold text-sm"
-                        style={{ backgroundColor: `${corp.color}22`, color: corp.color }}
-                        aria-hidden="true"
-                      >
-                        <Hash className="w-4 h-4" />
-                      </div>
-                    )}
+                    <button
+                      type="button"
+                      onClick={() => void handleSelectSpace(space)}
+                      className="flex-1 min-w-0 text-left flex items-center gap-3 cursor-pointer"
+                    >
+                      {space.spaceType === 'DIRECT_MESSAGE' ? (
+                        <ChatAvatar
+                          src={resolveAvatarFor(space.avatar, space.displayName)}
+                          name={space.displayName}
+                          color={corp.color}
+                          sizeClass="w-10 h-10 text-sm"
+                        />
+                      ) : (
+                        <div
+                          className="w-10 h-10 rounded-full flex items-center justify-center shrink-0 font-semibold text-sm"
+                          style={{ backgroundColor: `${corp.color}22`, color: corp.color }}
+                          aria-hidden="true"
+                        >
+                          <Hash className="w-4 h-4" />
+                        </div>
+                      )}
 
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className={`text-[13px] truncate flex items-center gap-1 ${unread ? 'font-bold' : 'font-semibold'}`}>
-                          <span className="truncate">{space.displayName}</span>
-                          {isPinned && <Pin className="w-3 h-3 shrink-0 opacity-70" aria-label="Fixada" />}
-                          {isMuted && <BellOff className="w-3 h-3 shrink-0 opacity-60" aria-label="Silenciada" />}
-                        </span>
-                        <span className={`text-[11px] tabular-nums shrink-0 ${mutedText}`}>
-                          {formatChatTimeShort(space.lastMessageTimeMs)}
-                        </span>
-                      </div>
-
-                      <div className="flex items-center justify-between gap-2 mt-0.5">
-                        <p className={`text-xs truncate flex-1 ${unread ? (isDarkMode ? 'text-white/95 font-medium' : 'text-[#1f1f1f] font-medium') : mutedText}`}>
-                          {space.lastMessageSender ? `${space.lastMessageSender}: ` : ''}
-                          {previewText}
-                        </p>
-
-                        {unread && (
-                          <span
-                            className="min-w-[22px] h-[22px] px-1.5 flex items-center justify-center text-[10px] font-bold tabular-nums rounded-full text-white shrink-0"
-                            style={{ backgroundColor: isMuted ? '#6b7280' : corp.color }}
-                            aria-label={`${space.unreadCount} ${space.unreadCount === 1 ? 'mensagem não lida' : 'mensagens não lidas'}`}
-                          >
-                            {space.unreadCount}
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className={`text-[13px] truncate flex items-center gap-1 ${unread ? 'font-bold' : 'font-semibold'}`}>
+                            <span className="truncate">{space.displayName}</span>
+                            {isPinned && <Pin className="w-3 h-3 shrink-0 opacity-70" aria-label="Fixada" />}
+                            {isMuted && <BellOff className="w-3 h-3 shrink-0 opacity-60" aria-label="Silenciada" />}
                           </span>
+                          <span className={`text-[11px] tabular-nums shrink-0 ${mutedText}`}>
+                            {formatChatTimeShort(space.lastMessageTimeMs)}
+                          </span>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2 mt-0.5">
+                          <p className={`text-xs truncate flex-1 ${unread ? (isDarkMode ? 'text-white/95 font-medium' : 'text-[#1f1f1f] font-medium') : mutedText}`}>
+                            {historyHit && (
+                              <span className="text-[#1a73e8] dark:text-[#8ab4f8] font-medium mr-1">
+                                Na conversa:{' '}
+                              </span>
+                            )}
+                            {previewSender ? `${previewSender}: ` : ''}
+                            {previewText}
+                          </p>
+
+                          {unread && (
+                            <span
+                              className="min-w-[22px] h-[22px] px-1.5 flex items-center justify-center text-[10px] font-bold tabular-nums rounded-full text-white shrink-0"
+                              style={{ backgroundColor: isMuted ? '#6b7280' : corp.color }}
+                              aria-label={`${space.unreadCount} ${space.unreadCount === 1 ? 'mensagem não lida' : 'mensagens não lidas'}`}
+                            >
+                              {space.unreadCount}
+                            </span>
+                          )}
+                        </div>
+
+                        {!groupByAccount && (
+                          <div className="flex items-center gap-1.5 mt-1">
+                            <span
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium border truncate max-w-full"
+                              style={{
+                                backgroundColor: `${corp.color}16`,
+                                borderColor: `${corp.color}40`,
+                                color: isDarkMode ? '#e8eaed' : corp.color,
+                              }}
+                            >
+                              <span
+                                className="w-1.5 h-1.5 rounded-full shrink-0"
+                                style={{ backgroundColor: corp.color }}
+                                aria-hidden="true"
+                              />
+                              <span className="truncate">
+                            {formatUnifiedAccountPillLabel(corp.email, allAccountEmails)}
+                          </span>
+                            </span>
+                          </div>
                         )}
                       </div>
+                    </button>
 
-                      <div className="flex items-center gap-1.5 mt-1">
-                        <span
-                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium border truncate max-w-full"
-                          style={{
-                            backgroundColor: `${corp.color}16`,
-                            borderColor: `${corp.color}40`,
-                            color: isDarkMode ? '#e8eaed' : corp.color,
-                          }}
-                        >
+                    {/* Hover quick-actions (Pin, Toggle Unread) */}
+                    <div className="opacity-0 group-hover:opacity-100 focus-within:opacity-100 flex items-center gap-0.5 shrink-0 transition-opacity">
+                      <button
+                        type="button"
+                        onClick={() => togglePinSpace(space.id)}
+                        aria-label={isPinned ? 'Desafixar conversa' : 'Fixar conversa'}
+                        title={isPinned ? 'Desafixar' : 'Fixar no topo'}
+                        className={`w-7 h-7 rounded-full flex items-center justify-center cursor-pointer ${
+                          isPinned
+                            ? 'text-[#1a73e8] dark:text-[#8ab4f8] bg-[#1a73e8]/10'
+                            : isDarkMode
+                              ? 'text-white/60 hover:bg-white/10'
+                              : 'text-black/50 hover:bg-black/5'
+                        }`}
+                      >
+                        <Pin className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleToggleUnreadSpace(space.id)}
+                        aria-label={unread ? 'Marcar como lida' : 'Marcar como não lida'}
+                        title={unread ? 'Marcar como lida' : 'Marcar como não lida'}
+                        className={`w-7 h-7 rounded-full flex items-center justify-center cursor-pointer ${
+                          isDarkMode ? 'text-white/60 hover:bg-white/10' : 'text-black/50 hover:bg-black/5'
+                        }`}
+                      >
+                        <MailOpen className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              };
+
+              if (groupByAccount && groupedSpaces.length > 0) {
+                return groupedSpaces.map((group) => {
+                  const corp = formatCorporateAccountLabel(group.accountEmail, group.accountColor);
+                  const isCollapsed = Boolean(collapsedAccountGroups[group.accountId]);
+                  return (
+                    <div key={group.accountId} className="space-y-1 mb-2" data-testid={`chat-account-group-${group.accountId}`}>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setCollapsedAccountGroups((prev) => ({
+                            ...prev,
+                            [group.accountId]: !prev[group.accountId],
+                          }))
+                        }
+                        className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-full text-[11px] font-semibold cursor-pointer transition-colors ${
+                          isDarkMode ? 'hover:bg-white/[0.06]' : 'hover:bg-black/[0.04]'
+                        }`}
+                      >
+                        <span className="flex items-center gap-1.5 min-w-0">
+                          {isCollapsed ? (
+                            <ChevronRight className="w-3.5 h-3.5 shrink-0 opacity-65" />
+                          ) : (
+                            <ChevronDown className="w-3.5 h-3.5 shrink-0 opacity-65" />
+                          )}
                           <span
-                            className="w-1.5 h-1.5 rounded-full shrink-0"
+                            className="w-2 h-2 rounded-full shrink-0"
                             style={{ backgroundColor: corp.color }}
                             aria-hidden="true"
                           />
-                          <span className="truncate">{formatShortAccountTag(corp.email)}</span>
+                          <span className="truncate">
+                            {formatUnifiedAccountPillLabel(corp.email, allAccountEmails)}
+                          </span>
                         </span>
-                      </div>
+                        <span className="flex items-center gap-1.5 shrink-0">
+                          {group.unreadSpacesCount > 0 && (
+                            <span
+                              className="px-1.5 py-0.2 rounded-full text-[10px] font-bold text-white tabular-nums"
+                              style={{ backgroundColor: corp.color }}
+                            >
+                              {group.unreadSpacesCount}
+                            </span>
+                          )}
+                          <span className={`text-[10px] tabular-nums ${mutedText}`}>
+                            {group.spaces.length}
+                          </span>
+                        </span>
+                      </button>
+                      {!isCollapsed && (
+                        <div className="space-y-1 pl-1">
+                          {group.spaces.map(renderSpaceRow)}
+                        </div>
+                      )}
                     </div>
-                  </button>
+                  );
+                });
+              }
 
-                  {/* Hover quick-actions (Pin, Mute, Toggle Unread) */}
-                  <div className="opacity-0 group-hover:opacity-100 focus-within:opacity-100 flex items-center gap-0.5 shrink-0 transition-opacity">
-                    <button
-                      type="button"
-                      onClick={() => togglePinSpace(space.id)}
-                      aria-label={isPinned ? 'Desafixar conversa' : 'Fixar conversa'}
-                      title={isPinned ? 'Desafixar' : 'Fixar no topo'}
-                      className={`w-7 h-7 rounded-full flex items-center justify-center cursor-pointer ${
-                        isPinned
-                          ? 'text-[#1a73e8] dark:text-[#8ab4f8] bg-[#1a73e8]/10'
-                          : isDarkMode
-                            ? 'text-white/60 hover:bg-white/10'
-                            : 'text-black/50 hover:bg-black/5'
-                      }`}
-                    >
-                      <Pin className="w-3.5 h-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleToggleUnreadSpace(space.id)}
-                      aria-label={unread ? 'Marcar como lida' : 'Marcar como não lida'}
-                      title={unread ? 'Marcar como lida' : 'Marcar como não lida'}
-                      className={`w-7 h-7 rounded-full flex items-center justify-center cursor-pointer ${
-                        isDarkMode ? 'text-white/60 hover:bg-white/10' : 'text-black/50 hover:bg-black/5'
-                      }`}
-                    >
-                      <MailOpen className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
+              return filteredSpaces.map(renderSpaceRow);
+            })()}
 
             {filteredSpaces.length === 0 && (
               <div className={`px-4 py-10 text-center text-sm space-y-3 ${mutedText}`}>
@@ -2062,10 +3396,39 @@ export default function ChatApp({
 
         {/* Active Conversation Thread */}
         <section
+          onDragOver={(e) => {
+            if (!activeSpace || !e.dataTransfer?.types?.includes('Files')) return;
+            e.preventDefault();
+            if (!isDraggingFiles) setIsDraggingFiles(true);
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+              setIsDraggingFiles(false);
+            }
+          }}
+          onDrop={(e) => {
+            if (!activeSpace) return;
+            e.preventDefault();
+            setIsDraggingFiles(false);
+            if (e.dataTransfer?.files?.length) {
+              void ingestAttachmentFiles(e.dataTransfer.files);
+            }
+          }}
           className={`${
             mobileShowThread ? 'flex' : 'hidden md:flex'
           } flex-1 min-w-0 flex-col overflow-hidden relative`}
         >
+          {isDraggingFiles && activeSpace && (
+            <div
+              data-testid="chat-drag-drop-overlay"
+              className="absolute inset-0 z-50 bg-[#1a73e8]/12 backdrop-blur-xs border-2 border-dashed border-[#1a73e8] rounded-xl flex items-center justify-center p-6 pointer-events-none"
+            >
+              <div className={`px-5 py-3.5 rounded-2xl border shadow-xl flex items-center gap-2.5 text-sm font-semibold ${cardBg}`}>
+                <Upload className="w-5 h-5 text-[#1a73e8] dark:text-[#8ab4f8]" />
+                <span>Solte para anexar em {activeSpace.displayName}</span>
+              </div>
+            </div>
+          )}
           {activeSpace ? (
             <>
               <div
@@ -2192,6 +3555,21 @@ export default function ChatApp({
 
                   <button
                     type="button"
+                    data-testid="chat-schedule-meeting-btn"
+                    onClick={() => handleScheduleMeetingFromChat()}
+                    aria-label="Agendar reunião desta conversa"
+                    title="Agendar reunião na Agenda"
+                    className={`w-8 h-8 rounded-full border flex items-center justify-center transition-colors cursor-pointer ${
+                      isDarkMode
+                        ? 'bg-white/[0.05] hover:bg-white/10 border-white/10 text-white/80'
+                        : 'bg-gray-100 hover:bg-gray-200 border-gray-200 text-gray-700'
+                    }`}
+                  >
+                    <Calendar className="w-3.5 h-3.5" aria-hidden="true" />
+                  </button>
+
+                  <button
+                    type="button"
                     data-testid="chat-start-meet-btn"
                     onClick={handleStartMeetCall}
                     aria-label="Iniciar chamada no Google Meet"
@@ -2225,21 +3603,138 @@ export default function ChatApp({
 
                     {showMembersPopover && (
                       <div
-                        className={`absolute right-0 top-full mt-1.5 w-64 rounded-2xl border shadow-2xl z-40 p-2.5 space-y-1.5 ${
+                        data-testid="chat-members-popover"
+                        className={`absolute right-0 top-full mt-1.5 w-80 max-w-[calc(100vw-2rem)] rounded-2xl border shadow-2xl z-40 p-3 space-y-2.5 ${
                           isDarkMode ? 'bg-[#191f2a] border-white/15 text-white' : 'bg-white border-black/10 text-[#1f1f1f]'
                         }`}
                       >
-                        <div className="flex items-center justify-between px-1">
-                          <span className={`text-[11px] font-semibold ${mutedText}`}>Participantes</span>
-                          <button
-                            type="button"
-                            aria-label="Fechar participantes"
-                            onClick={() => setShowMembersPopover(false)}
-                            className="w-7 h-7 rounded-full flex items-center justify-center opacity-60 hover:opacity-100 hover:bg-black/5 dark:hover:bg-white/10"
-                          >
-                            <X className="w-3.5 h-3.5" />
-                          </button>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold">Detalhes e participantes</span>
+                          <div className="flex items-center gap-1">
+                            {activeSpace.spaceType === 'SPACE' && !editingSpaceDetails && (
+                              <button
+                                type="button"
+                                aria-label="Editar nome e descrição do espaço"
+                                title="Editar espaço"
+                                onClick={() => {
+                                  setSpaceNameDraft(activeSpace.displayName);
+                                  setSpaceDescDraft(activeSpace.description || '');
+                                  setEditingSpaceDetails(true);
+                                }}
+                                className="w-7 h-7 rounded-full flex items-center justify-center opacity-70 hover:opacity-100 hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              aria-label="Fechar participantes"
+                              onClick={() => setShowMembersPopover(false)}
+                              className="w-7 h-7 rounded-full flex items-center justify-center opacity-60 hover:opacity-100 hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         </div>
+
+                        {activeSpace.spaceType === 'SPACE' && editingSpaceDetails && (
+                          <div className="p-2 rounded-xl border border-black/10 dark:border-white/10 space-y-2">
+                            <input
+                              type="text"
+                              value={spaceNameDraft}
+                              onChange={(e) => setSpaceNameDraft(e.target.value)}
+                              placeholder="Nome do espaço"
+                              aria-label="Nome do espaço"
+                              className={`w-full px-2.5 py-1.5 rounded-lg border text-xs outline-none ${
+                                isDarkMode ? 'bg-white/5 border-white/15 text-white' : 'bg-gray-50 border-gray-200 text-[#1f1f1f]'
+                              }`}
+                            />
+                            <input
+                              type="text"
+                              value={spaceDescDraft}
+                              onChange={(e) => setSpaceDescDraft(e.target.value)}
+                              placeholder="Descrição (opcional)"
+                              aria-label="Descrição do espaço"
+                              className={`w-full px-2.5 py-1.5 rounded-lg border text-xs outline-none ${
+                                isDarkMode ? 'bg-white/5 border-white/15 text-white' : 'bg-gray-50 border-gray-200 text-[#1f1f1f]'
+                              }`}
+                            />
+                            <div className="flex justify-end gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setEditingSpaceDetails(false)}
+                                className={`px-2.5 py-1 rounded-full text-[11px] ${mutedText} hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer`}
+                              >
+                                Cancelar
+                              </button>
+                              <button
+                                type="button"
+                                disabled={!spaceNameDraft.trim() || savingSpaceDetails}
+                                onClick={() => void handleSaveSpaceDetails()}
+                                className="px-3 py-1 rounded-full bg-[#1a73e8] hover:bg-[#1557b0] text-white text-[11px] font-semibold disabled:opacity-50 cursor-pointer"
+                              >
+                                {savingSpaceDetails ? 'Salvando...' : 'Salvar'}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        {activeSpace.description && !editingSpaceDetails && (
+                          <p className={`text-[11px] px-1 ${mutedText}`}>{activeSpace.description}</p>
+                        )}
+
+                        {activeSpace.spaceType === 'SPACE' && (
+                          <div className="space-y-1.5 pt-1 border-t border-black/10 dark:border-white/10">
+                            <div className="flex items-center gap-1.5">
+                              <input
+                                type="email"
+                                value={newMemberEmailInput}
+                                onChange={(e) => setNewMemberEmailInput(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    void handleAddMemberToSpace();
+                                  }
+                                }}
+                                placeholder="Adicionar por e-mail..."
+                                aria-label="Adicionar participante por e-mail"
+                                className={`flex-1 min-w-0 px-2.5 py-1.5 rounded-full border text-xs outline-none ${
+                                  isDarkMode ? 'bg-white/5 border-white/15 text-white' : 'bg-gray-50 border-gray-200 text-[#1f1f1f]'
+                                }`}
+                              />
+                              <button
+                                type="button"
+                                disabled={!newMemberEmailInput.trim() || mutatingMember}
+                                onClick={() => void handleAddMemberToSpace()}
+                                aria-label="Adicionar participante"
+                                title="Adicionar participante"
+                                className="w-8 h-8 rounded-full bg-[#1a73e8] hover:bg-[#1557b0] text-white flex items-center justify-center shrink-0 disabled:opacity-45 cursor-pointer"
+                              >
+                                <UserPlus className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                            {memberContactSuggestions.length > 0 && (
+                              <div
+                                className={`rounded-xl border p-1 space-y-0.5 max-h-28 overflow-y-auto ${
+                                  isDarkMode ? 'bg-[#12161e] border-white/15' : 'bg-white border-black/10'
+                                }`}
+                              >
+                                {memberContactSuggestions.map((c) => (
+                                  <button
+                                    key={c.email}
+                                    type="button"
+                                    onClick={() => void handleAddMemberToSpace(c.email)}
+                                    className="w-full text-left px-2 py-1 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+                                  >
+                                    <div className="text-[11px] font-medium truncate">{c.name}</div>
+                                    <div className={`text-[10px] truncate ${mutedText}`}>{c.email}</div>
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
                         {loadingMembers ? (
                           <div className="py-3 flex justify-center">
                             <Loader2 className="w-4 h-4 animate-spin opacity-60" />
@@ -2249,7 +3744,7 @@ export default function ChatApp({
                             {spaceMembers.map((m) => (
                               <div
                                 key={m.id}
-                                className="flex items-center gap-2 px-2 py-1 rounded-full text-xs"
+                                className="group/member flex items-center gap-2 px-2 py-1 rounded-full text-xs hover:bg-black/[0.03] dark:hover:bg-white/[0.05]"
                               >
                                 <ChatAvatar
                                   src={resolveAvatarFor(m.avatar, m.displayName, m.id)}
@@ -2258,6 +3753,18 @@ export default function ChatApp({
                                   sizeClass="w-6 h-6 text-[10px]"
                                 />
                                 <span className="truncate flex-1">{m.displayName}</span>
+                                {activeSpace.spaceType === 'SPACE' && m.membershipName && (
+                                  <button
+                                    type="button"
+                                    disabled={mutatingMember}
+                                    onClick={() => void handleRemoveMemberFromSpace(m)}
+                                    aria-label={`Remover ${m.displayName}`}
+                                    title="Remover do espaço"
+                                    className="opacity-0 group-hover/member:opacity-100 focus:opacity-100 w-6 h-6 rounded-full flex items-center justify-center text-rose-500 hover:bg-rose-500/15 transition-opacity cursor-pointer disabled:opacity-40"
+                                  >
+                                    <UserMinus className="w-3 h-3" />
+                                  </button>
+                                )}
                               </div>
                             ))}
                           </div>
@@ -2272,6 +3779,165 @@ export default function ChatApp({
                 </div>
               </div>
 
+              {/* Conversation View Tabs: Chat | Compartilhados */}
+              <div
+                className={`px-4 border-b flex items-center justify-between gap-2 shrink-0 ${borderClass} ${
+                  isDarkMode ? 'bg-[#161b24]' : 'bg-white'
+                }`}
+              >
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    data-testid="chat-view-tab-chat"
+                    onClick={() => setActiveViewTab('chat')}
+                    className={`px-3 py-2 text-xs font-semibold border-b-2 transition-colors cursor-pointer ${
+                      activeViewTab === 'chat'
+                        ? 'border-[#1a73e8] text-[#1a73e8] dark:border-[#8ab4f8] dark:text-[#8ab4f8]'
+                        : `border-transparent ${mutedText} hover:opacity-90`
+                    }`}
+                  >
+                    Chat
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="chat-view-tab-shared"
+                    onClick={() => setActiveViewTab('shared')}
+                    className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold border-b-2 transition-colors cursor-pointer ${
+                      activeViewTab === 'shared'
+                        ? 'border-[#1a73e8] text-[#1a73e8] dark:border-[#8ab4f8] dark:text-[#8ab4f8]'
+                        : `border-transparent ${mutedText} hover:opacity-90`
+                    }`}
+                  >
+                    <span>Compartilhados</span>
+                    {sharedResources.length > 0 && (
+                      <span
+                        className={`px-1.5 py-0.2 rounded-full text-[10px] tabular-nums ${
+                          isDarkMode ? 'bg-white/12 text-white/85' : 'bg-black/[0.06] text-[#444746]'
+                        }`}
+                      >
+                        {sharedResources.length}
+                      </span>
+                    )}
+                  </button>
+                </div>
+                {activeSpace.description && (
+                  <span className={`hidden lg:inline text-[11px] truncate max-w-[320px] ${mutedText}`}>
+                    {activeSpace.description}
+                  </span>
+                )}
+              </div>
+
+              {activeViewTab === 'shared' ? (
+                <div
+                  data-testid="chat-shared-resources-panel"
+                  className={`flex-1 overflow-y-auto px-4 sm:px-6 py-4 space-y-4 ${
+                    isDarkMode ? 'bg-[#0f131a]/60' : 'bg-[#f8f9fb]'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {(
+                      [
+                        { id: 'all', label: 'Todos', count: sharedResources.length },
+                        { id: 'file', label: 'Arquivos', count: sharedResources.filter((r) => r.kind === 'file').length },
+                        { id: 'media', label: 'Mídia', count: sharedResources.filter((r) => r.kind === 'media').length },
+                        { id: 'link', label: 'Links', count: sharedResources.filter((r) => r.kind === 'link').length },
+                      ] as Array<{ id: 'all' | 'file' | 'media' | 'link'; label: string; count: number }>
+                    ).map((f) => {
+                      const active = sharedFilter === f.id;
+                      return (
+                        <button
+                          key={f.id}
+                          type="button"
+                          onClick={() => setSharedFilter(f.id)}
+                          className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full border text-xs font-medium transition-colors cursor-pointer ${
+                            active
+                              ? 'bg-[#1a73e8] border-[#1a73e8] text-white'
+                              : isDarkMode
+                                ? 'bg-white/[0.04] border-white/10 text-white/80 hover:bg-white/[0.08]'
+                                : 'bg-white border-black/10 text-[#444746] hover:bg-black/[0.03]'
+                          }`}
+                        >
+                          <span>{f.label}</span>
+                          <span className="text-[10px] opacity-80 tabular-nums">{f.count}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {filteredSharedResources.length === 0 ? (
+                    <div className={`py-14 text-center space-y-2 ${mutedText}`}>
+                      <FileText className="w-8 h-8 mx-auto opacity-45" />
+                      <p className="text-sm">Nenhum item compartilhado nesta categoria.</p>
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                      {filteredSharedResources.map((res: ChatSharedResource) => (
+                        <div
+                          key={res.id}
+                          className={`rounded-2xl border overflow-hidden flex flex-col ${cardBg}`}
+                        >
+                          {res.kind === 'media' && res.thumbnailUri ? (
+                            <div className="aspect-video bg-black/5 dark:bg-white/5 overflow-hidden">
+                              <img
+                                src={res.thumbnailUri}
+                                alt={res.title}
+                                loading="lazy"
+                                referrerPolicy="no-referrer"
+                                className="w-full h-full object-cover"
+                              />
+                            </div>
+                          ) : (
+                            <div
+                              className={`h-16 flex items-center justify-center ${
+                                isDarkMode ? 'bg-white/[0.04]' : 'bg-[#f1f3f4]'
+                              }`}
+                            >
+                              {res.kind === 'file' ? (
+                                <FileText className="w-6 h-6 text-[#1a73e8] dark:text-[#8ab4f8]" />
+                              ) : res.kind === 'media' ? (
+                                <ImageIcon className="w-6 h-6 text-emerald-600 dark:text-emerald-400" />
+                              ) : (
+                                <Link2 className="w-6 h-6 text-[#1a73e8] dark:text-[#8ab4f8]" />
+                              )}
+                            </div>
+                          )}
+                          <div className="p-3 flex-1 flex flex-col gap-1.5 min-w-0">
+                            <p className="text-xs font-semibold truncate" title={res.title}>
+                              {res.title}
+                            </p>
+                            <p className={`text-[11px] truncate ${mutedText}`}>
+                              {res.senderName} · {formatChatTimeShort(res.timestampMs)}
+                            </p>
+                            <div className="mt-auto pt-1.5 flex items-center justify-between gap-2">
+                              <button
+                                type="button"
+                                onClick={() => jumpToSharedMessage(res.messageId)}
+                                className={`text-[11px] font-medium hover:underline cursor-pointer ${
+                                  isDarkMode ? 'text-[#8ab4f8]' : 'text-[#1a73e8]'
+                                }`}
+                              >
+                                Ver no chat
+                              </button>
+                              {res.url && (
+                                <a
+                                  href={res.url}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 text-[11px] font-medium text-[#1a73e8] dark:text-[#8ab4f8] hover:underline"
+                                >
+                                  <span>Abrir</span>
+                                  <ExternalLink className="w-3 h-3" />
+                                </a>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <>
               {threadSearchOpen && (
                 <div className={`px-4 py-2 border-b flex items-center gap-2 shrink-0 ${borderClass} ${isDarkMode ? 'bg-[#141922]' : 'bg-[#f8f9fb]'}`}>
                   <Search className={`w-3.5 h-3.5 shrink-0 ${mutedText}`} aria-hidden="true" />
@@ -2361,6 +4027,7 @@ export default function ChatApp({
                     );
                     const msgColor = formatCorporateAccountLabel(msg.accountEmail || msg.accountId, msg.accountColor).color;
 
+                    const showUnreadDivider = firstUnreadMessageId === msg.id;
                     return (
                       <React.Fragment key={msg.id}>
                         {showDateDivider && (
@@ -2376,11 +4043,24 @@ export default function ChatApp({
                             </span>
                           </div>
                         )}
+                        {showUnreadDivider && (
+                          <div
+                            data-testid="chat-unread-divider"
+                            className="flex items-center gap-3 my-3"
+                          >
+                            <span className="h-px flex-1 bg-rose-500/50" aria-hidden="true" />
+                            <span className="text-[11px] font-semibold text-rose-600 dark:text-rose-400 shrink-0">
+                              Novas mensagens
+                            </span>
+                            <span className="h-px flex-1 bg-rose-500/50" aria-hidden="true" />
+                          </div>
+                        )}
 
                         <div
-                          className={`group flex items-end gap-2.5 ${msg.isFromMe ? 'justify-end' : 'justify-start'} ${
+                          data-message-id={msg.id}
+                          className={`group flex items-end gap-2.5 rounded-2xl transition-colors ${msg.isFromMe ? 'justify-end' : 'justify-start'} ${
                             msgIdx === 0 || showDateDivider ? '' : isGroupedWithPrev ? 'mt-1' : 'mt-3.5'
-                          }`}
+                          } ${highlightedMessageId === msg.id ? 'ring-2 ring-amber-400 bg-amber-100/40 dark:bg-amber-400/10 p-1' : ''}`}
                         >
                           {!msg.isFromMe && (
                             isGroupedWithPrev ? (
@@ -2516,26 +4196,53 @@ export default function ChatApp({
                                   isFromMe={msg.isFromMe}
                                   isDarkMode={isDarkMode}
                                   copiedCodeKey={copiedCodeKey}
+                                  highlightQuery={threadSearchQuery}
                                   onCopyCode={(codeKey, code) => void handleCopyCodeSnippet(codeKey, code)}
                                 />
                               )
                             )}
 
                             {msg.attachments && msg.attachments.length > 0 && (
-                              <div className="flex flex-wrap gap-1.5 mt-2">
+                              <div className="flex flex-col gap-1.5 mt-2">
                                 {msg.attachments.map((att, attIdx) => {
                                   const linkUrl =
                                     att.downloadUri ||
                                     (att.driveFileId
                                       ? `https://drive.google.com/file/d/${encodeURIComponent(att.driveFileId)}/view`
                                       : undefined);
+                                  const safePreviewImg =
+                                    att.previewDataUrl && att.previewDataUrl.startsWith('data:image/')
+                                      ? att.previewDataUrl
+                                      : att.thumbnailUri && /^https?:\/\//i.test(att.thumbnailUri)
+                                        ? att.thumbnailUri
+                                        : undefined;
+                                  const sizeLabel = formatFileSizeCompact(att.sizeBytes);
+                                  if (safePreviewImg) {
+                                    return (
+                                      <button
+                                        key={`${msg.id}_att_${attIdx}`}
+                                        type="button"
+                                        onClick={() => setPreviewModalImage({ src: safePreviewImg, alt: att.name })}
+                                        className="block rounded-xl overflow-hidden border border-black/10 dark:border-white/15 max-w-[260px] cursor-pointer text-left"
+                                      >
+                                        <img
+                                          src={safePreviewImg}
+                                          alt={att.name}
+                                          className="w-full max-h-[200px] object-cover block"
+                                        />
+                                        <span className={`block px-2 py-1 text-[10px] truncate ${msg.isFromMe ? 'bg-black/20 text-white' : isDarkMode ? 'bg-black/30 text-white/80' : 'bg-gray-50 text-gray-600'}`}>
+                                          {att.name}{sizeLabel ? ` · ${sizeLabel}` : ''}
+                                        </span>
+                                      </button>
+                                    );
+                                  }
                                   return linkUrl ? (
                                     <a
                                       key={`${msg.id}_att_${attIdx}`}
                                       href={linkUrl}
                                       target="_blank"
                                       rel="noopener noreferrer"
-                                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-medium ${
+                                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-medium w-fit ${
                                         msg.isFromMe
                                           ? 'bg-white/15 border-white/25 text-white hover:bg-white/25'
                                           : isDarkMode
@@ -2545,12 +4252,13 @@ export default function ChatApp({
                                     >
                                       <Paperclip className="w-3 h-3 shrink-0" />
                                       <span className="truncate max-w-[180px]">{att.name}</span>
+                                      {sizeLabel && <span className="text-[10px] opacity-75 shrink-0">{sizeLabel}</span>}
                                       <ExternalLink className="w-2.5 h-2.5 shrink-0" />
                                     </a>
                                   ) : (
                                     <span
                                       key={`${msg.id}_att_${attIdx}`}
-                                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] ${
+                                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] w-fit ${
                                         msg.isFromMe
                                           ? 'bg-white/15 border-white/25 text-white'
                                           : isDarkMode
@@ -2560,11 +4268,36 @@ export default function ChatApp({
                                     >
                                       <Paperclip className="w-3 h-3 shrink-0" />
                                       <span className="truncate max-w-[180px]">{att.name}</span>
+                                      {sizeLabel && <span className="text-[10px] opacity-75 shrink-0">{sizeLabel}</span>}
                                     </span>
                                   );
                                 })}
                               </div>
                             )}
+
+                            {(() => {
+                              const thSummary = msg.threadName ? threadSummaries.get(msg.threadName) : undefined;
+                              if (!thSummary || thSummary.rootMessageId !== msg.id) return null;
+                              return (
+                                <button
+                                  type="button"
+                                  data-testid="chat-open-thread-pill"
+                                  onClick={() => setOpenThreadDrawerName(thSummary.threadName)}
+                                  className={`mt-2 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold border transition-colors cursor-pointer ${
+                                    msg.isFromMe
+                                      ? 'bg-white/20 hover:bg-white/30 border-white/30 text-white'
+                                      : isDarkMode
+                                        ? 'bg-[#8ab4f8]/15 hover:bg-[#8ab4f8]/25 border-[#8ab4f8]/35 text-[#8ab4f8]'
+                                        : 'bg-[#e8f0fe] hover:bg-[#d2e3fc] border-[#1a73e8]/25 text-[#1967d2]'
+                                  }`}
+                                >
+                                  <MessageSquare className="w-3 h-3 shrink-0" aria-hidden="true" />
+                                  <span>
+                                    {thSummary.replyCount} {thSummary.replyCount === 1 ? 'resposta' : 'respostas'} · Ver tópico
+                                  </span>
+                                </button>
+                              );
+                            })()}
 
                             {msg.reactions && msg.reactions.length > 0 && (
                               <div className="flex flex-wrap gap-1 mt-1.5">
@@ -2597,7 +4330,14 @@ export default function ChatApp({
                             )}
 
                             <div className="flex flex-wrap items-center justify-end gap-1.5 mt-1.5">
-                              <div className="opacity-0 group-hover:opacity-100 focus-within:opacity-100 inline-flex items-center gap-0.5 transition-opacity">
+                              <div
+                                data-chat-msg-popover="true"
+                                className={`${
+                                  reactionPickerMsgId === msg.id || forwardMsgTarget?.id === msg.id
+                                    ? 'opacity-100'
+                                    : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100'
+                                } inline-flex items-center gap-0.5 transition-opacity`}
+                              >
                                 {['👍', '✅', '❤️', '🚀', '👀'].map((emo) => (
                                   <button
                                     key={`${msg.id}_qrx_${emo}`}
@@ -2611,11 +4351,53 @@ export default function ChatApp({
                                     {emo}
                                   </button>
                                 ))}
+                                <div className="relative">
+                                  <button
+                                    type="button"
+                                    data-testid="chat-reaction-more-btn"
+                                    aria-label="Mais reações"
+                                    title="Mais emojis"
+                                    onClick={() =>
+                                      setReactionPickerMsgId((cur) => (cur === msg.id ? null : msg.id))
+                                    }
+                                    className={`w-7 h-7 rounded-full flex items-center justify-center cursor-pointer ${
+                                      msg.isFromMe ? 'text-white/90 hover:bg-white/25' : 'hover:bg-black/10 dark:hover:bg-white/10'
+                                    }`}
+                                  >
+                                    <Plus className="w-3.5 h-3.5" />
+                                  </button>
+                                  {reactionPickerMsgId === msg.id && (
+                                    <div
+                                      data-testid="chat-reaction-more-popover"
+                                      className={`absolute bottom-full right-0 mb-1.5 w-52 p-2 rounded-2xl border shadow-2xl z-40 grid grid-cols-6 gap-1 ${cardBg}`}
+                                    >
+                                      {CHAT_COMPOSER_EMOJIS.map((emo) => (
+                                        <button
+                                          key={`${msg.id}_more_${emo}`}
+                                          type="button"
+                                          onClick={() => {
+                                            void handleToggleReaction(msg.id, emo);
+                                            setReactionPickerMsgId(null);
+                                          }}
+                                          className="w-7 h-7 rounded-lg hover:bg-blue-500/15 text-sm flex items-center justify-center cursor-pointer"
+                                        >
+                                          {emo}
+                                        </button>
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
                                 <button
                                   type="button"
-                                  onClick={() => handleQuoteOrReplyMessage(msg)}
-                                  aria-label={msg.threadName ? 'Responder neste tópico' : 'Citar mensagem'}
-                                  title={msg.threadName ? 'Responder neste tópico' : 'Citar mensagem'}
+                                  onClick={() => {
+                                    if (msg.threadName) {
+                                      setOpenThreadDrawerName(msg.threadName);
+                                    } else {
+                                      handleQuoteOrReplyMessage(msg);
+                                    }
+                                  }}
+                                  aria-label={msg.threadName ? 'Responder no painel de tópico' : 'Citar mensagem'}
+                                  title={msg.threadName ? 'Responder em tópico' : 'Citar mensagem'}
                                   className={`w-7 h-7 rounded-full flex items-center justify-center cursor-pointer ${
                                     msg.isFromMe
                                       ? 'text-white/90 hover:bg-white/25'
@@ -2624,6 +4406,100 @@ export default function ChatApp({
                                 >
                                   <CornerDownRight className="w-3.5 h-3.5" />
                                 </button>
+                                <div className="relative">
+                                  <button
+                                    type="button"
+                                    data-testid="chat-forward-btn"
+                                    onClick={() => {
+                                      setForwardMsgTarget((cur) => (cur?.id === msg.id ? null : msg));
+                                      setForwardSearchQuery('');
+                                      setForwardNote('');
+                                    }}
+                                    aria-label="Encaminhar mensagem"
+                                    title="Encaminhar para outra conversa"
+                                    className={`w-7 h-7 rounded-full flex items-center justify-center cursor-pointer ${
+                                      msg.isFromMe
+                                        ? 'text-white/90 hover:bg-white/25'
+                                        : 'hover:bg-black/10 dark:hover:bg-white/10'
+                                    }`}
+                                  >
+                                    <Forward className="w-3.5 h-3.5" />
+                                  </button>
+                                  {forwardMsgTarget?.id === msg.id && (
+                                    <div
+                                      data-testid="chat-forward-popover"
+                                      className={`absolute bottom-full right-0 mb-1.5 w-72 rounded-2xl border shadow-2xl z-40 p-3 space-y-2 text-left ${cardBg} ${isDarkMode ? 'text-white' : 'text-[#1f1f1f]'}`}
+                                    >
+                                      <div className="flex items-center justify-between gap-2">
+                                        <span className="text-xs font-semibold">Encaminhar mensagem</span>
+                                        <button
+                                          type="button"
+                                          aria-label="Fechar encaminhamento"
+                                          onClick={() => setForwardMsgTarget(null)}
+                                          className="w-6 h-6 rounded-full flex items-center justify-center opacity-60 hover:opacity-100 cursor-pointer"
+                                        >
+                                          <X className="w-3.5 h-3.5" />
+                                        </button>
+                                      </div>
+                                      <input
+                                        type="text"
+                                        value={forwardNote}
+                                        onChange={(e) => setForwardNote(e.target.value)}
+                                        placeholder="Adicionar nota (opcional)"
+                                        aria-label="Nota ao encaminhar"
+                                        className={`w-full px-2.5 py-1.5 rounded-xl border text-xs outline-none ${
+                                          isDarkMode ? 'bg-white/5 border-white/15 text-white' : 'bg-gray-50 border-gray-200 text-[#1f1f1f]'
+                                        }`}
+                                      />
+                                      <input
+                                        type="search"
+                                        value={forwardSearchQuery}
+                                        onChange={(e) => setForwardSearchQuery(e.target.value)}
+                                        placeholder="Buscar conversa destino..."
+                                        aria-label="Buscar conversa para encaminhar"
+                                        className={`w-full px-2.5 py-1.5 rounded-xl border text-xs outline-none ${
+                                          isDarkMode ? 'bg-white/5 border-white/15 text-white' : 'bg-gray-50 border-gray-200 text-[#1f1f1f]'
+                                        }`}
+                                      />
+                                      <div className="max-h-40 overflow-y-auto space-y-1">
+                                        {spaces
+                                          .filter((sp) => {
+                                            const fq = forwardSearchQuery.trim().toLowerCase();
+                                            if (!fq) return true;
+                                            return `${sp.displayName} ${sp.accountEmail}`.toLowerCase().includes(fq);
+                                          })
+                                          .slice(0, 12)
+                                          .map((sp) => {
+                                            const corp = formatCorporateAccountLabel(sp.accountEmail || sp.accountId, sp.accountColor);
+                                            return (
+                                              <button
+                                                key={`fwd_${sp.id}`}
+                                                type="button"
+                                                disabled={forwardingBusy}
+                                                onClick={() => void handleConfirmForwardMessage(sp)}
+                                                className={`w-full text-left px-2.5 py-1.5 rounded-xl flex items-center justify-between gap-2 text-xs transition-colors cursor-pointer disabled:opacity-50 ${
+                                                  isDarkMode ? 'hover:bg-white/10' : 'hover:bg-black/5'
+                                                }`}
+                                              >
+                                                <span className="truncate font-medium">{sp.displayName}</span>
+                                                <span
+                                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] border shrink-0"
+                                                  style={{
+                                                    backgroundColor: `${corp.color}16`,
+                                                    borderColor: `${corp.color}40`,
+                                                    color: isDarkMode ? '#e8eaed' : corp.color,
+                                                  }}
+                                                >
+                                                  <span className="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: corp.color }} />
+                                                  <span>{formatUnifiedAccountPillLabel(corp.email, allAccountEmails)}</span>
+                                                </span>
+                                              </button>
+                                            );
+                                          })}
+                                      </div>
+                                    </div>
+                                  )}
+                                </div>
                                 <button
                                   type="button"
                                   onClick={() => void handleCopyMessageText(msg.id, msg.text)}
@@ -2640,6 +4516,19 @@ export default function ChatApp({
                                   ) : (
                                     <Copy className="w-3.5 h-3.5" />
                                   )}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleScheduleMeetingFromChat(msg)}
+                                  aria-label="Agendar reunião desta mensagem"
+                                  title="Agendar reunião"
+                                  className={`w-7 h-7 rounded-full flex items-center justify-center cursor-pointer ${
+                                    msg.isFromMe
+                                      ? 'text-white/90 hover:bg-white/25'
+                                      : 'hover:bg-black/10 dark:hover:bg-white/10'
+                                  }`}
+                                >
+                                  <Calendar className="w-3.5 h-3.5" />
                                 </button>
                                 <button
                                   type="button"
@@ -2747,6 +4636,32 @@ export default function ChatApp({
                   isDarkMode ? 'bg-[#161b24]' : 'bg-white'
                 }`}
               >
+                {activeSpaceAccountAlert && (
+                  <div
+                    data-testid="chat-composer-reconnect-banner"
+                    className={`flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl border text-xs ${
+                      isDarkMode
+                        ? 'bg-amber-500/12 border-amber-500/30 text-amber-200'
+                        : 'bg-amber-50 border-amber-300/60 text-amber-900'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2 min-w-0">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">
+                        {activeSpaceAccountAlert.message || `Conta ${activeSpaceAccountAlert.email} desconectada.`}
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      disabled={isAddingAccount}
+                      onClick={() => void handleAddAccount(activeSpaceAccountAlert.email)}
+                      className="px-3 py-1 rounded-full bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold shrink-0 cursor-pointer disabled:opacity-50"
+                    >
+                      Reconectar {formatUnifiedAccountPillLabel(activeSpaceAccountAlert.email, allAccountEmails)}
+                    </button>
+                  </div>
+                )}
+
                 {replyThread && (
                   <div
                     className={`flex items-center justify-between gap-2 px-3 py-1.5 rounded-full border text-xs ${
@@ -2776,6 +4691,101 @@ export default function ChatApp({
                       : 'bg-[#f8f9fb] border-black/12 focus-within:bg-white focus-within:border-[#1a73e8] focus-within:ring-2 focus-within:ring-[#1a73e8]/15'
                   }`}
                 >
+                  {/* Inline @ Mention Autocomplete */}
+                  {inlineMention && inlineMentionCandidates.length > 0 && (
+                    <div
+                      data-testid="chat-inline-mention-menu"
+                      className={`absolute left-2 bottom-full mb-2 w-64 rounded-2xl border shadow-2xl z-50 p-1.5 space-y-0.5 ${cardBg}`}
+                    >
+                      <div className={`px-2 py-1 text-[10px] font-semibold ${mutedText}`}>Mencionar</div>
+                      {inlineMentionCandidates.slice(0, 6).map((cand) => (
+                        <button
+                          key={`inl_${cand.handle}`}
+                          type="button"
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            applyInlineMentionCandidate(cand.handle);
+                          }}
+                          className={`w-full text-left px-2.5 py-1.5 rounded-xl text-xs flex items-center justify-between gap-2 cursor-pointer ${
+                            isDarkMode ? 'hover:bg-white/10' : 'hover:bg-black/5'
+                          }`}
+                        >
+                          <span className="font-medium truncate">{cand.label}</span>
+                          <span className={`text-[10px] shrink-0 ${mutedText}`}>{cand.handle}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Inline / Slash Command Autocomplete */}
+                  {slashQuery !== null && filteredSlashCommands.length > 0 && (
+                    <div
+                      data-testid="chat-slash-command-menu"
+                      className={`absolute left-2 bottom-full mb-2 w-72 rounded-2xl border shadow-2xl z-50 p-1.5 space-y-0.5 ${cardBg}`}
+                    >
+                      <div className={`px-2 py-1 text-[10px] font-semibold ${mutedText}`}>Comandos rápidos</div>
+                      {filteredSlashCommands.map((cmd) => (
+                        <button
+                          key={`cmd_${cmd.command}`}
+                          type="button"
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            void executeSlashCommand(cmd.command, '');
+                          }}
+                          className={`w-full text-left px-2.5 py-1.5 rounded-xl flex items-center justify-between gap-2 cursor-pointer ${
+                            isDarkMode ? 'hover:bg-white/10' : 'hover:bg-black/5'
+                          }`}
+                        >
+                          <span className="text-xs font-semibold text-[#1a73e8] dark:text-[#8ab4f8] shrink-0">{cmd.label}</span>
+                          <span className={`text-[11px] truncate ${mutedText}`}>{cmd.description}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Pending Attachment Chips */}
+                  {pendingAttachments.length > 0 && (
+                    <div
+                      data-testid="chat-pending-attachments"
+                      className={`flex flex-wrap gap-2 px-3 pt-2.5 pb-1 border-b ${
+                        isDarkMode ? 'border-white/10' : 'border-black/[0.06]'
+                      }`}
+                    >
+                      {pendingAttachments.map((att) => (
+                        <div
+                          key={att.id}
+                          className={`relative flex items-center gap-2 pr-2 pl-1.5 py-1 rounded-xl border text-xs max-w-[220px] ${
+                            isDarkMode ? 'bg-white/[0.06] border-white/15' : 'bg-white border-black/10'
+                          }`}
+                        >
+                          {att.previewDataUrl ? (
+                            <img
+                              src={att.previewDataUrl}
+                              alt={att.name}
+                              className="w-8 h-8 rounded-lg object-cover shrink-0"
+                            />
+                          ) : (
+                            <div className="w-8 h-8 rounded-lg bg-[#1a73e8]/12 text-[#1a73e8] dark:text-[#8ab4f8] flex items-center justify-center shrink-0">
+                              <FileText className="w-4 h-4" />
+                            </div>
+                          )}
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate text-[11px] font-medium">{att.name}</div>
+                            <div className={`text-[10px] ${mutedText}`}>{formatFileSizeCompact(att.sizeBytes)}</div>
+                          </div>
+                          <button
+                            type="button"
+                            aria-label={`Remover anexo ${att.name}`}
+                            onClick={() => setPendingAttachments((prev) => prev.filter((item) => item.id !== att.id))}
+                            className="w-5 h-5 rounded-full flex items-center justify-center opacity-70 hover:opacity-100 hover:bg-black/10 dark:hover:bg-white/10 cursor-pointer shrink-0"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
                   {/* Top Formatting Toolbar */}
                   {showFormatToolbar && (
                     <div
@@ -3053,9 +5063,10 @@ export default function ChatApp({
                       ref={textareaRef}
                       rows={1}
                       value={activeDraftText}
-                      onChange={(e) => setDraftText(activeSpace.id, e.target.value)}
+                      onChange={handleComposerChange}
+                      onPaste={handlePasteInComposer}
                       onKeyDown={handleComposerKeyDown}
-                      placeholder={`Mensagem em ${activeSpace.displayName} como ${formatShortAccountTag(activeSpace.accountEmail)}...`}
+                      placeholder={`Mensagem em ${activeSpace.displayName} como ${formatUnifiedAccountPillLabel(activeSpace.accountEmail, allAccountEmails)}... (@ menção, / comando)`}
                       aria-label="Escrever mensagem no Google Chat"
                       data-testid="chat-message-input"
                       className={`w-full px-3.5 pt-2.5 pb-1.5 min-h-[48px] max-h-[180px] text-sm leading-relaxed bg-transparent border-0 outline-none focus:outline-none focus:ring-0 !shadow-none focus:!shadow-none focus-visible:!shadow-none resize-none ${
@@ -3259,6 +5270,31 @@ export default function ChatApp({
                         )}
                       </div>
 
+                      <input
+                        ref={fileInputRef}
+                        type="file"
+                        multiple
+                        className="hidden"
+                        onChange={(e) => {
+                          if (e.target.files?.length) {
+                            void ingestAttachmentFiles(e.target.files);
+                          }
+                          e.target.value = '';
+                        }}
+                      />
+                      <button
+                        type="button"
+                        data-testid="chat-attach-file-btn"
+                        onClick={() => fileInputRef.current?.click()}
+                        title="Anexar arquivo ou imagem (até 10 MB)"
+                        aria-label="Anexar arquivo"
+                        className={`w-7 h-7 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+                          isDarkMode ? 'hover:bg-white/10 text-white/75' : 'hover:bg-black/5 text-gray-600'
+                        }`}
+                      >
+                        <Paperclip className="w-4 h-4" />
+                      </button>
+
                       <button
                         type="button"
                         disabled={openingDrivePicker}
@@ -3285,20 +5321,23 @@ export default function ChatApp({
                       </button>
 
                       <span
+                        data-testid="chat-composer-account-badge"
                         title={`Enviando por ${activeSpace.accountEmail}`}
                         style={{
                           backgroundColor: `${activeSpaceColor}16`,
                           borderColor: `${activeSpaceColor}40`,
                           color: isDarkMode ? '#e8eaed' : activeSpaceColor,
                         }}
-                        className="hidden sm:inline-flex items-center gap-1.5 ml-1 px-2 py-0.5 rounded-full border text-[11px] font-medium truncate max-w-[160px]"
+                        className="inline-flex items-center gap-1.5 ml-1 px-2.5 py-0.5 rounded-full border text-[11px] font-medium truncate max-w-[260px]"
                       >
                         <span
                           className="w-1.5 h-1.5 rounded-full shrink-0"
                           style={{ backgroundColor: activeSpaceColor }}
                           aria-hidden="true"
                         />
-                        <span className="truncate">{formatShortAccountTag(activeSpace.accountEmail)}</span>
+                        <span className="truncate">
+                          Enviando por {formatUnifiedAccountPillLabel(activeSpace.accountEmail, allAccountEmails)}
+                        </span>
                       </span>
                     </div>
 
@@ -3308,7 +5347,7 @@ export default function ChatApp({
                       </span>
                       <button
                         type="submit"
-                        disabled={!activeDraftText.trim() || isSending}
+                        disabled={(!activeDraftText.trim() && pendingAttachments.length === 0) || isSending}
                         aria-label="Enviar mensagem"
                         title={`Enviar por ${activeSpace.accountEmail}`}
                         data-testid="chat-send-button"
@@ -3324,6 +5363,8 @@ export default function ChatApp({
                   </div>
                 </div>
               </form>
+                </>
+              )}
             </>
           ) : (
             <div className={`flex-1 flex flex-col items-center justify-center p-6 text-center ${mutedText}`}>
@@ -3350,133 +5391,107 @@ export default function ChatApp({
             </div>
           )}
         </section>
-      </div>
 
-      {showNewConversationModal && (
-        <div
-          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
-          onClick={() => setShowNewConversationModal(false)}
-        >
-          <form
-            onSubmit={handleCreateConversation}
-            onClick={(e) => e.stopPropagation()}
-            className={`w-full max-w-md rounded-3xl border shadow-2xl p-5 space-y-4 ${cardBg}`}
+        {/* Right-Hand Thread Drawer */}
+        {openThreadDrawerName && activeSpace && (
+          <aside
+            data-testid="chat-thread-drawer"
+            className={`w-[290px] xl:w-[330px] shrink-0 border-l flex flex-col overflow-hidden ${borderClass} ${
+              isDarkMode ? 'bg-[#151a23]' : 'bg-white'
+            }`}
           >
-            <div className="flex items-center justify-between gap-2">
-              <h3 className="text-base font-semibold">Nova conversa</h3>
+            <div className={`px-4 py-3 border-b flex items-center justify-between gap-2 shrink-0 ${borderClass}`}>
+              <div className="min-w-0">
+                <h3 className="text-sm font-semibold truncate">Tópico</h3>
+                <p className={`text-[11px] truncate ${mutedText}`}>{activeSpace.displayName}</p>
+              </div>
               <button
                 type="button"
-                aria-label="Fechar nova conversa"
-                onClick={() => setShowNewConversationModal(false)}
-                className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+                aria-label="Fechar painel de tópico"
+                onClick={() => setOpenThreadDrawerName(null)}
+                className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer shrink-0"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
-
-            <div className="grid grid-cols-2 gap-1.5 p-1 rounded-full bg-black/[0.04] dark:bg-white/[0.06]">
-              <button
-                type="button"
-                onClick={() => setNewConvType('DIRECT_MESSAGE')}
-                className={`py-1.5 rounded-full text-xs font-semibold transition-colors cursor-pointer ${
-                  newConvType === 'DIRECT_MESSAGE'
-                    ? isDarkMode
-                      ? 'bg-white/15 text-white'
-                      : 'bg-white text-[#1a73e8] shadow-xs'
-                    : mutedText
-                }`}
-              >
-                Mensagem direta
-              </button>
-              <button
-                type="button"
-                onClick={() => setNewConvType('SPACE')}
-                className={`py-1.5 rounded-full text-xs font-semibold transition-colors cursor-pointer ${
-                  newConvType === 'SPACE'
-                    ? isDarkMode
-                      ? 'bg-white/15 text-white'
-                      : 'bg-white text-[#1a73e8] shadow-xs'
-                    : mutedText
-                }`}
-              >
-                Novo espaço
-              </button>
-            </div>
-
-            {effectiveAccounts.length > 0 && (
-              <div className="space-y-1.5">
-                <span className={`text-xs font-medium ${mutedText}`}>Conta de origem</span>
-                <div className="flex flex-wrap gap-1.5">
-                  {effectiveAccounts.map((acc) => {
-                    const active = (newConvAccountId || effectiveAccounts[0]?.id) === acc.id;
-                    const corpColor = formatCorporateAccountLabel(acc.email || acc.id, acc.color).color;
-                    return (
-                      <button
-                        key={acc.id}
-                        type="button"
-                        onClick={() => setNewConvAccountId(acc.id)}
-                        style={
-                          active
-                            ? {
-                                backgroundColor: `${corpColor}20`,
-                                borderColor: corpColor,
-                                color: isDarkMode ? '#ffffff' : corpColor,
-                              }
-                            : undefined
-                        }
-                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-xs font-medium transition-colors cursor-pointer ${
-                          active
-                            ? ''
-                            : isDarkMode
-                            ? 'border-white/15 text-white/80'
-                            : 'border-gray-200 text-gray-700'
-                        }`}
-                      >
-                        <span className="w-2 h-2 rounded-full" style={{ backgroundColor: corpColor }} />
-                        <span>{formatShortAccountTag(acc.email)}</span>
-                      </button>
-                    );
-                  })}
+            <div className={`flex-1 overflow-y-auto p-3 space-y-3 ${isDarkMode ? 'bg-[#0f131a]/50' : 'bg-[#f8f9fb]'}`}>
+              {activeThreadDrawerMessages.map((tm, idx) => (
+                <div
+                  key={`td_${tm.id}`}
+                  className={`p-3 rounded-2xl border space-y-1.5 ${
+                    idx === 0
+                      ? isDarkMode
+                        ? 'bg-[#1d2534] border-white/15'
+                        : 'bg-white border-black/10 shadow-2xs'
+                      : isDarkMode
+                        ? 'bg-[#161c27] border-white/10'
+                        : 'bg-white/90 border-black/[0.06]'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold truncate">{tm.isFromMe ? 'Você' : tm.senderName}</span>
+                    <span className={`text-[10px] tabular-nums shrink-0 ${mutedText}`}>{formatChatTimeShort(tm.timestampMs)}</span>
+                  </div>
+                  <ChatFormattedMessageBody
+                    text={tm.text}
+                    attachments={tm.attachments}
+                    messageId={`drawer_${tm.id}`}
+                    isFromMe={false}
+                    isDarkMode={isDarkMode}
+                    copiedCodeKey={copiedCodeKey}
+                    onCopyCode={(k, c) => void handleCopyCodeSnippet(k, c)}
+                  />
                 </div>
-              </div>
-            )}
-
-            <div className="space-y-1.5">
-              <label className={`text-xs font-medium block ${mutedText}`}>
-                {newConvType === 'DIRECT_MESSAGE' ? 'Nome ou e-mail do contato' : 'Nome do espaço'}
-              </label>
+              ))}
+            </div>
+            <form onSubmit={submitThreadDrawerReply} className={`p-3 border-t flex items-center gap-2 shrink-0 ${borderClass}`}>
               <input
                 type="text"
-                autoFocus
-                required
-                value={newConvTitle}
-                onChange={(e) => setNewConvTitle(e.target.value)}
-                placeholder={newConvType === 'DIRECT_MESSAGE' ? 'Ex: Camila Silva ou camila@empresa.com' : 'Ex: Projeto Lançamento'}
-                className={`w-full px-3.5 py-2.5 rounded-2xl border text-sm outline-none ${
+                value={threadDrawerDraft}
+                onChange={(e) => setThreadDrawerDraft(e.target.value)}
+                placeholder="Responder no tópico..."
+                aria-label="Responder no tópico"
+                className={`flex-1 min-w-0 px-3 py-2 rounded-full border text-xs outline-none ${
                   isDarkMode
-                    ? 'bg-white/5 border-white/15 text-white focus:border-[#1a73e8]'
+                    ? 'bg-white/5 border-white/15 text-white focus:border-[#8ab4f8]'
                     : 'bg-gray-50 border-gray-200 text-[#1f1f1f] focus:bg-white focus:border-[#1a73e8]'
                 }`}
               />
-            </div>
-
-            <div className="flex items-center justify-end gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => setShowNewConversationModal(false)}
-                className={`px-4 py-2 rounded-full text-xs font-medium ${mutedText} hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer`}
-              >
-                Cancelar
-              </button>
               <button
                 type="submit"
-                disabled={!newConvTitle.trim() || creatingConversation}
-                className="px-4 py-2 rounded-full bg-[#1a73e8] hover:bg-[#1557b0] text-white text-xs font-semibold disabled:opacity-50 cursor-pointer"
+                disabled={!threadDrawerDraft.trim() || isSending}
+                aria-label="Enviar resposta no tópico"
+                className="w-8 h-8 rounded-full bg-[#1a73e8] hover:bg-[#1557b0] text-white flex items-center justify-center shrink-0 disabled:opacity-40 cursor-pointer"
               >
-                {creatingConversation ? 'Criando...' : newConvType === 'DIRECT_MESSAGE' ? 'Iniciar chat' : 'Criar espaço'}
+                <Send className="w-3.5 h-3.5" />
               </button>
-            </div>
-          </form>
+            </form>
+          </aside>
+        )}
+      </div>
+
+      {previewModalImage && (
+        <div
+          className={`fixed bottom-6 right-6 z-[80] max-w-md w-[calc(100vw-3rem)] rounded-2xl border shadow-2xl p-3 space-y-2 ${
+            isDarkMode ? 'bg-[#191f2a]/95 border-white/15 text-white' : 'bg-white/95 border-black/10 text-[#1f1f1f]'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-semibold truncate">{previewModalImage.alt}</span>
+            <button
+              type="button"
+              aria-label="Fechar imagem"
+              onClick={() => setPreviewModalImage(null)}
+              className="w-7 h-7 rounded-full flex items-center justify-center hover:bg-black/10 dark:hover:bg-white/10 cursor-pointer shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <img
+            src={previewModalImage.src}
+            alt={previewModalImage.alt}
+            className="w-full max-h-[60vh] rounded-xl object-contain bg-black/5 dark:bg-black/25"
+          />
         </div>
       )}
     </div>

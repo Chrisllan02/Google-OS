@@ -61,28 +61,52 @@ export function tagEventWithAccount(
   };
 }
 
+export function resolveCalendarOriginAccount(entry: {
+  rawCalendarId?: string;
+  calendarId?: string;
+  accountId?: string;
+  accountEmail?: string;
+}): string {
+  const namespacedRef = (entry.calendarId || '').trim();
+  const parsed = parseNamespacedCalendarId(namespacedRef);
+  const rawCal = (entry.rawCalendarId?.trim() || parsed.rawCalendarId || '').trim().toLowerCase();
+  const isNonPersonCalendar =
+    rawCal.includes('@group.') ||
+    rawCal.includes('@resource.') ||
+    rawCal.includes('@import.calendar.google.com');
+  if (rawCal.includes('@') && !isNonPersonCalendar) {
+    return rawCal;
+  }
+  return normalizeAccountId(entry.accountId || entry.accountEmail || parsed.accountId);
+}
+
+export function resolveCalendarListOriginAccount(
+  cal: Pick<CalendarListEntry, 'id' | 'rawCalendarId' | 'accountId' | 'accountEmail'>,
+): string {
+  return resolveCalendarOriginAccount({
+    rawCalendarId: cal.rawCalendarId,
+    calendarId: cal.id,
+    accountId: cal.accountId,
+    accountEmail: cal.accountEmail,
+  });
+}
+
 export function filterCalendarsByAccount(
   calendars: CalendarListEntry[],
   selectedAccountId: 'all' | string,
 ): CalendarListEntry[] {
-  if (!selectedAccountId || selectedAccountId === 'all') return calendars;
   const norm = normalizeAccountId(selectedAccountId);
-  return calendars.filter((cal) => {
-    const calAcc = normalizeAccountId(cal.accountId || cal.accountEmail || parseNamespacedCalendarId(cal.id).accountId);
-    return calAcc === norm;
-  });
+  if (!norm || norm === 'all') return calendars;
+  return calendars.filter((cal) => resolveCalendarListOriginAccount(cal) === norm);
 }
 
 export function filterEventsByAccount<T extends CalendarEvent>(
   events: T[],
   selectedAccountId: 'all' | string,
 ): T[] {
-  if (!selectedAccountId || selectedAccountId === 'all') return events;
   const norm = normalizeAccountId(selectedAccountId);
-  return events.filter((ev) => {
-    const evAcc = normalizeAccountId(ev.accountId || ev.accountEmail || parseNamespacedCalendarId(ev.calendarId).accountId);
-    return evAcc === norm;
-  });
+  if (!norm || norm === 'all') return events;
+  return events.filter((ev) => resolveCalendarOriginAccount(ev) === norm);
 }
 
 export interface AccountSummaryMetrics {
@@ -125,7 +149,7 @@ export function computeAccountSummaryMetrics(
   for (const ev of sources.events) {
     const startDate = new Date(ev.start);
     if (Number.isNaN(startDate.getTime()) || startDate.toDateString() !== todayStr) continue;
-    const norm = normalizeAccountId(ev.accountId || ev.accountEmail || parseNamespacedCalendarId(ev.calendarId).accountId);
+    const norm = resolveCalendarOriginAccount(ev);
     if (norm && result[norm]) {
       result[norm].todayEvents += 1;
     }
@@ -260,6 +284,33 @@ export function extractAccountOrganization(
   };
 }
 
+export function formatUnifiedAccountPillLabel(
+  email: string,
+  allEmails: string[] = [],
+): string {
+  const clean = (email || '').trim();
+  if (!clean) return 'Conta';
+  const identity = extractAccountOrganization(clean);
+  const localPart = clean.split('@')[0] || clean;
+  const shortLocal = localPart.split(/[._-]+/)[0] || localPart;
+
+  if (identity.kind === 'personal') {
+    const personalCount = allEmails.filter(
+      (em) => extractAccountOrganization(em).kind === 'personal',
+    ).length;
+    if (personalCount <= 1) return 'Pessoal';
+    return shortLocal.charAt(0).toUpperCase() + shortLocal.slice(1);
+  }
+
+  const sameOrgCount = allEmails.filter(
+    (em) => extractAccountOrganization(em).id === identity.id,
+  ).length;
+  if (sameOrgCount <= 1) {
+    return identity.label;
+  }
+  return `${identity.label} (${shortLocal})`;
+}
+
 export function groupAccountsByOrganization(
   accounts: ConnectedAccountRecord[],
 ): OrganizationOption[] {
@@ -315,11 +366,9 @@ export function filterEventsByOrganization<T extends CalendarEvent>(
   selectedOrgId: 'all' | string,
 ): T[] {
   if (!selectedOrgId || selectedOrgId === 'all') return events;
-  return events.filter((ev) => {
-    const evAcc =
-      ev.accountId || ev.accountEmail || parseNamespacedCalendarId(ev.calendarId).accountId;
-    return accountMatchesOrganization(evAcc, selectedOrgId);
-  });
+  return events.filter((ev) =>
+    accountMatchesOrganization(resolveCalendarOriginAccount(ev), selectedOrgId),
+  );
 }
 
 export function filterEmailsByOrganization<T extends EmailItem>(

@@ -97,9 +97,13 @@ export const WORKSPACE_SCOPES = [
   'https://www.googleapis.com/auth/meetings.space.created',
   'https://www.googleapis.com/auth/contacts.readonly',
   'https://www.googleapis.com/auth/contacts.other.readonly',
+  'https://www.googleapis.com/auth/chat.spaces',
   'https://www.googleapis.com/auth/chat.spaces.readonly',
+  'https://www.googleapis.com/auth/chat.messages',
   'https://www.googleapis.com/auth/chat.messages.readonly',
   'https://www.googleapis.com/auth/chat.messages.create',
+  'https://www.googleapis.com/auth/chat.messages.reactions',
+  'https://www.googleapis.com/auth/chat.memberships',
   'https://www.googleapis.com/auth/chat.memberships.readonly',
   'https://www.googleapis.com/auth/chat.users.readstate',
 ] as const;
@@ -4597,7 +4601,12 @@ async function googleChatFetch<T>(
     }
     throw new Error(`Google Chat API (${res.status}): ${errText.slice(0, 220)}`);
   }
-  return (await res.json()) as T;
+  if (res.status === 204 || res.headers.get('content-length') === '0') {
+    return {} as T;
+  }
+  const text = await res.text();
+  if (!text.trim()) return {} as T;
+  return JSON.parse(text) as T;
 }
 
 export interface RemoteChatSpace {
@@ -4607,6 +4616,10 @@ export interface RemoteChatSpace {
   type?: string;
   singleUserBotDm?: boolean;
   lastActiveTime?: string;
+  spaceDetails?: {
+    description?: string;
+    guidelines?: string;
+  };
   membershipCount?: {
     joinedDirectHumanUserCount?: number;
     joinedGroupCount?: number;
@@ -4632,11 +4645,27 @@ export interface RemoteChatMessage {
     thumbnailUri?: string;
     downloadUri?: string;
     driveDataRef?: { driveFileId?: string };
+    attachmentDataRef?: {
+      resourceName?: string;
+      attachmentUploadToken?: string;
+    };
   }>;
   sender?: {
     name?: string;
     displayName?: string;
     type?: string;
+  };
+}
+
+export interface RemoteChatReaction {
+  name?: string;
+  user?: {
+    name?: string;
+    displayName?: string;
+    type?: string;
+  };
+  emoji?: {
+    unicode?: string;
   };
 }
 
@@ -4709,16 +4738,30 @@ export async function sendChatMessageRemote(
   accessToken: string,
   spaceName: string,
   text: string,
-  options?: { threadName?: string },
+  options?: {
+    threadName?: string;
+    attachments?: Array<{
+      contentName?: string;
+      contentType?: string;
+      attachmentDataRef: { attachmentUploadToken: string };
+    }>;
+  },
 ): Promise<RemoteChatMessage> {
   const cleanSpace = spaceName.replace(/^\/+/, '');
   const hasThread = Boolean(options?.threadName?.trim());
   const url = hasThread
     ? `https://chat.googleapis.com/v1/${cleanSpace}/messages?messageReplyOption=REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD`
     : `https://chat.googleapis.com/v1/${cleanSpace}/messages`;
-  const payload: Record<string, unknown> = { text: text.trim() };
+  const payload: Record<string, unknown> = {};
+  const trimmedText = (text || '').trim();
+  if (trimmedText || !(options?.attachments && options.attachments.length > 0)) {
+    payload.text = trimmedText;
+  }
   if (hasThread) {
     payload.thread = { name: options!.threadName!.trim() };
+  }
+  if (options?.attachments && options.attachments.length > 0) {
+    payload.attachment = options.attachments;
   }
   return googleChatFetch<RemoteChatMessage>(
     accessToken,
@@ -4730,18 +4773,186 @@ export async function sendChatMessageRemote(
   );
 }
 
+export async function uploadChatAttachmentRemote(
+  accessToken: string,
+  spaceName: string,
+  file: { name: string; mimeType: string; bytes: Uint8Array | ArrayBuffer | Blob },
+): Promise<{ attachmentUploadToken: string }> {
+  const cleanSpace = spaceName.replace(/^\/+/, '');
+  const safeName = (file.name || 'anexo').trim();
+  const url = `https://chat.googleapis.com/upload/v1/${cleanSpace}/attachments:upload?filename=${encodeURIComponent(safeName)}`;
+  const body: BodyInit =
+    file.bytes instanceof Uint8Array
+      ? (file.bytes.slice().buffer as ArrayBuffer)
+      : (file.bytes as BodyInit);
+  const res = await fetchWithTimeout(
+    url,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': file.mimeType || 'application/octet-stream',
+      },
+      body,
+    },
+    GOOGLE_API_TIMEOUT_MS,
+  );
+  if (res.status === 401) {
+    const errText = await res.text().catch(() => '');
+    if (/scope|permission|insufficient|chat app|not authorized/i.test(errText)) {
+      throw new GoogleChatPermissionError();
+    }
+    unauthorizedListener?.(accessToken);
+    throw new GoogleApiAuthError();
+  }
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    if (res.status === 404 || /Chat app not found/i.test(errText)) {
+      throw new GoogleChatSetupError();
+    }
+    if (
+      res.status === 403 &&
+      /consumer|gmail\.com|not supported for consumer|requires a google workspace account/i.test(errText)
+    ) {
+      throw new GoogleChatUnsupportedAccountError();
+    }
+    if (res.status === 403) {
+      throw new GoogleChatPermissionError();
+    }
+    throw new Error(`Google Chat Upload API (${res.status}): ${errText.slice(0, 220)}`);
+  }
+  const data = (await res.json()) as {
+    attachmentDataRef?: { attachmentUploadToken?: string };
+  };
+  const token = data.attachmentDataRef?.attachmentUploadToken?.trim() || '';
+  if (!token) {
+    throw new Error('Google Chat Upload API não retornou token de anexo.');
+  }
+  return { attachmentUploadToken: token };
+}
+
 export async function createChatSpaceRemote(
   accessToken: string,
-  input: { displayName: string; spaceType: 'SPACE' | 'DIRECT_MESSAGE' },
+  input: { displayName: string; spaceType: 'SPACE' | 'DIRECT_MESSAGE'; description?: string },
 ): Promise<RemoteChatSpace> {
   const payload =
     input.spaceType === 'DIRECT_MESSAGE'
       ? { spaceType: 'DIRECT_MESSAGE' }
-      : { spaceType: 'SPACE', displayName: input.displayName.trim() };
+      : {
+          spaceType: 'SPACE',
+          displayName: input.displayName.trim(),
+          ...(input.description?.trim()
+            ? { spaceDetails: { description: input.description.trim() } }
+            : {}),
+        };
   return googleChatFetch<RemoteChatSpace>(accessToken, 'https://chat.googleapis.com/v1/spaces', {
     method: 'POST',
     body: JSON.stringify(payload),
   });
+}
+
+export async function setupChatSpaceRemote(
+  accessToken: string,
+  input: {
+    spaceType: 'SPACE' | 'DIRECT_MESSAGE';
+    displayName?: string;
+    description?: string;
+    memberEmails?: string[];
+  },
+): Promise<RemoteChatSpace> {
+  const cleanEmails = Array.from(
+    new Set(
+      (input.memberEmails || [])
+        .map((e) => e.trim().toLowerCase())
+        .filter((e) => e.includes('@')),
+    ),
+  );
+  const spacePayload: Record<string, unknown> = {
+    spaceType: input.spaceType,
+  };
+  if (input.spaceType === 'SPACE' && input.displayName?.trim()) {
+    spacePayload.displayName = input.displayName.trim();
+  }
+  if (input.spaceType === 'SPACE' && input.description?.trim()) {
+    spacePayload.spaceDetails = { description: input.description.trim() };
+  }
+  const body: Record<string, unknown> = { space: spacePayload };
+  if (cleanEmails.length > 0) {
+    body.memberships = cleanEmails.map((email) => ({
+      member: { name: `users/${email}`, type: 'HUMAN' },
+    }));
+  }
+  return googleChatFetch<RemoteChatSpace>(
+    accessToken,
+    'https://chat.googleapis.com/v1/spaces:setup',
+    {
+      method: 'POST',
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+export async function updateChatSpaceRemote(
+  accessToken: string,
+  spaceName: string,
+  updates: { displayName?: string; description?: string },
+): Promise<RemoteChatSpace> {
+  const cleanSpace = spaceName.replace(/^\/+/, '');
+  const masks: string[] = [];
+  const payload: Record<string, unknown> = {};
+  if (typeof updates.displayName === 'string' && updates.displayName.trim()) {
+    payload.displayName = updates.displayName.trim();
+    masks.push('displayName');
+  }
+  if (typeof updates.description === 'string') {
+    payload.spaceDetails = { description: updates.description.trim() };
+    masks.push('spaceDetails.description');
+  }
+  if (masks.length === 0) {
+    throw new Error('Nenhum campo informado para atualizar o espaço.');
+  }
+  return googleChatFetch<RemoteChatSpace>(
+    accessToken,
+    `https://chat.googleapis.com/v1/${cleanSpace}?updateMask=${encodeURIComponent(masks.join(','))}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function addChatMemberRemote(
+  accessToken: string,
+  spaceName: string,
+  memberEmail: string,
+): Promise<RemoteChatMember> {
+  const cleanSpace = spaceName.replace(/^\/+/, '');
+  const cleanEmail = memberEmail.trim().toLowerCase();
+  return googleChatFetch<RemoteChatMember>(
+    accessToken,
+    `https://chat.googleapis.com/v1/${cleanSpace}/members`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        member: {
+          name: `users/${cleanEmail}`,
+          type: 'HUMAN',
+        },
+      }),
+    },
+  );
+}
+
+export async function removeChatMemberRemote(
+  accessToken: string,
+  membershipName: string,
+): Promise<void> {
+  const cleanMembership = membershipName.replace(/^\/+/, '');
+  await googleChatFetch<Record<string, never>>(
+    accessToken,
+    `https://chat.googleapis.com/v1/${cleanMembership}`,
+    { method: 'DELETE' },
+  );
 }
 
 export async function updateChatMessageRemote(
@@ -4785,6 +4996,36 @@ export async function createChatReactionRemote(
       method: 'POST',
       body: JSON.stringify({ emoji: { unicode: unicodeEmoji } }),
     },
+  );
+}
+
+export async function listChatReactionsRemote(
+  accessToken: string,
+  messageName: string,
+  filterEmoji?: string,
+): Promise<RemoteChatReaction[]> {
+  const cleanName = messageName.replace(/^\/+/, '');
+  const params = new URLSearchParams({ pageSize: '50' });
+  if (filterEmoji?.trim()) {
+    const escaped = filterEmoji.trim().replace(/"/g, '\\"');
+    params.set('filter', `emoji.unicode = "${escaped}"`);
+  }
+  const res = await googleChatFetch<{ reactions?: RemoteChatReaction[] }>(
+    accessToken,
+    `https://chat.googleapis.com/v1/${cleanName}/reactions?${params.toString()}`,
+  );
+  return res.reactions || [];
+}
+
+export async function deleteChatReactionRemote(
+  accessToken: string,
+  reactionName: string,
+): Promise<void> {
+  const cleanReaction = reactionName.replace(/^\/+/, '');
+  await googleChatFetch<Record<string, never>>(
+    accessToken,
+    `https://chat.googleapis.com/v1/${cleanReaction}`,
+    { method: 'DELETE' },
   );
 }
 
