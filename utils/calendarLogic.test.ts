@@ -11,6 +11,7 @@ import {
   suggestAvailableSlots,
   exportEventsToICS,
   parseICSContent,
+  isLocalCalendarId,
 } from './calendarLogic';
 
 const SAMPLE_EVENTS: EnrichedCalendarEvent[] = [
@@ -688,6 +689,9 @@ test('deduplicateUnifiedCalendarEvents collapses cross-invited iCalUID events an
   assert.deepEqual(synced.alsoInAccounts, ['site@diaestudio.com']);
 });
 
-
-
-
+test('isLocalCalendarId marks only calendars created on this device', () => {
+  assert.equal(isLocalCalendarId('cal_1700000000000'), true);
+  assert.equal(isLocalCalendarId('ana@example.com::cal_1'), true);
+  assert.equal(isLocalCalendarId('ana@example.com::primary'), false);
+  assert.equal(isLocalCalendarId('medical_team@group.calendar.google.com'), false);
+});

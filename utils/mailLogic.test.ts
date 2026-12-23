@@ -13,8 +13,10 @@ import {
   extractReadableEmailText,
   sanitizeSidebarLabels,
   filterVisibleEmailLabels,
+  labelsForAccount,
   computeFolderCounts,
   buildReplyAllRecipients,
+  resolveReplyRecipients,
   detectLikelyPortuguese,
   parseEmlContent,
   emailBelongsToFolder,
@@ -416,7 +418,7 @@ test('legacy cached emails without timestampMs sort descending (Keeta 23:04 abov
   assert.equal(parseEmailDateTimeString('05/12 14:30', refNow), new Date(2026, 11, 5, 14, 30).getTime());
 });
 
-test('duplicate GitHub workflow run notifications with identical subject and sender group into one (2) thread', () => {
+test('received e-mails with the same sender and subject stay apart unless they share a Message-ID', () => {
   const refNow = new Date(2026, 11, 7, 19, 0, 0).getTime();
   const runs: EmailItem[] = [
     {
@@ -449,11 +451,12 @@ test('duplicate GitHub workflow run notifications with identical subject and sen
     },
   ];
 
-  const grouped = deduplicateAndGroupEmailsByThread(runs, refNow);
+  assert.equal(deduplicateAndGroupEmailsByThread(runs, refNow).length, 2);
+
+  const copies = runs.map((run) => ({ ...run, messageIdHeader: '<run@github.com>' }));
+  const grouped = deduplicateAndGroupEmailsByThread(copies, refNow);
   assert.equal(grouped.length, 1);
   assert.equal(grouped[0].messageCount, 2);
-  assert.equal(grouped[0].messages?.length, 2);
-  assert.equal(grouped[0].time, '07/12 17:46');
   assert.deepEqual(grouped[0].threadIds?.sort(), ['thr-run-1', 'thr-run-2']);
 });
 
@@ -1155,4 +1158,30 @@ test('extractPlainTextFromHtml, parseListUnsubscribeHeader, formatSignatureBlock
   assert.equal(step3, '<p>Corpo do e-mail</p>');
 });
 
+test('resolveReplyRecipients does not reply to yourself when the last message is yours', () => {
+  const selfEmails = ['eu@example.com', 'alias@example.com'];
+  assert.deepEqual(
+    resolveReplyRecipients({ senderEmail: 'Alias@example.com', to: 'Ana <ana@example.com>', cc: 'eu@example.com, bia@example.com', selfEmails }),
+    { to: 'Ana <ana@example.com>', cc: '' },
+  );
+  assert.deepEqual(
+    resolveReplyRecipients({ senderEmail: 'eu@example.com', to: 'ana@example.com', cc: 'alias@example.com, bia@example.com', selfEmails, replyAll: true }),
+    { to: 'ana@example.com', cc: 'bia@example.com' },
+  );
+  assert.deepEqual(
+    resolveReplyRecipients({ senderEmail: 'ana@example.com', to: 'alias@example.com, bia@example.com', selfEmails, replyAll: true }),
+    { to: 'ana@example.com', cc: 'bia@example.com' },
+  );
+});
 
+test('labels with the same id or name in different accounts never merge or cross', () => {
+  const labels = sanitizeSidebarLabels([
+    { id: 'Label_1', name: 'Clientes', colorClass: '', accountId: 'a@example.com' },
+    { id: 'Label_1', name: 'Pessoal', colorClass: '', accountId: 'b@example.com' },
+    { id: 'Label_2', name: 'Clientes', colorClass: '', accountId: 'b@example.com' },
+  ]);
+  assert.equal(labels.length, 3);
+  assert.deepEqual(filterVisibleEmailLabels(['Label_1'], labels, 'a@example.com').map((l) => l.name), ['Clientes']);
+  assert.deepEqual(filterVisibleEmailLabels(['Label_1'], labels, 'b@example.com').map((l) => l.name), ['Pessoal']);
+  assert.deepEqual(labelsForAccount(labels, 'a@example.com').map((l) => l.id), ['Label_1']);
+});

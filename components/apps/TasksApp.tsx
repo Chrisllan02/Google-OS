@@ -21,9 +21,15 @@ import {
   isTaskOverdue,
   filterTasksByQuery,
   deleteSubtaskFromTask,
-  updateSubtaskTitle,
   moveTaskToTopOfList,
+  parseTaskDate,
+  toTaskDay,
+  isGoogleTask,
+  findTaskById,
+  patchTaskById,
+  toRemoteTaskPatch,
 } from '../../utils/tasksLogic';
+import { confirmWorkspaceAction } from '../../utils/workspaceConfirm';
 import { GoogleIcons } from '../GoogleIcons';
 
 interface TasksAppProps {
@@ -105,16 +111,6 @@ export default function TasksApp({
   const isEditingListsRef = useRef(false);
   isEditingListsRef.current = Boolean(renamingListId || isCreatingList);
 
-  const formatLocalInputDate = (iso?: string): string => {
-    if (!iso) return '';
-    const d = new Date(iso);
-    if (Number.isNaN(d.getTime())) return '';
-    const yyyy = d.getFullYear();
-    const mm = String(d.getMonth() + 1).padStart(2, '0');
-    const dd = String(d.getDate()).padStart(2, '0');
-    return `${yyyy}-${mm}-${dd}`;
-  };
-
   useEffect(() => {
     bridge.getTaskLists().then((lists) => {
       if (lists && lists.length > 0) setTaskLists(lists);
@@ -133,6 +129,7 @@ export default function TasksApp({
     if (isSyncingTasks) return;
     setIsSyncingTasks(true);
     try {
+      await flushAllTaskPushes();
       const res = await bridge.syncTasksNow();
       setTaskLists(res.lists);
       setTasks(res.tasks);
@@ -155,14 +152,142 @@ export default function TasksApp({
     setTaskLists(data.taskLists);
   }, [data?.taskLists]);
 
+  const tasksRef = useRef(tasks);
+  tasksRef.current = tasks;
+
+  // Deep link (palette, feed, notification): show the task in its own account and list.
+  const targetTaskId = (data as { taskId?: string | number } | undefined)?.taskId;
+  const openedTargetRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (targetTaskId === undefined || openedTargetRef.current === String(targetTaskId)) return;
+    const id = String(targetTaskId);
+    const task = tasks.find((t) => String(t.id) === id || (t.subtasks || []).some((sub) => String(sub.id) === id));
+    if (!task) return;
+    openedTargetRef.current = id;
+    setSearchQuery('');
+    setDueFilter('all');
+    setSelectedAccountId(task.accountId ? normalizeAccountId(task.accountId) : 'all');
+    setSelectedView(task.listId || 'default');
+    if (task.completed) setCollapsedCompleted((prev) => ({ ...prev, [task.listId || 'default']: false }));
+    setActiveTask(task);
+    window.setTimeout(() => {
+      document.querySelector(`[data-full-task-id="${CSS.escape(String(task.id))}"]`)?.scrollIntoView({ block: 'center' });
+    }, 100);
+  }, [targetTaskId, tasks]);
+
   const syncTasks = (updated: TaskItem[]) => {
+    tasksRef.current = updated;
     setTasks(updated);
     if (onUpdate) onUpdate(updated);
     void bridge.saveAllTasks(updated);
-    if (activeTask) {
-      const refreshed = updated.find((t) => t.id === activeTask.id) || null;
-      setActiveTask(refreshed);
+    setActiveTask((current) => (current ? updated.find((t) => t.id === current.id) || null : null));
+  };
+
+  const errorText = (err: unknown, fallback: string) =>
+    err instanceof Error && err.message ? err.message : fallback;
+
+  const reloadTasks = async () => {
+    const all = await bridge.getTasks('all');
+    tasksRef.current = all;
+    setTasks(all);
+    if (onUpdate) onUpdate(all);
+    setActiveTask((current) => (current ? all.find((t) => t.id === current.id) || null : null));
+    return all;
+  };
+
+  const isGoogleList = (listId?: string) => Boolean(taskLists.find((l) => l.id === listId)?.accountId);
+
+  type PendingPush = {
+    task: TaskItem;
+    patch: Partial<TaskItem>;
+    before: Partial<TaskItem>;
+    timer?: ReturnType<typeof setTimeout>;
+  };
+  const pendingPushRef = useRef(new Map<string, PendingPush>());
+
+  const flushTaskPush = async (id: string) => {
+    const entry = pendingPushRef.current.get(id);
+    if (!entry) return;
+    pendingPushRef.current.delete(id);
+    if (entry.timer) clearTimeout(entry.timer);
+    const revert = () => syncTasks(patchTaskById(tasksRef.current, id, entry.before));
+    try {
+      const ok = await bridge.updateTask(
+        { id, listId: entry.task.listId, accountId: entry.task.accountId, ...entry.patch },
+        { skipConfirm: true },
+      );
+      if (!ok) revert();
+    } catch (err) {
+      revert();
+      toast(errorText(err, 'Não foi possível salvar no Google Tarefas.'));
     }
+  };
+
+  const flushAllTaskPushes = () =>
+    Promise.all(Array.from(pendingPushRef.current.keys()).map((id) => flushTaskPush(String(id))));
+
+  useEffect(() => () => void flushAllTaskPushes(), []);
+
+  const applyTaskEdit = (id: string, updates: Partial<TaskItem>, debounce = false) => {
+    const previous = findTaskById(tasksRef.current, id);
+    if (!previous) return;
+    syncTasks(patchTaskById(tasksRef.current, id, updates));
+    const patch = toRemoteTaskPatch(updates);
+    if (!isGoogleTask(previous) || Object.keys(patch).length === 0) return;
+    const pending = pendingPushRef.current.get(id);
+    if (pending?.timer) clearTimeout(pending.timer);
+    const before: Partial<TaskItem> = Object.fromEntries(
+      Object.keys(patch).map((key) => [key, previous[key as keyof TaskItem]]),
+    );
+    const entry: PendingPush = {
+      task: previous,
+      patch: { ...pending?.patch, ...patch },
+      before: { ...before, ...pending?.before },
+    };
+    pendingPushRef.current.set(id, entry);
+    if (debounce) entry.timer = setTimeout(() => void flushTaskPush(id), 800);
+    else void flushTaskPush(id);
+  };
+
+  const createGoogleTask = async (source: TaskItem, listId: string, parent?: string, skipConfirm = false) => {
+    const res = await bridge.createTask(
+      source.title,
+      source.details || '',
+      listId,
+      toTaskDay(source.date) || undefined,
+      parent,
+      {
+        starred: source.starred,
+        time: source.time,
+        recurrence: source.recurrence,
+        linkedSource: source.linkedSource,
+        accountId: source.accountId,
+        accountEmail: source.accountEmail,
+      },
+      { skipConfirm },
+    );
+    return res.success ? res.task : null;
+  };
+
+  const copyTaskToGoogle = async (source: TaskItem) => {
+    const listId = source.listId || 'default';
+    const created = await createGoogleTask(source, listId);
+    if (!created) return null;
+    for (const sub of source.subtasks || []) {
+      await createGoogleTask(
+        { ...sub, accountId: source.accountId, accountEmail: source.accountEmail },
+        listId,
+        created.id,
+        true,
+      );
+    }
+    return created;
+  };
+
+  const blocksListMove = (task: TaskItem | undefined, listId: string) => {
+    if (!task || task.listId === listId || !(isGoogleTask(task) || isGoogleList(listId))) return false;
+    toast('Mover tarefas do Google entre listas ainda não é suportado.');
+    return true;
   };
 
   const syncLists = (updated: TaskList[]) => {
@@ -196,10 +321,12 @@ export default function TasksApp({
         if (fromIdx !== -1 && toIdx !== -1) {
           const [moved] = next.splice(fromIdx, 1);
           const nextListId = targetListId || tasks[toIdx]?.listId || moved.listId;
-          next.splice(toIdx, 0, { ...moved, listId: nextListId });
-          syncTasks(next);
+          if (!blocksListMove(moved, nextListId || 'default')) {
+            next.splice(toIdx, 0, { ...moved, listId: nextListId });
+            syncTasks(next);
+          }
         }
-      } else if (targetListId) {
+      } else if (targetListId && !blocksListMove(tasks.find((t) => t.id === draggedTaskId), targetListId)) {
         syncTasks(
           tasks.map((t) => (t.id === draggedTaskId ? { ...t, listId: targetListId } : t))
         );
@@ -230,31 +357,33 @@ export default function TasksApp({
   }, [showSettingsPopover]);
 
   const handleToggleTask = async (id: string) => {
-    const target = tasks.find((t) => t.id === id);
+    const target = tasksRef.current.find((t) => t.id === id);
     if (!target) return;
     const willComplete = !target.completed;
     const nowIso = new Date().toISOString();
 
-    if (!String(target.id).startsWith('tk_')) {
-      const ok = await bridge.toggleTask(target.id, target.listId);
-      if (!ok) return;
-    }
+    try {
+      if (!String(target.id).startsWith('tk_')) {
+        await flushTaskPush(id);
+        const ok = await bridge.toggleTask(target.id, target.listId);
+        if (!ok) return;
+      }
 
-    let updated = tasks.map((t) =>
-      t.id === id
-        ? { ...t, completed: willComplete, completedAt: willComplete ? nowIso : undefined }
-        : t
-    );
+      syncTasks(
+        patchTaskById(tasksRef.current, id, {
+          completed: willComplete,
+          completedAt: willComplete ? nowIso : undefined,
+        }),
+      );
 
-    if (willComplete && target.recurrence && target.recurrence !== 'none') {
-      const nextDateIso = computeNextRecurrenceDate(target.date, target.recurrence);
+      if (!willComplete || !target.recurrence || target.recurrence === 'none') return;
       const stamp = Date.now();
       const spawned: TaskItem = {
         ...target,
         id: `tk_rec_${stamp}`,
         completed: false,
         completedAt: undefined,
-        date: nextDateIso,
+        date: computeNextRecurrenceDate(target.date, target.recurrence),
         subtasks: (target.subtasks || []).map((s, subIdx) => ({
           ...s,
           id: `${s.id}_${stamp}_${subIdx}`,
@@ -262,17 +391,22 @@ export default function TasksApp({
           completedAt: undefined,
         })),
       };
-      updated = [spawned, ...updated];
+      if (isGoogleTask(target)) {
+        if (!(await copyTaskToGoogle(spawned))) return;
+        await reloadTasks();
+      } else {
+        syncTasks([spawned, ...tasksRef.current]);
+      }
       toast(`Próxima ocorrência (${RECURRENCE_LABELS[target.recurrence]}) criada.`);
+    } catch (err) {
+      toast(errorText(err, 'Não foi possível atualizar a tarefa.'));
     }
-
-    syncTasks(updated);
   };
 
   const handleToggleStar = (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
-    const updated = tasks.map((t) => (t.id === id ? { ...t, starred: !t.starred } : t));
-    syncTasks(updated);
+    const target = tasksRef.current.find((t) => t.id === id);
+    if (target) applyTaskEdit(id, { starred: !target.starred });
   };
 
   const handleAddTaskToList = async (listId: string) => {
@@ -280,22 +414,39 @@ export default function TasksApp({
     if (!text) return;
     const targetListId = listId === 'starred' ? taskLists[0]?.id || 'default' : listId;
     const ownerList = taskLists.find((l) => l.id === targetListId);
-    const created = await bridge.createTask(text, '', targetListId, undefined, undefined, {
-      starred: listId === 'starred',
-      accountId: ownerList?.accountId,
-      accountEmail: ownerList?.accountEmail,
-    });
-    if (!created.success) return;
-    const refreshed = await bridge.getTasks('all');
-    setTasks(refreshed);
-    if (onUpdate) onUpdate(refreshed);
-    setNewTaskInputs((prev) => ({ ...prev, [listId]: '' }));
-    toast('Tarefa adicionada.');
+    try {
+      const created = await bridge.createTask(text, '', targetListId, undefined, undefined, {
+        starred: listId === 'starred',
+        accountId: ownerList?.accountId,
+        accountEmail: ownerList?.accountEmail,
+      });
+      if (!created.success) return;
+      await reloadTasks();
+      setNewTaskInputs((prev) => ({ ...prev, [listId]: '' }));
+      toast('Tarefa adicionada.');
+    } catch (err) {
+      toast(errorText(err, 'Não foi possível criar a tarefa.'));
+    }
   };
 
-  const handleInsertTaskBelow = (referenceTaskId: string) => {
+  const handleInsertTaskBelow = async (referenceTaskId: string) => {
     const idx = tasks.findIndex((t) => t.id === referenceTaskId);
     const refTask = tasks[idx];
+    if (refTask && (isGoogleTask(refTask) || isGoogleList(refTask.listId))) {
+      try {
+        const created = await createGoogleTask(
+          { id: '', title: 'Nova tarefa', completed: false, accountId: refTask.accountId, accountEmail: refTask.accountEmail },
+          refTask.listId || 'default',
+        );
+        if (!created) return;
+        const all = await reloadTasks();
+        setActiveTask(all.find((t) => t.id === created.id) || null);
+        toast('Nova tarefa criada.');
+      } catch (err) {
+        toast(errorText(err, 'Não foi possível criar a tarefa.'));
+      }
+      return;
+    }
     const newTask: TaskItem = {
       id: `tk_${Date.now()}`,
       title: 'Nova tarefa',
@@ -315,12 +466,20 @@ export default function TasksApp({
   // INDENT: Turn task into subtask of the task above it in the same list
   const handleIndentTask = (task: TaskItem, e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
+    if (isGoogleTask(task)) {
+      toast('Recuar tarefas do Google ainda não é suportado.');
+      return;
+    }
     const sameListPending = tasks.filter(
       (t) => !t.completed && (t.listId || 'default') === (task.listId || 'default')
     );
     const { updatedTasks, parentTask } = indentTaskIntoPrevious(tasks, sameListPending, task.id);
     if (!parentTask) {
       toast('Posicione a tarefa abaixo de outra na mesma lista para recuá-la.');
+      return;
+    }
+    if (isGoogleTask(parentTask)) {
+      toast('Recuar tarefas do Google ainda não é suportado.');
       return;
     }
     syncTasks(updatedTasks);
@@ -330,6 +489,11 @@ export default function TasksApp({
 
   // UNINDENT: Promote subtask to main task below its parent
   const handlePromoteSubtask = (parentTaskId: string, subId: string) => {
+    const sub = findTaskById(tasks, subId);
+    if (sub && isGoogleTask(sub)) {
+      toast('Promover subtarefas do Google ainda não é suportado.');
+      return;
+    }
     const { updatedTasks, promotedTask } = promoteSubtaskToMain(tasks, parentTaskId, subId);
     if (!promotedTask) return;
     syncTasks(updatedTasks);
@@ -345,23 +509,22 @@ export default function TasksApp({
 
   const handleUpdateActiveTask = (updates: Partial<TaskItem>) => {
     if (!activeTask) return;
-    const updatedList = tasks.map((t) =>
-      t.id === activeTask.id ? { ...t, ...updates } : t
-    );
-    syncTasks(updatedList);
+    if (updates.listId && blocksListMove(activeTask, updates.listId)) return;
+    applyTaskEdit(activeTask.id, updates, 'title' in updates || 'details' in updates);
   };
 
   const handleDeleteTask = async (id: string) => {
-    const ok = await bridge.deleteTask(id);
-    if (!ok) return;
-    const remaining = await bridge.getTasks('all');
-    setTasks(remaining);
-    if (onUpdate) onUpdate(remaining);
-    if (activeTask?.id === id) setActiveTask(null);
-    toast('Tarefa excluída.');
+    try {
+      const ok = await bridge.deleteTask(id, findTaskById(tasksRef.current, id)?.listId);
+      if (!ok) return;
+      await reloadTasks();
+      toast('Tarefa excluída.');
+    } catch (err) {
+      toast(errorText(err, 'Não foi possível excluir a tarefa.'));
+    }
   };
 
-  const handleAddSubtask = () => {
+  const handleAddSubtask = async () => {
     if (!activeTask || !newSubtaskInput.trim()) return;
     const sub: TaskItem = {
       id: `sub_${Date.now()}`,
@@ -369,6 +532,21 @@ export default function TasksApp({
       completed: false,
       parent: activeTask.id,
     };
+    if (isGoogleTask(activeTask)) {
+      try {
+        const created = await createGoogleTask(
+          { ...sub, accountId: activeTask.accountId, accountEmail: activeTask.accountEmail },
+          activeTask.listId || 'default',
+          activeTask.id,
+        );
+        if (!created) return;
+        await reloadTasks();
+        setNewSubtaskInput('');
+      } catch (err) {
+        toast(errorText(err, 'Não foi possível criar a subtarefa.'));
+      }
+      return;
+    }
     handleUpdateActiveTask({
       subtasks: [...(activeTask.subtasks || []), sub],
     });
@@ -378,13 +556,8 @@ export default function TasksApp({
   const handleToggleSubtask = (subId: string) => {
     if (!activeTask) return;
     const nowIso = new Date().toISOString();
-    handleUpdateActiveTask({
-      subtasks: (activeTask.subtasks || []).map((s) =>
-        s.id === subId
-          ? { ...s, completed: !s.completed, completedAt: !s.completed ? nowIso : undefined }
-          : s
-      ),
-    });
+    const sub = (activeTask.subtasks || []).find((s) => s.id === subId);
+    if (sub) applyTaskEdit(subId, { completed: !sub.completed, completedAt: !sub.completed ? nowIso : undefined });
   };
 
   useEffect(() => {
@@ -403,15 +576,27 @@ export default function TasksApp({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [showPrintModal, activeTask, editingSubtaskId]);
 
-  const handleDeleteSubtask = (parentId: string, subId: string) => {
+  const handleDeleteSubtask = async (parentId: string, subId: string) => {
+    const sub = findTaskById(tasks, subId);
+    if (sub && isGoogleTask(sub)) {
+      try {
+        await flushTaskPush(subId);
+        if (!(await bridge.deleteTask(subId, sub.listId))) return;
+        await reloadTasks();
+        toast('Subtarefa removida.');
+      } catch (err) {
+        toast(errorText(err, 'Não foi possível excluir a subtarefa.'));
+      }
+      return;
+    }
     syncTasks(deleteSubtaskFromTask(tasks, parentId, subId));
     toast('Subtarefa removida.');
   };
 
   const handleCommitSubtaskEdit = (parentId: string, subId: string) => {
-    if (editingSubtaskTitle.trim()) {
-      syncTasks(updateSubtaskTitle(tasks, parentId, subId, editingSubtaskTitle));
-    }
+    const title = editingSubtaskTitle.trim();
+    const sub = (tasks.find((t) => t.id === parentId)?.subtasks || []).find((s) => s.id === subId);
+    if (title && sub && sub.title !== title) applyTaskEdit(subId, { title });
     setEditingSubtaskId(null);
     setEditingSubtaskTitle('');
   };
@@ -422,7 +607,7 @@ export default function TasksApp({
     toast('Tarefa movida para o início.');
   };
 
-  const handleDuplicateTask = (task: TaskItem) => {
+  const handleDuplicateTask = async (task: TaskItem) => {
     const copy: TaskItem = {
       ...task,
       id: `tk_dup_${Date.now()}`,
@@ -436,6 +621,19 @@ export default function TasksApp({
         completedAt: undefined,
       })),
     };
+    if (isGoogleTask(task)) {
+      try {
+        const created = await copyTaskToGoogle(copy);
+        if (!created) return;
+        const all = await reloadTasks();
+        setActiveTask(all.find((t) => t.id === created.id) || null);
+        toast('Tarefa duplicada.');
+      } catch (err) {
+        await reloadTasks();
+        toast(errorText(err, 'Não foi possível duplicar a tarefa.'));
+      }
+      return;
+    }
     syncTasks([copy, ...tasks]);
     setActiveTask(copy);
     toast('Tarefa duplicada.');
@@ -454,16 +652,20 @@ export default function TasksApp({
 
   const handleCreateList = async () => {
     if (!newListTitle.trim()) return;
-    const created = await bridge.createTaskList(
-      newListTitle.trim(),
-      selectedAccountId !== 'all' ? selectedAccountId : undefined,
-    );
-    if (!created) return;
-    const refreshedLists = await bridge.getTaskLists();
-    setTaskLists(refreshedLists);
-    setNewListTitle('');
-    setIsCreatingList(false);
-    toast(`Lista "${created.title}" criada.`);
+    try {
+      const created = await bridge.createTaskList(
+        newListTitle.trim(),
+        selectedAccountId !== 'all' ? selectedAccountId : undefined,
+      );
+      if (!created) return;
+      const refreshedLists = await bridge.getTaskLists();
+      setTaskLists(refreshedLists);
+      setNewListTitle('');
+      setIsCreatingList(false);
+      toast(`Lista "${created.title}" criada.`);
+    } catch (err) {
+      toast(errorText(err, 'Não foi possível criar a lista.'));
+    }
   };
 
   const handleRenameList = async (id: string) => {
@@ -471,40 +673,67 @@ export default function TasksApp({
       setRenamingListId(null);
       return;
     }
-    const ok = await bridge.renameTaskList(id, renameValue.trim());
-    if (!ok) {
+    try {
+      const ok = await bridge.renameTaskList(id, renameValue.trim());
+      if (!ok) return;
+      const refreshedLists = await bridge.getTaskLists();
+      setTaskLists(refreshedLists);
+      toast('Lista renomeada.');
+    } catch (err) {
+      toast(errorText(err, 'Não foi possível renomear a lista.'));
+    } finally {
       setRenamingListId(null);
-      return;
     }
-    const refreshedLists = await bridge.getTaskLists();
-    setTaskLists(refreshedLists);
-    setRenamingListId(null);
-    toast('Lista renomeada.');
   };
 
   const handleDeleteList = async (id: string) => {
     if (id === 'default') return;
-    const ok = await bridge.deleteTaskList(id);
-    if (!ok) return;
-    const [refreshedLists, refreshedTasks] = await Promise.all([
-      bridge.getTaskLists(),
-      bridge.getTasks('all'),
-    ]);
-    setTaskLists(refreshedLists);
-    setTasks(refreshedTasks);
-    if (onUpdate) onUpdate(refreshedTasks);
-    if (selectedView === id) setSelectedView('board');
-    toast('Lista excluída.');
+    try {
+      const ok = await bridge.deleteTaskList(id);
+      if (!ok) return;
+      const [refreshedLists, refreshedTasks] = await Promise.all([
+        bridge.getTaskLists(),
+        bridge.getTasks('all'),
+      ]);
+      setTaskLists(refreshedLists);
+      setTasks(refreshedTasks);
+      if (onUpdate) onUpdate(refreshedTasks);
+      if (selectedView === id) setSelectedView('board');
+      toast('Lista excluída.');
+    } catch (err) {
+      toast(errorText(err, 'Não foi possível excluir a lista.'));
+    }
   };
 
-  const handleClearCompletedInList = (listId?: string) => {
-    const remaining = tasks.filter((t) => {
-      if (!t.completed) return true;
-      if (!listId) return false;
-      return (t.listId || 'default') !== listId;
-    });
-    syncTasks(remaining);
-    toast('Tarefas concluídas removidas.');
+  const handleClearCompletedInList = async (listId?: string) => {
+    const targets = tasks.filter((t) => t.completed && (!listId || (t.listId || 'default') === listId));
+    if (targets.length === 0) return;
+    const google = targets.filter(isGoogleTask);
+    if (google.length > 0) {
+      const ok = await confirmWorkspaceAction({
+        title: 'Excluir tarefas concluídas do Google Tarefas?',
+        description:
+          google.length === 1
+            ? '1 tarefa concluída será excluída permanentemente.'
+            : `${google.length} tarefas concluídas serão excluídas permanentemente.`,
+        confirmLabel: 'Excluir',
+        danger: true,
+      });
+      if (!ok) return;
+    }
+    try {
+      for (const task of google) {
+        await flushTaskPush(task.id);
+        await bridge.deleteTask(task.id, task.listId, { skipConfirm: true });
+      }
+      const removed = new Set(targets.map((t) => t.id));
+      const all = await reloadTasks();
+      syncTasks(all.filter((t) => !removed.has(t.id)));
+      toast('Tarefas concluídas removidas.');
+    } catch (err) {
+      await reloadTasks();
+      toast(errorText(err, 'Não foi possível remover as tarefas concluídas.'));
+    }
   };
 
   const filteredTasks = useMemo(
@@ -696,7 +925,7 @@ export default function TasksApp({
                   <span>
                     {overdue ? 'Atrasada · ' : dueToday ? 'Hoje' : ''}
                     {!dueToday &&
-                      new Date(task.date).toLocaleDateString('pt-BR', { day: '2-digit', month: 'short' })}
+                      parseTaskDate(task.date).toLocaleDateString('pt-BR', { day: '2-digit', month: 'short' })}
                     {task.time ? ` · ${task.time}` : ''}
                   </span>
                 </span>
@@ -875,8 +1104,14 @@ export default function TasksApp({
                         type="button"
                         onClick={async () => {
                           setShowSettingsPopover(false);
-                          await bridge.addGoogleAccount();
-                          await handleSyncTasks();
+                          try {
+                            await bridge.addGoogleAccount();
+                            await handleSyncTasks();
+                          } catch (err) {
+                            if ((err as { code?: string })?.code !== 'auth/popup-closed-by-user') {
+                              toast(errorText(err, 'Não foi possível adicionar a conta.'));
+                            }
+                          }
                         }}
                         className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-[#3B82F6] text-white hover:bg-[#2563EB]"
                       >
@@ -1771,7 +2006,7 @@ export default function TasksApp({
                   <input
                     type="date"
                     aria-label="Data de vencimento"
-                    value={formatLocalInputDate(activeTask.date)}
+                    value={toTaskDay(activeTask.date)}
                     onChange={(e) =>
                       handleUpdateActiveTask({
                         date: e.target.value ? new Date(`${e.target.value}T12:00:00`).toISOString() : undefined,

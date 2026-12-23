@@ -94,6 +94,10 @@ function loadGoogleIdentityScript(): Promise<void> {
   return gisScriptPromise;
 }
 
+export function preloadGoogleIdentityScript(): void {
+  void loadGoogleIdentityScript().catch(() => {});
+}
+
 export interface ByokGoogleAuthResult {
   accessToken: string;
   expiresIn: number;
@@ -110,7 +114,7 @@ export async function requestByokGoogleAccessToken(params: {
   clientId: string;
   scopes: readonly string[];
   loginHint?: string;
-  prompt?: '' | 'select_account' | 'consent' | 'select_account consent';
+  prompt?: '' | 'none' | 'select_account' | 'consent' | 'select_account consent';
 }): Promise<ByokGoogleAuthResult> {
   await loadGoogleIdentityScript();
   const win = window as GoogleIdentityWindow;
@@ -217,7 +221,7 @@ export async function requestByokGoogleAccessToken(params: {
     name?: string;
     picture?: string;
   };
-  const email = (profile.email || params.loginHint || '').trim().toLowerCase();
+  const email = (profile.email || '').trim().toLowerCase();
   if (!email) {
     throw new Error('A conta Google conectada não retornou um endereço de e-mail.');
   }

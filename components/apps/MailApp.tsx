@@ -41,9 +41,10 @@ import {
 import { askGemini } from '../../utils/gemini';
 import type { GmailSendAsAlias } from '../../utils/googleWorkspaceApi';
 import { sanitizeHtml, escapeHtml } from '../../utils/sanitize';
-import { buildOfficialMeetUrl, formatLocalDateInput, generateMeetingCode } from '../../utils/meetLogic';
+import { buildOfficialMeetUrl, formatLocalDateInput } from '../../utils/meetLogic';
 import { getCalendarEventKey } from '../../utils/calendarLogic';
 import { EmailHtmlFrame } from '../EmailHtmlFrame';
+import { saveOfflineFile, getOfflineFile, removeOfflineFile, listOfflineFileIds } from '../../utils/offlineCache';
 import {
   EmailItem,
   EmailThreadMessage,
@@ -58,13 +59,14 @@ import {
   getSmartRepliesForEmail,
   BatchEmailAction,
   buildRemoteGmailSearchQuery,
-  buildReplyAllRecipients,
+  resolveReplyRecipients,
   computeFolderCounts,
   deduplicateAndGroupEmailsByThread,
   detectLikelyPortuguese,
   emailBelongsToFolder,
   extractReadableEmailText,
   filterVisibleEmailLabels,
+  labelsForAccount,
   formatEmailDateTime,
   formatEmailFullDateTime,
   formatGmailSyncPauseLabel,
@@ -72,6 +74,7 @@ import {
   sanitizeSidebarLabels,
   swapComposerSignatureHtml,
 } from '../../utils/mailLogic';
+import { toTaskDay } from '../../utils/tasksLogic';
 const TasksApp = lazy(() => import('./TasksApp'));
 const KeepApp = lazy(() => import('./KeepApp'));
 
@@ -328,6 +331,7 @@ export default function MailApp({
   const [settingsSignatureDraft, setSettingsSignatureDraft] = useState<string>('');
   const [loadingMoreEmails, setLoadingMoreEmails] = useState<boolean>(false);
   const [editingLabelId, setEditingLabelId] = useState<string | null>(null);
+  const [editingLabelAccountId, setEditingLabelAccountId] = useState<string | undefined>(undefined);
   const [editingLabelName, setEditingLabelName] = useState<string>('');
   const [editingLabelColor, setEditingLabelColor] = useState<string>('text-blue-400');
   const [syncMeta, setSyncMeta] = useState<GmailSyncMeta>(() => bridge.getGmailSyncMeta('all'));
@@ -343,22 +347,7 @@ export default function MailApp({
   const [customScheduleAt, setCustomScheduleAt] = useState<string>('');
   const [draftAutoSavedLabel, setDraftAutoSavedLabel] = useState<string>('');
   const [composeBodyTick, setComposeBodyTick] = useState<number>(0);
-  const [autoRules, setAutoRules] = useState<MailAutoFilterRule[]>(() => {
-    const defaults: MailAutoFilterRule[] = [
-      {
-        id: 'rule_kpi',
-        subject: 'Dashboard',
-        applyLabelId: 'label_project',
-        markImportant: true,
-      },
-    ];
-    try {
-      const saved = localStorage.getItem('workspace_mail_rules_v1');
-      return saved ? JSON.parse(saved) : defaults;
-    } catch {
-      return defaults;
-    }
-  });
+  const [autoRules, setAutoRules] = useState<MailAutoFilterRule[]>([]);
 
   // Active Email & Thread State
   const [activeEmailId, setActiveEmailId] = useState<string | null>(
@@ -462,6 +451,7 @@ export default function MailApp({
   const undoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingSendRef = useRef<PendingSendPayload | null>(null);
   const threadReqSeqRef = useRef(0);
+  const composerOpenRef = useRef(false);
 
   // AI Composer State
   const [showAiWriter, setShowAiWriter] = useState(false);
@@ -469,6 +459,7 @@ export default function MailApp({
   const [isAiWriting, setIsAiWriting] = useState(false);
 
   // Event State for Agenda Tab
+  const [addMeetLink, setAddMeetLink] = useState(false);
   const [activeEvent, setActiveEvent] = useState<{
     title: string;
     date: string;
@@ -481,7 +472,7 @@ export default function MailApp({
     date: formatLocalDateInput(),
     startTime: '10:00',
     endTime: '11:00',
-    location: 'Google Meet',
+    location: '',
     description: '',
   });
 
@@ -496,6 +487,9 @@ export default function MailApp({
   const densityMenuRef = useRef<HTMLDivElement>(null);
   const moreActionsRef = useRef<HTMLDivElement>(null);
 
+  const errorText = (err: unknown, fallback: string) =>
+    err instanceof Error && err.message ? err.message : fallback;
+
   const toast = (msg: string) => {
     if (showToast) showToast(msg);
   };
@@ -509,17 +503,19 @@ export default function MailApp({
 
   useEffect(() => {
     try {
-      localStorage.setItem('workspace_mail_rules_v1', JSON.stringify(autoRules));
-    } catch { /* storage unavailable */ }
-  }, [autoRules]);
-
-  useEffect(() => {
-    try {
       localStorage.setItem('workspace_mail_templates_v1', JSON.stringify(templates));
     } catch { /* storage unavailable */ }
   }, [templates]);
 
   const lastFocusSyncRef = useRef<number>(0);
+  const [activeLabelAccountId, setActiveLabelAccountId] = useState<string | undefined>(undefined);
+  const activeLabel = labelsForAccount(
+    customLabels,
+    selectedAccountId !== 'all' ? selectedAccountId : activeLabelAccountId,
+  ).find((l) => l.id === mailFolder);
+  const isForeignLabel = !activeLabel && customLabels.some((l) => l.id === mailFolder);
+  const folderAccountId = activeLabel?.accountId || selectedAccountId;
+  const sidebarLabels = labelsForAccount(customLabels, selectedAccountId);
   const activeFolderRef = useRef<MailFolderId>(mailFolder);
   activeFolderRef.current = mailFolder;
   const activeEmailIdRef = useRef<string | null>(activeEmailId);
@@ -699,6 +695,8 @@ export default function MailApp({
     return chosen?.sendAsEmail || '';
   };
 
+  const ruleAccountId = selectedAccountId !== 'all' ? selectedAccountId : resolveDefaultComposeAccountId();
+
   const resolveAccountSignature = (accountId?: string, aliasEmail?: string): string => {
     const aliases = getSendAsAliasesForAccount(accountId);
     const cleanAlias = (aliasEmail || '').trim().toLowerCase();
@@ -747,9 +745,7 @@ export default function MailApp({
       const providerLabel = getProviderLabel(providerId);
       if (code === 'auth/popup-blocked') {
         toast(`Pop-up bloqueado pelo navegador. Libere pop-ups para conectar a conta ${providerLabel}.`);
-      } else if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-        toast('Conexão cancelada. Suas outras contas continuam funcionando.');
-      } else {
+      } else if (code !== 'auth/popup-closed-by-user' && code !== 'auth/cancelled-popup-request') {
         toast(`Não foi possível conectar essa conta ${providerLabel} agora. Tente novamente.`);
       }
     } finally {
@@ -759,18 +755,22 @@ export default function MailApp({
   };
 
   const handleRemoveAccount = async (account: ConnectedAccountRecord) => {
-    const res = await bridge.disconnectAccount(account.id);
-    const deduped = deduplicateAndGroupEmailsByThread(res.emails);
-    const cleanLabels = sanitizeSidebarLabels(res.labels);
-    setEmails(deduped);
-    setCustomLabels(cleanLabels);
-    setAccounts(bridge.getConnectedAccounts({ capability: 'mail' }));
-    if (selectedAccountId === account.id) {
-      setSelectedAccountId('all');
+    try {
+      const res = await bridge.disconnectAccount(account.id);
+      const deduped = deduplicateAndGroupEmailsByThread(res.emails);
+      const cleanLabels = sanitizeSidebarLabels(res.labels);
+      setEmails(deduped);
+      setCustomLabels(cleanLabels);
+      setAccounts(bridge.getConnectedAccounts({ capability: 'mail' }));
+      if (selectedAccountId === account.id) {
+        setSelectedAccountId('all');
+      }
+      setSyncMeta(bridge.getGmailSyncMeta(selectedAccountId === account.id ? 'all' : selectedAccountId));
+      if (onUpdateEmails) onUpdateEmails(deduped);
+      toast(`Conta ${account.email} removida deste navegador.`);
+    } catch (err) {
+      toast(errorText(err, 'Não foi possível remover a conta.'));
     }
-    setSyncMeta(bridge.getGmailSyncMeta(selectedAccountId === account.id ? 'all' : selectedAccountId));
-    if (onUpdateEmails) onUpdateEmails(deduped);
-    toast(`Conta ${account.email} removida deste navegador.`);
   };
 
   const runGmailSync = async (options?: { forceFull?: boolean; silent?: boolean; manualRetry?: boolean }) => {
@@ -933,13 +933,17 @@ export default function MailApp({
     };
   }, [hasWorkspaceToken, syncMeta.connected]);
 
+  useEffect(() => {
+    if (isForeignLabel) setMailFolder('inbox');
+  }, [isForeignLabel]);
+
   // Fetch non-inbox folder threads lazily on folder switch (inbox is already synced via hydration/historyId)
   useEffect(() => {
     if (!hasWorkspaceToken && !syncMeta.connected) return;
     if (mailFolder === 'inbox' || mailFolder === 'snoozed' || mailFolder === 'scheduled') return;
     let cancelled = false;
     const loadFolder = async () => {
-      const res = await bridge.syncGmailFolder(mailFolder, selectedAccountId);
+      const res = await bridge.syncGmailFolder(mailFolder, folderAccountId);
       if (cancelled) return;
       const deduped = deduplicateAndGroupEmailsByThread(res.emails);
       setEmails(deduped);
@@ -951,7 +955,7 @@ export default function MailApp({
     return () => {
       cancelled = true;
     };
-  }, [mailFolder, hasWorkspaceToken, selectedAccountId]);
+  }, [mailFolder, hasWorkspaceToken, folderAccountId]);
 
   // Debounced remote Gmail API search (global keyword search searches all accounts & folders)
   useEffect(() => {
@@ -1029,9 +1033,9 @@ export default function MailApp({
       searchQuery: localSearch,
       criteria: filterCriteria,
       labels: customLabels,
-      accountId: isGlobalKeywordSearch ? 'all' : selectedAccountId,
+      accountId: isGlobalKeywordSearch ? 'all' : folderAccountId,
     });
-  }, [emails, remoteSearchResults, isGlobalKeywordSearch, mailFolder, inboxCategory, localSearch, filterCriteria, customLabels, selectedAccountId]);
+  }, [emails, remoteSearchResults, isGlobalKeywordSearch, mailFolder, inboxCategory, localSearch, filterCriteria, customLabels, selectedAccountId, folderAccountId]);
 
   const activeEmail = useMemo(
     () =>
@@ -1196,167 +1200,206 @@ export default function MailApp({
     action: BatchEmailAction,
     payload?: { snoozedUntil?: string; labelId?: string }
   ) => {
-    if (GMAIL_REMOTE_ACTIONS.has(action)) {
-      const confirmed = await bridge.batchManageEmails([emailId], action, payload?.labelId);
-      if (!confirmed) return;
-      const refreshed = await bridge.getEmails();
-      setEmails(refreshed);
-      if (onUpdateEmails) onUpdateEmails(refreshed);
-      setSyncMeta(bridge.getGmailSyncMeta(selectedAccountId));
-    } else {
-      const next = applyBatchEmailAction(emails, [emailId], action, payload);
-      await syncEmails(next);
-    }
-
-    const removesFromCurrentView = ['archive', 'trash', 'spam', 'delete_forever', 'snooze', 'mute'].includes(action);
-    if (removesFromCurrentView && String(activeEmailId) === String(emailId)) {
-      const remainingVisible = displayedEmails.filter((e) => String(e.id) !== String(emailId));
-      const nextCandidate = remainingVisible[Math.min(Math.max(0, activeEmailIndex), remainingVisible.length - 1)] || null;
-      if (nextCandidate) {
-        setActiveEmailId(String(nextCandidate.id));
-        const details = await bridge.getThreadDetails(
-          nextCandidate.threadId || nextCandidate.id,
-          nextCandidate.accountId || nextCandidate.accountEmail,
-        );
-        if (details.messages) setActiveThreadMessages(details.messages);
+    try {
+      if (GMAIL_REMOTE_ACTIONS.has(action)) {
+        const confirmed = await bridge.batchManageEmails([emailId], action, payload?.labelId);
+        if (!confirmed) return;
+        const refreshed = await bridge.getEmails();
+        setEmails(refreshed);
+        if (onUpdateEmails) onUpdateEmails(refreshed);
+        setSyncMeta(bridge.getGmailSyncMeta(selectedAccountId));
       } else {
-        setActiveEmailId(null);
-        setActiveThreadMessages([]);
-        setMobileView('list');
+        const next = applyBatchEmailAction(emails, [emailId], action, payload);
+        await syncEmails(next);
       }
-    }
 
-    if (action === 'archive') toast('Conversa arquivada');
-    else if (action === 'trash') toast('Conversa movida para a Lixeira');
-    else if (action === 'spam') toast('Conversa denunciada como Spam');
-    else if (action === 'restore') toast('Conversa movida de volta para a Entrada');
-    else if (action === 'delete_forever') toast('Conversa excluída');
-    else if (action === 'snooze') toast(`Adiado para ${payload?.snoozedUntil || 'Amanhã, 08:00'}`);
-    else if (action === 'pin') toast('Conversa fixada no topo');
-    else if (action === 'unpin') toast('Conversa desafixada');
-    else if (action === 'mute') toast('Conversa silenciada (oculta da Entrada)');
-    else if (action === 'unmute') toast('Conversa reativada na Entrada');
+      const removesFromCurrentView = ['archive', 'trash', 'spam', 'delete_forever', 'snooze', 'mute'].includes(action);
+      if (removesFromCurrentView && String(activeEmailId) === String(emailId)) {
+        const remainingVisible = displayedEmails.filter((e) => String(e.id) !== String(emailId));
+        const nextCandidate = remainingVisible[Math.min(Math.max(0, activeEmailIndex), remainingVisible.length - 1)] || null;
+        if (nextCandidate) {
+          setActiveEmailId(String(nextCandidate.id));
+          const details = await bridge.getThreadDetails(
+            nextCandidate.threadId || nextCandidate.id,
+            nextCandidate.accountId || nextCandidate.accountEmail,
+          );
+          if (details.messages) setActiveThreadMessages(details.messages);
+        } else {
+          setActiveEmailId(null);
+          setActiveThreadMessages([]);
+          setMobileView('list');
+        }
+      }
+
+      if (action === 'archive') toast('Conversa arquivada');
+      else if (action === 'trash') toast('Conversa movida para a Lixeira');
+      else if (action === 'spam') toast('Conversa denunciada como Spam');
+      else if (action === 'restore') toast('Conversa movida de volta para a Entrada');
+      else if (action === 'delete_forever') toast('Conversa excluída');
+      else if (action === 'snooze') toast(`Adiado para ${payload?.snoozedUntil || 'Amanhã, 08:00'}`);
+      else if (action === 'pin') toast('Conversa fixada no topo');
+      else if (action === 'unpin') toast('Conversa desafixada');
+      else if (action === 'mute') toast('Conversa silenciada (oculta da Entrada)');
+      else if (action === 'unmute') toast('Conversa reativada na Entrada');
+    } catch (err) {
+      toast(errorText(err, 'Não foi possível concluir a ação.'));
+    }
   };
 
   const handleBatchAction = async (
     action: BatchEmailAction,
     payload?: { snoozedUntil?: string; labelId?: string }
   ) => {
-    const ids = Array.from(selectedEmailIds) as string[];
-    if (ids.length === 0) return;
+    try {
+      const ids = Array.from(selectedEmailIds) as string[];
+      if (ids.length === 0) return;
 
-    if (GMAIL_REMOTE_ACTIONS.has(action)) {
-      const confirmed = await bridge.batchManageEmails(ids, action, payload?.labelId);
+      if (GMAIL_REMOTE_ACTIONS.has(action)) {
+        const confirmed = await bridge.batchManageEmails(ids, action, payload?.labelId);
+        if (!confirmed) return;
+        const refreshed = await bridge.getEmails();
+        setEmails(refreshed);
+        if (onUpdateEmails) onUpdateEmails(refreshed);
+        setSyncMeta(bridge.getGmailSyncMeta(selectedAccountId));
+      } else {
+        const next = applyBatchEmailAction(emails, ids, action, payload);
+        await syncEmails(next);
+      }
+
+      setSelectedEmailIds(new Set());
+      setLastSelectedEmailId(null);
+      setShowBatchLabelMenu(false);
+
+      const actionLabels: Record<string, string> = {
+        archive: 'arquivados',
+        trash: 'movidos para a lixeira',
+        spam: 'marcados como spam',
+        restore: 'restaurados para a Entrada',
+        read: 'marcados como lidos',
+        unread: 'marcados como não lidos',
+        star: 'marcados com estrela',
+        important: 'marcados como importantes',
+        snooze: 'adiados',
+        add_label: 'etiquetados',
+        mute: 'silenciados',
+        pin: 'fixados no topo',
+      };
+      const singularLabels: Record<string, string> = {
+        delete_forever: 'excluída permanentemente',
+        trash: 'movida para a lixeira',
+        archive: 'arquivada',
+        spam: 'marcada como spam',
+        restore: 'restaurada para a Entrada',
+        read: 'marcada como lida',
+        unread: 'marcada como não lida',
+        star: 'marcada com estrela',
+        important: 'marcada como importante',
+        snooze: 'adiada',
+        add_label: 'etiquetada',
+        mute: 'silenciada',
+        pin: 'fixada no topo',
+      };
+      const countLabel = ids.length === 1 ? '1 conversa' : `${ids.length} conversas`;
+      const verb =
+        ids.length === 1
+          ? singularLabels[action] || 'atualizada'
+          : actionLabels[action] || 'atualizadas';
+      toast(`${countLabel} ${verb}.`);
+    } catch (err) {
+      toast(errorText(err, 'Não foi possível concluir a ação.'));
+    }
+  };
+
+  const handleEmptyFolder = async (targetFolder: 'trash' | 'spam') => {
+    try {
+      const targetIds = emails.filter((e) => e.folder === targetFolder).map((e) => String(e.id));
+      if (targetIds.length > 0) {
+        const confirmed = await bridge.batchManageEmails(targetIds, 'delete_forever');
+        if (!confirmed) return;
+      }
+      const remaining = emails.filter((e) => e.folder !== targetFolder);
+      await syncEmails(remaining);
+      toast(targetFolder === 'trash' ? 'Lixeira esvaziada com sucesso!' : 'Todos os itens de Spam foram excluídos!');
+    } catch (err) {
+      toast(errorText(err, 'Não foi possível esvaziar a pasta.'));
+    }
+  };
+
+  const handleMarkAllAsRead = async () => {
+    try {
+      const ids = displayedEmails.filter((e) => !e.read).map((e) => String(e.id));
+      if (ids.length === 0) return;
+      const confirmed = await bridge.batchManageEmails(ids, 'read');
       if (!confirmed) return;
       const refreshed = await bridge.getEmails();
       setEmails(refreshed);
       if (onUpdateEmails) onUpdateEmails(refreshed);
       setSyncMeta(bridge.getGmailSyncMeta(selectedAccountId));
-    } else {
-      const next = applyBatchEmailAction(emails, ids, action, payload);
-      await syncEmails(next);
+      toast('Todas as mensagens visíveis foram marcadas como lidas.');
+    } catch (err) {
+      toast(errorText(err, 'Não foi possível marcar como lidas.'));
     }
-
-    setSelectedEmailIds(new Set());
-    setLastSelectedEmailId(null);
-    setShowBatchLabelMenu(false);
-
-    const actionLabels: Record<string, string> = {
-      archive: 'arquivados',
-      trash: 'movidos para a lixeira',
-      spam: 'marcados como spam',
-      restore: 'restaurados para a Entrada',
-      read: 'marcados como lidos',
-      unread: 'marcados como não lidos',
-      star: 'marcados com estrela',
-      important: 'marcados como importantes',
-      snooze: 'adiados',
-      add_label: 'etiquetados',
-      mute: 'silenciados',
-      pin: 'fixados no topo',
-    };
-    const singularLabels: Record<string, string> = {
-      delete_forever: 'excluída permanentemente',
-      trash: 'movida para a lixeira',
-      archive: 'arquivada',
-      spam: 'marcada como spam',
-      restore: 'restaurada para a Entrada',
-      read: 'marcada como lida',
-      unread: 'marcada como não lida',
-      star: 'marcada com estrela',
-      important: 'marcada como importante',
-      snooze: 'adiada',
-      add_label: 'etiquetada',
-      mute: 'silenciada',
-      pin: 'fixada no topo',
-    };
-    const countLabel = ids.length === 1 ? '1 conversa' : `${ids.length} conversas`;
-    const verb =
-      ids.length === 1
-        ? singularLabels[action] || 'atualizada'
-        : actionLabels[action] || 'atualizadas';
-    toast(`${countLabel} ${verb}.`);
-  };
-
-  const handleEmptyFolder = async (targetFolder: 'trash' | 'spam') => {
-    const targetIds = emails.filter((e) => e.folder === targetFolder).map((e) => String(e.id));
-    if (targetIds.length > 0) {
-      const confirmed = await bridge.batchManageEmails(targetIds, 'delete_forever');
-      if (!confirmed) return;
-    }
-    const remaining = emails.filter((e) => e.folder !== targetFolder);
-    await syncEmails(remaining);
-    toast(targetFolder === 'trash' ? 'Lixeira esvaziada com sucesso!' : 'Todos os itens de Spam foram excluídos!');
-  };
-
-  const handleMarkAllAsRead = async () => {
-    const ids = displayedEmails.filter((e) => !e.read).map((e) => String(e.id));
-    if (ids.length === 0) return;
-    const confirmed = await bridge.batchManageEmails(ids, 'read');
-    if (!confirmed) return;
-    const refreshed = await bridge.getEmails();
-    setEmails(refreshed);
-    if (onUpdateEmails) onUpdateEmails(refreshed);
-    setSyncMeta(bridge.getGmailSyncMeta(selectedAccountId));
-    toast('Todas as mensagens visíveis foram marcadas como lidas.');
   };
 
   const handleCreateLabel = async () => {
-    if (!newLabelName.trim()) return;
-    const chosenColor = newLabelColor || 'text-blue-400';
-    const created = await bridge.createLabel(newLabelName.trim(), chosenColor, selectedAccountId);
-    setCustomLabels((prev) => sanitizeSidebarLabels([...prev, created]));
-    setNewLabelName('');
-    setNewLabelColor('text-blue-400');
-    setIsCreatingLabel(false);
-    toast(`Marcador "${created.name}" criado!`);
+    try {
+      if (!newLabelName.trim()) return;
+      const chosenColor = newLabelColor || 'text-blue-400';
+      const created = await bridge.createLabel(
+        newLabelName.trim(),
+        chosenColor,
+        selectedAccountId === 'all' ? undefined : selectedAccountId,
+      );
+      setCustomLabels((prev) => sanitizeSidebarLabels([...prev, created]));
+      setNewLabelName('');
+      setNewLabelColor('text-blue-400');
+      setIsCreatingLabel(false);
+      toast(`Marcador "${created.name}" criado!`);
+    } catch (err) {
+      toast(errorText(err, 'Não foi possível criar o marcador.'));
+    }
   };
 
-  const handleDeleteLabel = async (labelId: string, e: React.MouseEvent) => {
-    e.stopPropagation();
-    const ok = await bridge.deleteLabel(labelId);
-    if (!ok) return;
-    const updated = customLabels.filter((l) => l.id !== labelId);
-    setCustomLabels(updated);
-    if (mailFolder === labelId) setMailFolder('inbox');
-    toast('Marcador removido');
+  const handleDeleteLabel = async (label: MailLabel, e: React.MouseEvent) => {
+    try {
+      e.stopPropagation();
+      const ok = await bridge.deleteLabel(label.id, label.accountId);
+      if (!ok) return;
+      const updated = customLabels.filter((l) => l.id !== label.id || l.accountId !== label.accountId);
+      setCustomLabels(updated);
+      if (mailFolder === label.id && activeLabel?.accountId === label.accountId) setMailFolder('inbox');
+      toast('Marcador removido');
+    } catch (err) {
+      toast(errorText(err, 'Não foi possível remover o marcador.'));
+    }
   };
 
   const handleUpdateLabel = async () => {
-    if (!editingLabelId || !editingLabelName.trim()) return;
-    const updated = await bridge.updateLabel(editingLabelId, editingLabelName.trim(), editingLabelColor);
-    if (updated) {
-      setCustomLabels((prev) => sanitizeSidebarLabels(prev.map((l) => (l.id === updated.id ? updated : l))));
-      toast(`Marcador "${updated.name}" atualizado.`);
+    try {
+      if (!editingLabelId || !editingLabelName.trim()) return;
+      const updated = await bridge.updateLabel(
+        editingLabelId,
+        editingLabelName.trim(),
+        editingLabelColor,
+        editingLabelAccountId,
+      );
+      if (updated) {
+        setCustomLabels((prev) => sanitizeSidebarLabels(prev.map((l) => (l.id === updated.id && l.accountId === updated.accountId ? updated : l))));
+        toast(`Marcador "${updated.name}" atualizado.`);
+      }
+      setEditingLabelId(null);
+      setEditingLabelName('');
+    } catch (err) {
+      toast(errorText(err, 'Não foi possível atualizar o marcador.'));
     }
-    setEditingLabelId(null);
-    setEditingLabelName('');
   };
 
   // --- EMAIL CLICK & THREAD LOADING ---
   const handleEmailClick = async (email: EmailItem) => {
     if (email.folder === 'drafts') {
-      threadReqSeqRef.current += 1;
+      const draftSeq = ++threadReqSeqRef.current;
+      setComposeAttachments([]);
+      void restoreDraftAttachments(email, draftSeq).catch(() => toast('Não foi possível recuperar os anexos.'));
       setEditingDraftId(String(email.draftId || email.id));
       setReplyThreadMeta(email.threadId ? { threadId: email.threadId } : null);
       const draftAcc = normalizeAccountId(email.accountId || email.accountEmail || '') || resolveDefaultComposeAccountId();
@@ -1412,10 +1455,14 @@ export default function MailApp({
 
     // Mark read both locally and bidirectionally in real Gmail API
     if (!email.read) {
-      const next = await bridge.markEmailReadSilent(email);
-      setEmails(next);
-      if (onUpdateEmails) onUpdateEmails(next);
-      setSyncMeta(bridge.getGmailSyncMeta(selectedAccountId));
+      try {
+        const next = await bridge.markEmailReadSilent(email);
+        setEmails(next);
+        if (onUpdateEmails) onUpdateEmails(next);
+        setSyncMeta(bridge.getGmailSyncMeta(selectedAccountId));
+      } catch (err) {
+        toast(errorText(err, 'Não foi possível marcar como lido.'));
+      }
     }
 
     try {
@@ -1484,28 +1531,36 @@ export default function MailApp({
       toast('Defina ao menos um critério (De, Para, Assunto, Palavras ou Anexo) para criar a regra.');
       return;
     }
-    const createdRule = await bridge.createMailAutoFilter(
-      {
-        from: filterCriteria.from?.trim() || undefined,
-        to: filterCriteria.to?.trim() || undefined,
-        subject: filterCriteria.subject?.trim() || undefined,
-        hasWords: filterCriteria.hasWords?.trim() || undefined,
-        excludeWords: filterCriteria.excludeWords?.trim() || undefined,
-        hasAttachment: filterCriteria.hasAttachment || undefined,
-        applyLabelId: ruleActionDraft.applyLabelId || undefined,
-        markImportant: ruleActionDraft.markImportant || undefined,
-        markStarred: ruleActionDraft.markStarred || undefined,
-        archiveImmediately: ruleActionDraft.archiveImmediately || undefined,
-      },
-      selectedAccountId,
-    );
-    if (!createdRule) return;
-    const updatedRules = [createdRule, ...autoRules];
-    setAutoRules(updatedRules);
-    const processed = applyAutoFilterRules(emails, createdRule);
-    await syncEmails(processed);
-    setShowFilterPanel(false);
-    toast('Regra de filtro automático criada e aplicada!');
+    const inRuleAccount = (e: EmailItem) => !ruleAccountId || normalizeAccountId(e.accountId || '') === normalizeAccountId(ruleAccountId);
+    const applyLabelId = labelsForAccount(customLabels, ruleAccountId).some((l) => l.id === ruleActionDraft.applyLabelId)
+      ? ruleActionDraft.applyLabelId
+      : undefined;
+    try {
+      const createdRule = await bridge.createMailAutoFilter(
+        {
+          from: filterCriteria.from?.trim() || undefined,
+          to: filterCriteria.to?.trim() || undefined,
+          subject: filterCriteria.subject?.trim() || undefined,
+          hasWords: filterCriteria.hasWords?.trim() || undefined,
+          excludeWords: filterCriteria.excludeWords?.trim() || undefined,
+          hasAttachment: filterCriteria.hasAttachment || undefined,
+          applyLabelId,
+          markImportant: ruleActionDraft.markImportant || undefined,
+          markStarred: ruleActionDraft.markStarred || undefined,
+          archiveImmediately: ruleActionDraft.archiveImmediately || undefined,
+        },
+        ruleAccountId || undefined,
+      );
+      if (!createdRule) return;
+      const processed = new Map(
+        applyAutoFilterRules(emails.filter(inRuleAccount), createdRule).map((e) => [e.id, e]),
+      );
+      await syncEmails(emails.map((e) => (inRuleAccount(e) ? processed.get(e.id) || e : e)));
+      setShowFilterPanel(false);
+      toast('Regra de filtro automático criada e aplicada!');
+    } catch (err) {
+      toast(errorText(err, 'Não foi possível criar o filtro.'));
+    }
   };
 
   // Load remote Gmail settings (Send-As signatures, vacation & filters) per account in Settings pane
@@ -1523,13 +1578,14 @@ export default function MailApp({
 
     let cancelled = false;
     const targetId = effectiveSettingsAcc || undefined;
+    setAutoRules([]);
     Promise.all([
-      bridge.getMailAutoFilters(targetId).catch(() => []),
+      bridge.getMailAutoFilters(targetId === 'all' ? accounts[0]?.id : targetId).catch(() => []),
       bridge.getMailSendAsAccounts(targetId).catch(() => ({} as Record<string, GmailSendAsAlias[]>)),
       bridge.getMailVacationSettings(targetId).catch(() => null),
     ]).then(([loadedFilters, loadedSendAs, loadedVacation]) => {
       if (cancelled) return;
-      if (loadedFilters.length > 0) setAutoRules(loadedFilters);
+      setAutoRules(loadedFilters);
       if (Object.keys(loadedSendAs).length > 0) {
         setSendAsByAccount((prev) => ({ ...prev, ...loadedSendAs }));
       }
@@ -1646,36 +1702,46 @@ export default function MailApp({
 
   // --- SNOOZE ---
   const handleSnooze = async (time: string) => {
-    if (!activeEmail) return;
-    const labelMap: Record<string, string> = {
-      today: 'Hoje, 18:00',
-      tomorrow: 'Amanhã, 08:00',
-      nextWeek: 'Seg, 08:00',
-    };
-    const ok = await bridge.snoozeEmail(String(activeEmail.id), time);
-    if (!ok) {
+    try {
+      if (!activeEmail) return;
+      const labelMap: Record<string, string> = {
+        today: 'Hoje, 18:00',
+        tomorrow: 'Amanhã, 08:00',
+        nextWeek: 'Seg, 08:00',
+      };
+      const ok = await bridge.snoozeEmail(String(activeEmail.id), time);
+      if (!ok) {
+        setShowSnoozeMenu(false);
+        return;
+      }
+      const refreshed = await bridge.getEmails();
+      setEmails(refreshed);
+      if (onUpdateEmails) onUpdateEmails(refreshed);
+      setSyncMeta(bridge.getGmailSyncMeta(selectedAccountId));
       setShowSnoozeMenu(false);
-      return;
+      setCustomSnoozeAt('');
+      const displayLabel =
+        labelMap[time] ||
+        (Number.isFinite(Date.parse(time)) ? formatEmailFullDateTime(Date.parse(time)) : time);
+      toast(`Adiado para ${displayLabel}`);
+    } catch (err) {
+      setShowSnoozeMenu(false);
+      toast(errorText(err, 'Não foi possível adiar a conversa.'));
     }
-    const refreshed = await bridge.getEmails();
-    setEmails(refreshed);
-    if (onUpdateEmails) onUpdateEmails(refreshed);
-    setSyncMeta(bridge.getGmailSyncMeta(selectedAccountId));
-    setShowSnoozeMenu(false);
-    setCustomSnoozeAt('');
-    const displayLabel =
-      labelMap[time] ||
-      (Number.isFinite(Date.parse(time)) ? formatEmailFullDateTime(Date.parse(time)) : time);
-    toast(`Adiado para ${displayLabel}`);
   };
 
   const handleUnsnooze = async (email: EmailItem) => {
-    await bridge.unsnoozeEmail(String(email.id));
-    const refreshed = await bridge.getEmails();
-    setEmails(refreshed);
-    if (onUpdateEmails) onUpdateEmails(refreshed);
-    setSyncMeta(bridge.getGmailSyncMeta(selectedAccountId));
-    toast('Conversa devolvida para a Entrada');
+    try {
+      const ok = await bridge.unsnoozeEmail(String(email.id));
+      if (!ok) return;
+      const refreshed = await bridge.getEmails();
+      setEmails(refreshed);
+      if (onUpdateEmails) onUpdateEmails(refreshed);
+      setSyncMeta(bridge.getGmailSyncMeta(selectedAccountId));
+      toast('Conversa devolvida para a Entrada');
+    } catch (err) {
+      toast(errorText(err, 'Não foi possível devolver a conversa para a Entrada.'));
+    }
   };
 
   // --- DOWNLOAD / SAVE ATTACHMENT TO DRIVE ---
@@ -1723,12 +1789,13 @@ export default function MailApp({
       const saved = await bridge.saveAttachmentToDrive(
         { name: att.name, size: att.size, mimeType, data },
         activeEmail ? { subject: activeEmail.subject, sender: activeEmail.sender } : undefined,
+        activeEmail?.accountId || activeEmail?.accountEmail,
       );
       if (saved.success) {
         toast(`"${att.name}" salvo no Google Drive!`);
       }
-    } catch {
-      toast('Não foi possível salvar o anexo no Drive.');
+    } catch (err) {
+      toast(errorText(err, 'Não foi possível salvar o anexo no Drive.'));
     }
   };
 
@@ -1738,27 +1805,31 @@ export default function MailApp({
     if (!targetEmail) return;
     const title = targetEmail.subject;
     const details = `E-mail de: ${targetEmail.sender} (${targetEmail.time})`;
-    const response = await bridge.createTask(
-      title,
-      details,
-      'default',
-      new Date().toISOString(),
-      undefined,
-      {
-        linkedSource: {
-          type: 'mail',
-          id: String(targetEmail.id),
-          label: `E-mail: ${targetEmail.subject.slice(0, 26)}`,
-        },
+    try {
+      const response = await bridge.createTask(
+        title,
+        details,
+        'default',
+        toTaskDay(new Date().toISOString()),
+        undefined,
+        {
+          linkedSource: {
+            type: 'mail',
+            id: String(targetEmail.id),
+            label: `E-mail: ${targetEmail.subject.slice(0, 26)}`,
+          },
+        }
+      );
+      if (response.success && response.task) {
+        const allTasks = await bridge.getTasks('all');
+        setTasks(allTasks);
+        if (onUpdateTasks) onUpdateTasks(allTasks);
+        toast(`Tarefa vinculada ao e-mail "${targetEmail.subject}" criada!`);
+        setActivePane('tasks');
+        setMobileView('detail');
       }
-    );
-    if (response.success && response.task) {
-      const allTasks = await bridge.getTasks('all');
-      setTasks(allTasks);
-      if (onUpdateTasks) onUpdateTasks(allTasks);
-      toast(`Tarefa vinculada ao e-mail "${targetEmail.subject}" criada!`);
-      setActivePane('tasks');
-      setMobileView('detail');
+    } catch (err) {
+      toast(errorText(err, 'Não foi possível criar a tarefa.'));
     }
   };
 
@@ -1771,7 +1842,7 @@ export default function MailApp({
       date: formatLocalDateInput(tomorrow),
       startTime: '10:00',
       endTime: '11:00',
-      location: 'Google Meet',
+      location: '',
       description: `Origem: ${targetEmail.sender}${targetEmail.senderEmail ? ` <${targetEmail.senderEmail}>` : ''}\n${targetEmail.preview || ''}`.trim(),
     });
     setActivePane('agenda');
@@ -1943,24 +2014,127 @@ export default function MailApp({
 
   const handleInsertViaGooglePicker = () => insertDrivePickerIntoEditor('compose');
 
-  const executeSendPayload = async (payload: PendingSendPayload, isUnmount = false) => {
-    const res = await bridge.sendEmail(
-      payload.to,
-      payload.subject,
-      payload.finalBody,
-      payload.attachments,
-      {
+  const restoreComposer = (pending: PendingSendPayload) => {
+    setComposeTo(pending.to);
+    setComposeCc(pending.cc || '');
+    setComposeBcc(pending.bcc || '');
+    setShowCcBcc(Boolean(pending.cc || pending.bcc));
+    setComposeSubject(pending.rawSubject);
+    setComposeAttachments(pending.composerAttachments);
+    setEditingDraftId(pending.draftId || null);
+    setReplyThreadMeta(
+      pending.threadId || pending.inReplyTo || pending.references
+        ? { threadId: pending.threadId, inReplyTo: pending.inReplyTo, references: pending.references }
+        : null,
+    );
+    setComposeAccountId(pending.accountId || resolveDefaultComposeAccountId());
+    setComposeFromAlias(pending.fromAlias || '');
+    setComposeAccountLocked(pending.accountLocked);
+    setActivePane('compose');
+    setMobileView('detail');
+    setIsComposerMinimized(false);
+    setTimeout(() => {
+      if (editorRef.current) editorRef.current.innerHTML = sanitizeHtml(pending.rawBody);
+    }, 60);
+  };
+
+  const draftAttachmentsKey = (draftId: string) => `mail_draft_att_${draftId}`;
+
+  const persistDraftAttachments = async (
+    draftId: string,
+    items: PendingSendPayload['composerAttachments'],
+  ): Promise<boolean> => {
+    const key = draftAttachmentsKey(draftId);
+    if (items.length === 0) {
+      await removeOfflineFile(key);
+      return true;
+    }
+    if (typeof indexedDB === 'undefined') return false;
+    const processed = await serializeAttachmentItems(items);
+    if (processed.length !== items.length) return false;
+    await removeOfflineFile(key);
+    await saveOfflineFile({
+      id: key,
+      name: 'anexos',
+      mimeType: 'application/json',
+      content: JSON.stringify(processed.map((att, i) => ({ ...att, size: items[i].size }))),
+    });
+    // saveOfflineFile resolves even when the write fails, so confirm it reached the database
+    return (await listOfflineFileIds()).includes(key);
+  };
+
+  const restoreDraftAttachments = async (email: EmailItem, reqSeq: number) => {
+    const cached = await getOfflineFile(draftAttachmentsKey(String(email.draftId || email.id)));
+    if (reqSeq !== threadReqSeqRef.current) return;
+    if (cached) {
+      setComposeAttachments(JSON.parse(cached.content));
+    } else if (email.hasAttachment) {
+      toast('Os anexos deste rascunho não estão neste dispositivo. Anexe novamente.');
+    }
+  };
+
+  const keepUnsentMail = async (payload: PendingSendPayload, reason: string, isUnmount: boolean) => {
+    if (!isUnmount && !composerOpenRef.current && !pendingSendRef.current) {
+      restoreComposer(payload);
+      toast(`${reason} A mensagem voltou para o editor.`);
+      return;
+    }
+    try {
+      const saved = await bridge.saveDraft(payload.to, payload.rawSubject, payload.rawBody, payload.attachments, {
         cc: payload.cc,
         bcc: payload.bcc,
+        fromAlias: payload.fromAlias,
         draftId: payload.draftId,
         threadId: payload.threadId,
-        inReplyTo: payload.inReplyTo,
-        references: payload.references,
         accountId: payload.accountId,
-        fromAlias: payload.fromAlias,
-      }
-    );
-    if (!res.success || isUnmount) return;
+        silentLocal: true,
+      });
+      const updated = await bridge.getEmails();
+      if (!isUnmount) setEmails(updated);
+      if (onUpdateEmailsRef.current) onUpdateEmailsRef.current(updated);
+      const kept = await persistDraftAttachments(
+        String(saved.email.draftId || saved.email.id),
+        payload.composerAttachments,
+      ).catch(() => false);
+      toast(
+        kept
+          ? `${reason} A mensagem foi salva em Rascunhos.`
+          : `${reason} O texto foi salvo em Rascunhos, mas os anexos não couberam. Anexe novamente.`,
+      );
+    } catch (err) {
+      toast(errorText(err, reason));
+    }
+  };
+
+  const executeSendPayload = async (payload: PendingSendPayload, isUnmount = false) => {
+    let res: Awaited<ReturnType<typeof bridge.sendEmail>>;
+    try {
+      res = await bridge.sendEmail(
+        payload.to,
+        payload.subject,
+        payload.finalBody,
+        payload.attachments,
+        {
+          cc: payload.cc,
+          bcc: payload.bcc,
+          draftId: payload.draftId,
+          threadId: payload.threadId,
+          inReplyTo: payload.inReplyTo,
+          references: payload.references,
+          accountId: payload.accountId,
+          fromAlias: payload.fromAlias,
+        }
+      );
+    } catch (err) {
+      await keepUnsentMail(payload, errorText(err, 'Não foi possível enviar.'), isUnmount);
+      return;
+    }
+    if (!res.success) {
+      await keepUnsentMail(payload, 'E-mail não enviado.', isUnmount);
+      return;
+    }
+    if (payload.draftId) void removeOfflineFile(draftAttachmentsKey(payload.draftId));
+    if (isUnmount) return;
 
     const updatedEmails = await bridge.getEmails();
     setEmails(updatedEmails);
@@ -2066,28 +2240,7 @@ export default function MailApp({
     pendingSendRef.current = null;
     setUndoSendState(null);
 
-    setComposeTo(pending.to);
-    setComposeCc(pending.cc || '');
-    setComposeBcc(pending.bcc || '');
-    setShowCcBcc(Boolean(pending.cc || pending.bcc));
-    setComposeSubject(pending.rawSubject);
-    setComposeAttachments(pending.composerAttachments);
-    setEditingDraftId(pending.draftId || null);
-    setReplyThreadMeta(
-      pending.threadId || pending.inReplyTo || pending.references
-        ? { threadId: pending.threadId, inReplyTo: pending.inReplyTo, references: pending.references }
-        : null,
-    );
-    setComposeAccountId(pending.accountId || resolveDefaultComposeAccountId());
-    setComposeFromAlias(pending.fromAlias || '');
-    setComposeAccountLocked(pending.accountLocked);
-    setActivePane('compose');
-    setMobileView('detail');
-    setIsComposerMinimized(false);
-    const bodyToRestore = pending.rawBody;
-    setTimeout(() => {
-      if (editorRef.current) editorRef.current.innerHTML = sanitizeHtml(bodyToRestore);
-    }, 60);
+    restoreComposer(pending);
     toast('Envio cancelado! Mensagem reaberta para edição.');
   };
 
@@ -2097,26 +2250,34 @@ export default function MailApp({
       toast('Informe um destinatário para agendar o envio.');
       return;
     }
+    if (composeAttachments.length > 0) {
+      toast('O agendamento não aceita anexos. Remova os anexos ou envie agora.');
+      return;
+    }
     const body = sanitizeHtml(editorRef.current ? editorRef.current.innerHTML : '...');
     const targetAccId = composeAccountId || resolveDefaultComposeAccountId() || undefined;
-    await bridge.scheduleSend(
-      recipient,
-      composeSubject || '(Sem assunto)',
-      body,
-      time,
-      [],
-      { cc: composeCc, bcc: composeBcc, draftId: editingDraftId || undefined, accountId: targetAccId }
-    );
-    const updated = await bridge.getEmails();
-    setEmails(updated);
-    if (onUpdateEmails) onUpdateEmails(updated);
-    setShowScheduleSendMenu(false);
-    setCustomScheduleAt('');
-    setIsComposerMinimized(false);
-    setMailFolder('scheduled');
-    setActivePane('email');
-    resetComposerFields();
-    toast('Envio agendado com sucesso!');
+    try {
+      await bridge.scheduleSend(
+        recipient,
+        composeSubject || '(Sem assunto)',
+        body,
+        time,
+        [],
+        { cc: composeCc, bcc: composeBcc, draftId: editingDraftId || undefined, accountId: targetAccId }
+      );
+      const updated = await bridge.getEmails();
+      setEmails(updated);
+      if (onUpdateEmails) onUpdateEmails(updated);
+      setShowScheduleSendMenu(false);
+      setCustomScheduleAt('');
+      setIsComposerMinimized(false);
+      setMailFolder('scheduled');
+      setActivePane('email');
+      resetComposerFields();
+      toast('Envio agendado. Ele só sai com o Google OS aberto.');
+    } catch (err) {
+      toast(errorText(err, 'Não foi possível agendar o envio.'));
+    }
   };
 
   // Debounced silent local draft autosave while composing (never creates duplicate drafts or interrupts user)
@@ -2130,74 +2291,95 @@ export default function MailApp({
       return;
     }
     const timer = setTimeout(async () => {
-      const html = sanitizeHtml(editorRef.current?.innerHTML || '');
-      const targetAccId = composeAccountId || resolveDefaultComposeAccountId() || undefined;
-      const saved = await bridge.saveDraft(composeTo, composeSubject, html, [], {
-        cc: composeCc,
-        bcc: composeBcc,
-        fromAlias: composeFromAlias || undefined,
-        draftId: editingDraftId || undefined,
-        threadId: replyThreadMeta?.threadId,
-        accountId: targetAccId,
-        silentLocal: true,
-      });
-      if (saved.success && saved.email) {
-        if (!editingDraftId) setEditingDraftId(String(saved.email.draftId || saved.email.id));
-        const refreshed = await bridge.getEmails();
-        setEmails(refreshed);
-        if (onUpdateEmails) onUpdateEmails(refreshed);
-        setDraftAutoSavedLabel(`Rascunho salvo às ${new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}`);
+      try {
+        const html = sanitizeHtml(editorRef.current?.innerHTML || '');
+        const targetAccId = composeAccountId || resolveDefaultComposeAccountId() || undefined;
+        const saved = await bridge.saveDraft(composeTo, composeSubject, html, [], {
+          cc: composeCc,
+          bcc: composeBcc,
+          fromAlias: composeFromAlias || undefined,
+          draftId: editingDraftId || undefined,
+          threadId: replyThreadMeta?.threadId,
+          accountId: targetAccId,
+          silentLocal: true,
+        });
+        if (saved.success && saved.email) {
+          if (!editingDraftId) setEditingDraftId(String(saved.email.draftId || saved.email.id));
+          const refreshed = await bridge.getEmails();
+          setEmails(refreshed);
+          if (onUpdateEmails) onUpdateEmails(refreshed);
+          setDraftAutoSavedLabel(`Rascunho salvo às ${new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}`);
+        }
+      } catch (err) {
+        toast(errorText(err, 'Não foi possível salvar o rascunho.'));
       }
     }, 6000);
     return () => clearTimeout(timer);
   }, [activePane, composeTo, composeCc, composeBcc, composeSubject, composeBodyTick]);
 
   const handleCloseComposer = async () => {
-    const content = editorRef.current?.innerText.trim() || '';
-    if (content.length > 5 || composeSubject.trim() || composeTo.trim()) {
-      const targetAccId = composeAccountId || resolveDefaultComposeAccountId() || undefined;
-      const saved = await bridge.saveDraft(composeTo, composeSubject, sanitizeHtml(editorRef.current?.innerHTML || ''), [], {
-        cc: composeCc,
-        bcc: composeBcc,
-        fromAlias: composeFromAlias || undefined,
-        draftId: editingDraftId || undefined,
-        threadId: replyThreadMeta?.threadId,
-        accountId: targetAccId,
-      });
-      if (saved.success) {
-        const updated = await bridge.getEmails();
-        setEmails(updated);
-        if (onUpdateEmails) onUpdateEmails(updated);
-        setSyncMeta(bridge.getGmailSyncMeta(selectedAccountId));
-        toast(
-          saved.syncedRemote
-            ? 'Rascunho salvo automaticamente'
-            : 'Rascunho salvo localmente — sincroniza ao conectar',
-        );
+    try {
+      const content = editorRef.current?.innerText.trim() || '';
+      if (content.length > 5 || composeSubject.trim() || composeTo.trim()) {
+        const targetAccId = composeAccountId || resolveDefaultComposeAccountId() || undefined;
+        const files = await serializeAttachmentItems(composeAttachments);
+        const saved = await bridge.saveDraft(composeTo, composeSubject, sanitizeHtml(editorRef.current?.innerHTML || ''), files, {
+          cc: composeCc,
+          bcc: composeBcc,
+          fromAlias: composeFromAlias || undefined,
+          draftId: editingDraftId || undefined,
+          threadId: replyThreadMeta?.threadId,
+          accountId: targetAccId,
+        });
+        if (!saved.success) return;
+        const kept = await persistDraftAttachments(
+          String(saved.email.draftId || saved.email.id),
+          composeAttachments,
+        ).catch(() => false);
+        {
+          const updated = await bridge.getEmails();
+          setEmails(updated);
+          if (onUpdateEmails) onUpdateEmails(updated);
+          setSyncMeta(bridge.getGmailSyncMeta(selectedAccountId));
+          toast(
+            !kept && !saved.syncedRemote
+              ? 'Texto salvo, mas os anexos não couberam. Anexe novamente.'
+              : saved.syncedRemote
+              ? 'Rascunho salvo automaticamente'
+              : 'Rascunho salvo localmente. Sincroniza ao conectar.',
+          );
+        }
       }
+      setIsComposerMinimized(false);
+      setActivePane('email');
+      resetComposerFields();
+    } catch (err) {
+      toast(errorText(err, 'Não foi possível salvar o rascunho.'));
     }
-    setIsComposerMinimized(false);
-    setActivePane('email');
-    resetComposerFields();
   };
 
   const handleDiscardDraft = async () => {
-    if (editingDraftId) {
-      const target = emails.find((e) => String(e.id) === String(editingDraftId) || e.draftId === editingDraftId);
-      if (target) {
-        const ok = await bridge.discardDraft(target);
-        if (!ok) return;
-        const refreshed = await bridge.getEmails();
-        setEmails(refreshed);
-        if (onUpdateEmails) onUpdateEmails(refreshed);
-        setSyncMeta(bridge.getGmailSyncMeta(selectedAccountId));
+    try {
+      if (editingDraftId) {
+        const target = emails.find((e) => String(e.id) === String(editingDraftId) || e.draftId === editingDraftId);
+        if (target) {
+          const ok = await bridge.discardDraft(target);
+          if (!ok) return;
+          void removeOfflineFile(draftAttachmentsKey(editingDraftId));
+          const refreshed = await bridge.getEmails();
+          setEmails(refreshed);
+          if (onUpdateEmails) onUpdateEmails(refreshed);
+          setSyncMeta(bridge.getGmailSyncMeta(selectedAccountId));
+        }
       }
+      setIsComposerMinimized(false);
+      setActivePane('email');
+      setMobileView('list');
+      resetComposerFields();
+      toast('Rascunho descartado');
+    } catch (err) {
+      toast(errorText(err, 'Não foi possível descartar o rascunho.'));
     }
-    setIsComposerMinimized(false);
-    setActivePane('email');
-    setMobileView('list');
-    resetComposerFields();
-    toast('Rascunho descartado');
   };
 
   // --- REPLY / FORWARD / QUICK REPLY ---
@@ -2222,22 +2404,17 @@ export default function MailApp({
         }
       : activeEmail;
 
-    if (replyAll) {
-      const recipients = buildReplyAllRecipients({
-        senderEmail: replyTarget.senderEmail,
-        sender: replyTarget.sender,
-        to: replyTarget.to,
-        cc: replyTarget.cc,
-        selfEmail: ownerEmail,
-      });
-      setComposeTo(recipients.to);
-      setComposeCc(recipients.cc);
-      setShowCcBcc(Boolean(recipients.cc));
-    } else {
-      setComposeTo(replyTarget.senderEmail || replyTarget.sender);
-      setComposeCc('');
-      setShowCcBcc(false);
-    }
+    const recipients = resolveReplyRecipients({
+      senderEmail: replyTarget.senderEmail,
+      sender: replyTarget.sender,
+      to: replyTarget.to,
+      cc: replyTarget.cc,
+      selfEmails: [ownerEmail, ...getSendAsAliasesForAccount(ownerAccId).map((a) => a.sendAsEmail)],
+      replyAll,
+    });
+    setComposeTo(recipients.to);
+    setComposeCc(recipients.cc);
+    setShowCcBcc(Boolean(recipients.cc));
     setComposeBcc('');
     setComposeAttachments([]);
     setComposeSubject(
@@ -2346,7 +2523,16 @@ export default function MailApp({
     setIsQuickReplying(true);
     try {
       const lastMsg = activeThreadMessages[activeThreadMessages.length - 1];
-      const toAddress = lastMsg?.fromEmail || activeEmail.senderEmail || activeEmail.sender;
+      const quickAccId = normalizeAccountId(activeEmail.accountId || activeEmail.accountEmail || '') || resolveDefaultComposeAccountId();
+      const toAddress = resolveReplyRecipients({
+        senderEmail: lastMsg?.fromEmail || activeEmail.senderEmail,
+        sender: activeEmail.sender,
+        to: lastMsg?.to || activeEmail.to,
+        selfEmails: [
+          accountById.get(quickAccId)?.email || activeEmail.accountEmail || connectedAccountEmail,
+          ...getSendAsAliasesForAccount(quickAccId).map((a) => a.sendAsEmail),
+        ],
+      }).to;
       const subject = /^re:/i.test(activeEmail.subject) ? activeEmail.subject : `Re: ${activeEmail.subject}`;
       const bodyHtml =
         customText !== undefined
@@ -2386,6 +2572,8 @@ export default function MailApp({
           ? 'Resposta na fila offline — será enviada ao reconectar!'
           : 'Resposta enviada na conversa!',
       );
+    } catch (err) {
+      toast(errorText(err, 'Não foi possível enviar a resposta.'));
     } finally {
       setIsQuickReplying(false);
     }
@@ -2426,25 +2614,37 @@ export default function MailApp({
     }
     const startIso = new Date(`${activeEvent.date}T${activeEvent.startTime || '10:00'}:00`).toISOString();
     const endIso = new Date(`${activeEvent.date}T${activeEvent.endTime || '11:00'}:00`).toISOString();
-    const resolvedLocation = activeEvent.location.trim() || 'Google Meet';
-    const wantsMeet = /google meet/i.test(resolvedLocation);
-    const created: CalendarEvent = {
-      id: `ev_${Date.now()}`,
-      title: activeEvent.title.trim(),
-      start: startIso,
-      end: endIso,
-      calendarId: 'primary',
-      color: '#2563EB',
-      location: resolvedLocation,
-      ...(wantsMeet ? { meetLink: `https://meet.google.com/${generateMeetingCode()}` } : {}),
-      description: activeEvent.description || 'Agendado pelo Gmail Workspace',
-    };
-    const res = await bridge.createCalendarEvent(created);
-    if (!res.success) return;
-    const persisted = res.event ? { ...created, ...res.event } : created;
-    setCalendarEvents((prev) => [persisted, ...prev]);
-    setActiveEvent({ ...activeEvent, title: '', description: '' });
-    toast('Compromisso adicionado à Agenda!');
+    const typedLocation = activeEvent.location.trim();
+    const wantsMeet = addMeetLink || /google meet/i.test(typedLocation);
+    const accountId = activeEmail?.accountId || resolveDefaultComposeAccountId() || undefined;
+    try {
+      const space = wantsMeet ? await bridge.createRealMeetSpace({ accountId }).catch(() => null) : null;
+      const created: CalendarEvent = {
+        id: `ev_${Date.now()}`,
+        title: activeEvent.title.trim(),
+        start: startIso,
+        end: endIso,
+        calendarId: 'primary',
+        accountId,
+        color: '#2563EB',
+        location: space ? typedLocation || 'Google Meet' : typedLocation,
+        ...(space?.meetingUri ? { meetLink: space.meetingUri } : {}),
+        description: activeEvent.description || 'Agendado pelo Gmail Workspace',
+      };
+      const res = await bridge.createCalendarEvent(created);
+      if (!res.success) return;
+      const persisted = res.event ? { ...created, ...res.event } : created;
+      setCalendarEvents((prev) => [persisted, ...prev]);
+      setActiveEvent({ ...activeEvent, title: '', description: '' });
+      setAddMeetLink(false);
+      toast(
+        wantsMeet && !space
+          ? 'Compromisso criado sem link do Meet.'
+          : 'Compromisso adicionado à Agenda!',
+      );
+    } catch (err) {
+      toast(errorText(err, 'Não foi possível criar o compromisso.'));
+    }
   };
 
   const smartReplies = useMemo(() => getSmartRepliesForEmail(activeEmail), [activeEmail]);
@@ -2508,6 +2708,15 @@ export default function MailApp({
       : mailSettings.density === 'comfortable'
       ? 'py-3 px-4'
       : 'py-3.5 px-4';
+
+  composerOpenRef.current = activePane === 'compose';
+  const rulesAccountId =
+    (settingsAccountId && settingsAccountId !== 'all' ? settingsAccountId : '') ||
+    (selectedAccountId !== 'all' ? selectedAccountId : accounts[0]?.id);
+  const selectedAccounts = new Set(
+    emails.filter((e) => selectedEmailIds.has(String(e.id))).map((e) => e.accountId || ''),
+  );
+  const batchLabels = selectedAccounts.size === 1 ? labelsForAccount(customLabels, [...selectedAccounts][0]) : null;
 
   return (
     <div
@@ -2843,7 +3052,7 @@ export default function MailApp({
                       value={ruleActionDraft.applyLabelId}
                       options={[
                         { value: '', label: 'Sem marcador' },
-                        ...customLabels.map((lbl) => ({
+                        ...labelsForAccount(customLabels, ruleAccountId).map((lbl) => ({
                           value: lbl.id,
                           label: `Aplicar: ${lbl.name}`,
                         })),
@@ -3080,7 +3289,10 @@ export default function MailApp({
                             isDarkMode ? 'bg-[#25262B] border-white/15 text-white' : 'bg-white border-gray-200 text-gray-800'
                           }`}
                         >
-                          {customLabels.map((lbl) => (
+                          {batchLabels === null && (
+                            <p className="px-3 py-1.5 text-[11px] opacity-60">Selecione e-mails de uma só conta.</p>
+                          )}
+                          {(batchLabels || []).map((lbl) => (
                             <button
                               type="button"
                               key={lbl.id}
@@ -3113,7 +3325,7 @@ export default function MailApp({
                         <span className="truncate max-w-[155px]">
                           {(() => {
                             const activeFolderObj = primaryFolders.find((f) => f.id === mailFolder);
-                            const activeLabelObj = customLabels.find((l) => l.id === mailFolder);
+                            const activeLabelObj = activeLabel;
                             const catLabelMap: Record<InboxCategory, string> = {
                               all: 'Todas',
                               primary: 'Principal',
@@ -3227,10 +3439,10 @@ export default function MailApp({
                             </div>
 
                             <div className="flex flex-wrap gap-1.5">
-                              {customLabels.map((lbl) =>
-                                editingLabelId === lbl.id ? (
+                              {sidebarLabels.map((lbl) =>
+                                editingLabelId === lbl.id && editingLabelAccountId === lbl.accountId ? (
                                   <div
-                                    key={lbl.id}
+                                    key={`${lbl.accountId || ''}:${lbl.id}`}
                                     className={`w-full flex items-center gap-1.5 px-2.5 py-1 rounded-full border ${
                                       isDarkMode ? 'bg-black/30 border-blue-500/40' : 'bg-gray-50 border-blue-400'
                                     }`}
@@ -3273,9 +3485,9 @@ export default function MailApp({
                                   </div>
                                 ) : (
                                   <div
-                                    key={lbl.id}
+                                    key={`${lbl.accountId || ''}:${lbl.id}`}
                                     className={`inline-flex items-center rounded-full border text-[11px] ${
-                                      mailFolder === lbl.id
+                                      activeLabel === lbl
                                         ? 'bg-blue-500/20 text-blue-400 border-blue-500/40'
                                         : isDarkMode
                                         ? 'border-white/10 text-white/75 hover:bg-white/5'
@@ -3285,6 +3497,7 @@ export default function MailApp({
                                     <button
                                       type="button"
                                       onClick={() => {
+                                        setActiveLabelAccountId(lbl.accountId);
                                         setMailFolder(lbl.id);
                                         setUnifiedFilterOpen(false);
                                       }}
@@ -3292,6 +3505,9 @@ export default function MailApp({
                                     >
                                       <Tag size={11} className={lbl.colorClass} />
                                       <span>{lbl.name}</span>
+                                      {selectedAccountId === 'all' && lbl.accountId && accounts.length > 1 && (
+                                        <span className="opacity-50">· {lbl.accountId.split('@')[0]}</span>
+                                      )}
                                     </button>
                                     <button
                                       type="button"
@@ -3299,6 +3515,7 @@ export default function MailApp({
                                       onClick={(e) => {
                                         e.stopPropagation();
                                         setEditingLabelId(lbl.id);
+                                        setEditingLabelAccountId(lbl.accountId);
                                         setEditingLabelName(lbl.name);
                                         setEditingLabelColor(lbl.colorClass || 'text-blue-400');
                                       }}
@@ -3309,7 +3526,7 @@ export default function MailApp({
                                     <button
                                       type="button"
                                       aria-label={`Excluir marcador ${lbl.name}`}
-                                      onClick={(e) => handleDeleteLabel(lbl.id, e)}
+                                      onClick={(e) => handleDeleteLabel(lbl, e)}
                                       className="pr-2 pl-0.5 opacity-50 hover:opacity-100 hover:text-rose-400"
                                     >
                                       <X size={10} />
@@ -3491,7 +3708,7 @@ export default function MailApp({
                 const isActive =
                   String(activeEmailId) === String(email.id) ||
                   (Boolean(email.threadId) && String(activeEmailId) === String(email.threadId));
-                const visibleBadges = filterVisibleEmailLabels(email.labels, customLabels);
+                const visibleBadges = filterVisibleEmailLabels(email.labels, customLabels, email.accountId);
                 const resolvedAccountBadge = resolveAccountBadge(email);
                 const accountBadge =
                   resolvedAccountBadge ||
@@ -3764,7 +3981,7 @@ export default function MailApp({
 
               {!isSearchingRemote &&
                 !remoteSearchResults &&
-                bridge.hasMoreGmailFolder(mailFolder, selectedAccountId) && (
+                bridge.hasMoreGmailFolder(mailFolder, folderAccountId) && (
                   <div className="p-3 flex justify-center">
                     <button
                       type="button"
@@ -3773,7 +3990,7 @@ export default function MailApp({
                       onClick={async () => {
                         setLoadingMoreEmails(true);
                         try {
-                          const res = await bridge.loadMoreGmailFolder(mailFolder, selectedAccountId);
+                          const res = await bridge.loadMoreGmailFolder(mailFolder, folderAccountId);
                           const deduped = deduplicateAndGroupEmailsByThread(res.emails);
                           setEmails(deduped);
                           if (onUpdateEmails) onUpdateEmails(deduped);
@@ -3931,7 +4148,7 @@ export default function MailApp({
                             </span>
                           );
                         })()}
-                        {filterVisibleEmailLabels(activeEmail.labels, customLabels).map((lbl) => (
+                        {filterVisibleEmailLabels(activeEmail.labels, customLabels, activeEmail.accountId).map((lbl) => (
                             <span
                               key={`hdr_lbl_${lbl.id}`}
                               className={`text-[10px] px-2 py-0.5 rounded-full border flex items-center gap-1 ${
@@ -4148,7 +4365,7 @@ export default function MailApp({
                               }`}
                             >
                               <div className="px-3 py-1 text-[11px] font-semibold opacity-60">Marcadores</div>
-                              {customLabels.map((lbl) => {
+                              {labelsForAccount(customLabels, activeEmail.accountId).map((lbl) => {
                                 const hasLbl = (activeEmail.labels || []).includes(lbl.id);
                                 return (
                                   <button
@@ -5355,6 +5572,7 @@ export default function MailApp({
                         }`}
                       >
                         <div className="px-3 py-1 text-[10px] font-bold uppercase opacity-50">Agendar envio</div>
+                        <p className="px-3 pb-1 text-[10px] opacity-60">Sai somente com o Google OS aberto.</p>
                         <button
                           type="button"
                           onClick={() => handleScheduleSend('tomorrow')}
@@ -5515,6 +5733,10 @@ export default function MailApp({
                     Agendar
                   </button>
                 </div>
+                <label className="flex items-center gap-1.5 text-xs cursor-pointer">
+                  <input type="checkbox" checked={addMeetLink} onChange={(e) => setAddMeetLink(e.target.checked)} />
+                  Adicionar Google Meet
+                </label>
               </form>
 
               <div className="space-y-2">
@@ -5530,7 +5752,7 @@ export default function MailApp({
                       <p className="text-xs font-bold">{ev.title}</p>
                       <p className="text-[11px] opacity-55">
                         {new Date(ev.start).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })} ·{' '}
-                        {ev.location || 'Google Meet'}
+                        {ev.location || 'Sem local'}
                       </p>
                     </div>
                     {ev.meetLink && buildOfficialMeetUrl(ev.meetLink) && (
@@ -5920,7 +6142,8 @@ export default function MailApp({
                   <div className="space-y-1.5">
                     {autoRules.map((rule) => {
                       const lblName = rule.applyLabelId
-                        ? customLabels.find((l) => l.id === rule.applyLabelId)?.name || rule.applyLabelId
+                        ? labelsForAccount(customLabels, rulesAccountId).find((l) => l.id === rule.applyLabelId)?.name ||
+                          rule.applyLabelId
                         : '';
                       const actionsList = [
                         rule.markImportant ? 'Importante' : '',
@@ -5949,13 +6172,14 @@ export default function MailApp({
                           <button
                             type="button"
                             onClick={async () => {
-                              const ok = await bridge.deleteMailAutoFilter(
-                                rule.id,
-                                settingsAccountId || selectedAccountId,
-                              );
-                              if (ok) {
-                                setAutoRules((prev) => prev.filter((r) => r.id !== rule.id));
-                                toast('Filtro removido do Gmail.');
+                              try {
+                                const ok = await bridge.deleteMailAutoFilter(rule.id, rulesAccountId);
+                                if (ok) {
+                                  setAutoRules((prev) => prev.filter((r) => r.id !== rule.id));
+                                  toast('Filtro removido.');
+                                }
+                              } catch (err) {
+                                toast(errorText(err, 'Não foi possível remover o filtro.'));
                               }
                             }}
                             className="text-rose-400 hover:underline text-[11px] shrink-0"

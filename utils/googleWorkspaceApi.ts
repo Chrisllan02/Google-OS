@@ -78,31 +78,7 @@ export function setOnWorkspaceUnauthorized(listener: ((failedAccessToken?: strin
   unauthorizedListener = listener;
 }
 
-export const WORKSPACE_SCOPES = [
-  'https://www.googleapis.com/auth/gmail.modify',
-  'https://www.googleapis.com/auth/gmail.settings.basic',
-  'https://www.googleapis.com/auth/drive',
-  'https://www.googleapis.com/auth/drive.file',
-  'https://www.googleapis.com/auth/drive.metadata.readonly',
-  'https://www.googleapis.com/auth/calendar.events',
-  'https://www.googleapis.com/auth/calendar.calendarlist.readonly',
-  'https://www.googleapis.com/auth/calendar.freebusy',
-  'https://www.googleapis.com/auth/tasks',
-  'https://www.googleapis.com/auth/documents',
-  'https://www.googleapis.com/auth/spreadsheets',
-  'https://www.googleapis.com/auth/presentations',
-  'https://www.googleapis.com/auth/forms.body',
-  'https://www.googleapis.com/auth/forms.body.readonly',
-  'https://www.googleapis.com/auth/forms.responses.readonly',
-  'https://www.googleapis.com/auth/meetings.space.created',
-  'https://www.googleapis.com/auth/contacts.readonly',
-  'https://www.googleapis.com/auth/contacts.other.readonly',
-  'https://www.googleapis.com/auth/chat.spaces.readonly',
-  'https://www.googleapis.com/auth/chat.messages.readonly',
-  'https://www.googleapis.com/auth/chat.messages.create',
-  'https://www.googleapis.com/auth/chat.memberships.readonly',
-  'https://www.googleapis.com/auth/chat.users.readstate',
-] as const;
+export { WORKSPACE_SCOPES } from './workspaceScopes';
 
 export function isScopeOrPermission401Error(errText: string): boolean {
   return /ACCESS_TOKEN_SCOPE_INSUFFICIENT|insufficient.*scope|insufficientPermissions|insufficient authentication scopes|not authorized for|Chat app not found/i.test(
@@ -521,6 +497,7 @@ export function parseGmailMessageToThreadMessage(raw: RawGmailMessage): EmailThr
     threadId: raw.threadId || raw.id,
     messageIdHeader: getHeader('Message-ID') || undefined,
     referencesHeader: getHeader('References') || undefined,
+    ...(getHeader('Reply-To') ? { replyTo: getHeader('Reply-To') } : {}),
     from: from.name,
     fromEmail: from.email,
     senderInit: computeSenderInit(from.name),
@@ -839,7 +816,8 @@ export interface RawGoogleCalendarEvent {
   }>;
   start?: { dateTime?: string; date?: string; timeZone?: string };
   end?: { dateTime?: string; date?: string; timeZone?: string };
-  attendees?: Array<{ email: string; displayName?: string; responseStatus?: string; organizer?: boolean }>;
+  attendees?: Array<{ email: string; displayName?: string; responseStatus?: string; organizer?: boolean; optional?: boolean }>;
+  attendeesOmitted?: boolean;
   recurrence?: string[];
   focusTimeProperties?: { autoDeclineMode?: string };
   outOfOfficeProperties?: { autoDeclineMode?: string };
@@ -1349,6 +1327,7 @@ export interface RemoteSpreadsheetTabData {
   sheetId: number;
   name: string;
   grid: Record<string, string>;
+  extent?: SheetExtent;
 }
 
 export interface SheetTabSyncPayload {
@@ -1445,6 +1424,7 @@ export function extractSlidesFromGooglePresentation(presJson: {
           id: pe.objectId || `img-${idx}-${elements.length}`,
           type: 'image',
           content: imgUrl,
+          ...({ imageUrl: imgUrl } as object),
           x,
           y,
           w: Math.max(80, Math.round(rawW || 320)),
@@ -1557,7 +1537,7 @@ export function extractMatrixFromSheetCells(
     if (val === '') continue;
     const c = colLettersToIndex(match[1].toUpperCase());
     const r = Number(match[2]) - 1;
-    if (r < 0 || c < 0 || r > 500 || c > 100) continue;
+    if (r < 0 || c < 0 || r >= SHEET_READ_MAX_ROWS || c > 100) continue;
     maxRow = Math.max(maxRow, r);
     maxCol = Math.max(maxCol, c);
     parsed.push({ r, c, val: String(val) });
@@ -1630,8 +1610,8 @@ export function buildSlidesBatchUpdateRequests(
       };
 
       if (el.type === 'image') {
-        const imgUrl = (el.content || '').trim();
-        if (!/^https:\/\//i.test(imgUrl)) return;
+        const imgUrl = [(el as { imageUrl?: string }).imageUrl, el.content].map((u) => (u || '').trim()).find((u) => /^https:\/\//i.test(u));
+        if (!imgUrl) return;
         requests.push({
           createImage: {
             objectId: boxId,
@@ -2066,6 +2046,7 @@ export interface GmailHistoryChangeSet {
   changedMessageIds: string[];
   deletedMessageIds: string[];
   expired: boolean;
+  truncated?: boolean;
 }
 
 export interface RawGmailHistoryRecord {
@@ -2162,7 +2143,7 @@ export async function fetchGmailHistoryRemote(
     }
   }
 
-  return parseGmailHistoryResponse(allRecords, latestHistoryId);
+  return { ...parseGmailHistoryResponse(allRecords, latestHistoryId), truncated: Boolean(pageToken) };
 }
 
 export async function fetchGmailSystemLabelCountsRemote(
@@ -3404,6 +3385,42 @@ export async function fetchDriveRevisionsRemote(accessToken: string, fileId: str
     }));
 }
 
+export async function fetchDriveModifiedTimeRemote(
+  accessToken: string,
+  fileId: string,
+): Promise<{ modifiedTime: string; byMe: boolean }> {
+  const res = await googleFetch<{ modifiedTime?: string; lastModifyingUser?: { me?: boolean } }>(
+    accessToken,
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?fields=modifiedTime,lastModifyingUser(me)&supportsAllDrives=true`,
+  );
+  return { modifiedTime: res?.modifiedTime || '', byMe: res?.lastModifyingUser?.me === true };
+}
+
+export async function updateDriveFileContentRemote(
+  accessToken: string,
+  fileId: string,
+  content: Blob,
+): Promise<void> {
+  await googleFetch(
+    accessToken,
+    `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(fileId)}?uploadType=media&supportsAllDrives=true`,
+    { method: 'PATCH', headers: { 'Content-Type': content.type || 'application/octet-stream' }, body: content },
+  );
+}
+
+export async function downloadDriveRevisionBlobRemote(
+  accessToken: string,
+  fileId: string,
+  revisionId: string,
+): Promise<Blob> {
+  const res = await fetch(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}/revisions/${encodeURIComponent(revisionId)}?alt=media`,
+    { headers: { Authorization: `Bearer ${accessToken}` } },
+  );
+  if (!res.ok) throw new Error(`Google API (${res.status}): não foi possível baixar essa versão.`);
+  return res.blob();
+}
+
 export interface DriveStorageQuota {
   limitBytes: number;
   usageBytes: number;
@@ -3707,26 +3724,45 @@ export async function updateGoogleDocRichRemote(
 export async function fetchGoogleSheetGridRemote(
   accessToken: string,
   spreadsheetId: string,
-): Promise<{ sheetName: string; grid: Record<string, string>; tabs?: RemoteSpreadsheetTabData[] }> {
-  const meta = await googleFetch<{ sheets?: Array<{ properties?: { sheetId?: number; title?: string } }> }>(
+): Promise<{ sheetName: string; grid: Record<string, string>; tabs?: RemoteSpreadsheetTabData[]; truncated?: boolean }> {
+  const meta = await googleFetch<{
+    sheets?: Array<{
+      properties?: { sheetId?: number; title?: string; gridProperties?: { rowCount?: number; columnCount?: number } };
+    }>;
+  }>(
     accessToken,
-    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}?fields=sheets.properties(sheetId,title)`,
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}?fields=sheets.properties(sheetId,title,gridProperties)`,
   );
+  let truncated = (meta.sheets || []).length > 12;
   const rawSheets = (meta.sheets || []).slice(0, 12);
   if (rawSheets.length === 0) {
     return { sheetName: 'Sheet1', grid: {}, tabs: [{ sheetId: 0, name: 'Sheet1', grid: {} }] };
   }
   const rangesParam = rawSheets
-    .map((s) => `ranges=${encodeURIComponent(`'${(s.properties?.title || 'Sheet1').replace(/'/g, "''")}'!A1:Z100`)}`)
+    .map((s) => {
+      const rowCount = s.properties?.gridProperties?.rowCount ?? 100;
+      const colCount = s.properties?.gridProperties?.columnCount ?? 26;
+      if (rowCount > SHEET_READ_MAX_ROWS || colCount > SHEET_READ_MAX_COLS) truncated = true;
+      const end = `${columnLetters(Math.min(colCount, SHEET_READ_MAX_COLS))}${Math.min(rowCount, SHEET_READ_MAX_ROWS)}`;
+      const title = (s.properties?.title || 'Sheet1').replace(/'/g, "''");
+      return `ranges=${encodeURIComponent(`'${title}'!A1:${end}`)}`;
+    })
     .join('&');
   const batchRes = await googleFetch<{ valueRanges?: Array<{ values?: unknown[][] }> }>(
     accessToken,
-    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values:batchGet?${rangesParam}`,
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values:batchGet?${rangesParam}&valueRenderOption=FORMULA&dateTimeRenderOption=FORMATTED_STRING`,
   );
   const tabs: RemoteSpreadsheetTabData[] = rawSheets.map((s, idx) => {
     const title = s.properties?.title || `Página${idx + 1}`;
-    const extracted = extractGridFromGoogleSheet(title, batchRes.valueRanges?.[idx]?.values ?? []);
+    const values = batchRes.valueRanges?.[idx]?.values ?? [];
+    const extracted = extractGridFromGoogleSheet(title, values);
     return {
+      extent: {
+        rows: values.length,
+        cols: Math.max(0, ...values.map((r) => r.length)),
+        ...((s.properties?.gridProperties?.rowCount ?? 0) > SHEET_READ_MAX_ROWS ? { clippedRows: true } : {}),
+        ...((s.properties?.gridProperties?.columnCount ?? 0) > SHEET_READ_MAX_COLS ? { clippedCols: true } : {}),
+      },
       sheetId: s.properties?.sheetId ?? idx,
       name: extracted.sheetName,
       grid: extracted.grid,
@@ -3736,7 +3772,99 @@ export async function fetchGoogleSheetGridRemote(
     sheetName: tabs[0].name,
     grid: tabs[0].grid,
     tabs,
+    ...(truncated ? { truncated } : {}),
   };
+}
+
+// Plain numbers go as JSON numbers so the spreadsheet locale cannot reinterpret "1.5".
+function toSheetValues(values: string[][]): Array<Array<string | number>> {
+  return values.map((row) =>
+    row.map((cell) => (/^-?(0|[1-9]\d{0,14})(\.\d+)?$/.test(cell) ? Number(cell) : cell)),
+  );
+}
+
+export interface SheetExtent {
+  rows: number;
+  cols: number;
+  clippedRows?: boolean;
+  clippedCols?: boolean;
+  /** Cell values as read; only cells that differ from them are written back. */
+  grid?: Record<string, string>;
+}
+
+const SHEET_READ_MAX_ROWS = 2000;
+const SHEET_READ_MAX_COLS = 52;
+
+function columnLetters(n: number): string {
+  let out = '';
+  for (let i = n; i > 0; i = Math.floor((i - 1) / 26)) out = String.fromCharCode(65 + ((i - 1) % 26)) + out;
+  return out;
+}
+
+/** Whether writing these cells would reach past what was read of a clipped tab. */
+export function exceedsReadWindow(cells: Record<string, { raw?: string } | string>, extent?: SheetExtent): boolean {
+  if (!extent?.clippedRows && !extent?.clippedCols) return false;
+  const lastColumn = columnLetters(SHEET_READ_MAX_COLS);
+  return Object.entries(cells || {}).some(([id, cell]) => {
+    const match = /^([A-Z]+)(\d+)$/i.exec(id.trim());
+    if (!match || (typeof cell === 'string' ? cell : (cell?.raw ?? '')) === '') return false;
+    const col = match[1].toUpperCase();
+    return (
+      (Boolean(extent.clippedRows) && Number(match[2]) > SHEET_READ_MAX_ROWS) ||
+      (Boolean(extent.clippedCols) &&
+        (col.length > lastColumn.length || (col.length === lastColumn.length && col > lastColumn)))
+    );
+  });
+}
+
+function changedCellRanges(sheetName: string, values: string[][], grid: Record<string, string>) {
+  const name = `'${sheetName.replace(/'/g, "''")}'`;
+  const next: Record<string, string> = {};
+  values.forEach((row, r) =>
+    row.forEach((cell, c) => {
+      if (cell !== '') next[`${columnLetters(c + 1)}${r + 1}`] = cell;
+    }),
+  );
+  const changed = Array.from(new Set([...Object.keys(next), ...Object.keys(grid)])).filter(
+    (id) => (next[id] ?? '') !== (grid[id] ?? ''),
+  );
+  return changed.map((id) => ({ range: `${name}!${id}`, values: toSheetValues([[next[id] ?? '']]) }));
+}
+
+async function writeSheetRanges(
+  accessToken: string,
+  spreadsheetId: string,
+  data: Array<{ range: string; values: Array<Array<string | number>> }>,
+): Promise<void> {
+  if (data.length === 0) return;
+  await googleFetch(
+    accessToken,
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values:batchUpdate`,
+    { method: 'POST', body: JSON.stringify({ valueInputOption: 'USER_ENTERED', data }) },
+  );
+}
+
+/** Cells that held data when the tab was read and that the new matrix no longer covers. */
+function leftoverSheetRanges(sheetName: string, values: string[][], loaded?: SheetExtent): string[] {
+  if (!loaded || loaded.rows < 1 || loaded.cols < 1) return [];
+  const rows = values.length;
+  const cols = Math.max(0, ...values.map((r) => r.length));
+  const name = `'${sheetName.replace(/'/g, "''")}'`;
+  const ranges: string[] = [];
+  if (loaded.rows > rows) ranges.push(`${name}!A${rows + 1}:${columnLetters(loaded.cols)}${loaded.rows}`);
+  if (loaded.cols > cols && rows > 0) {
+    ranges.push(`${name}!${columnLetters(cols + 1)}1:${columnLetters(loaded.cols)}${Math.min(rows, loaded.rows)}`);
+  }
+  return ranges;
+}
+
+async function clearSheetRanges(accessToken: string, spreadsheetId: string, ranges: string[]): Promise<void> {
+  if (ranges.length === 0) return;
+  await googleFetch(
+    accessToken,
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values:batchClear`,
+    { method: 'POST', body: JSON.stringify({ ranges }) },
+  );
 }
 
 export async function updateGoogleSheetValuesRemote(
@@ -3744,19 +3872,27 @@ export async function updateGoogleSheetValuesRemote(
   spreadsheetId: string,
   sheetName: string,
   values: string[][],
+  loaded?: SheetExtent,
 ): Promise<void> {
+  if (loaded?.grid) {
+    await writeSheetRanges(accessToken, spreadsheetId, changedCellRanges(sheetName, values, loaded.grid));
+    return;
+  }
   const range = encodeURIComponent(`'${sheetName.replace(/'/g, "''")}'!A1`);
   await googleFetch(
     accessToken,
     `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${range}?valueInputOption=USER_ENTERED`,
-    { method: 'PUT', body: JSON.stringify({ values }) },
+    { method: 'PUT', body: JSON.stringify({ values: toSheetValues(values) }) },
   );
+  // Only after the new values are saved, so a failure never leaves the sheet empty.
+  await clearSheetRanges(accessToken, spreadsheetId, leftoverSheetRanges(sheetName, values, loaded));
 }
 
 export async function updateGoogleSpreadsheetMultiTabRemote(
   accessToken: string,
   spreadsheetId: string,
   tabs: SheetTabSyncPayload[],
+  loaded: Record<string, SheetExtent> = {},
 ): Promise<void> {
   if (tabs.length === 0) return;
   const meta = await googleFetch<{ sheets?: Array<{ properties?: { sheetId?: number; title?: string } }> }>(
@@ -3793,18 +3929,23 @@ export async function updateGoogleSpreadsheetMultiTabRemote(
     }
   }
 
-  // Batch update values across all tabs
-  const data = tabs.map((tab) => ({
-    range: `'${tab.name.replace(/'/g, "''")}'!A1`,
-    values: extractMatrixFromSheetCells(tab.cells),
-  }));
-  await googleFetch(
+  // Batch update values across all tabs: only changed cells where the read values are known
+  const data = tabs.flatMap((tab) => {
+    const matrix = extractMatrixFromSheetCells(tab.cells);
+    const grid = loaded[tab.name]?.grid;
+    return grid
+      ? changedCellRanges(tab.name, matrix, grid)
+      : [{ range: `'${tab.name.replace(/'/g, "''")}'!A1`, values: toSheetValues(matrix) }];
+  });
+  await writeSheetRanges(accessToken, spreadsheetId, data);
+  await clearSheetRanges(
     accessToken,
-    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values:batchUpdate`,
-    {
-      method: 'POST',
-      body: JSON.stringify({ valueInputOption: 'USER_ENTERED', data }),
-    },
+    spreadsheetId,
+    tabs.flatMap((tab) =>
+      loaded[tab.name]?.grid
+        ? []
+        : leftoverSheetRanges(tab.name, extractMatrixFromSheetCells(tab.cells), loaded[tab.name]),
+    ),
   );
 
   // Batch apply cell formatting (bold, italic, bg, text color, alignment) for up to 150 styled cells
@@ -3908,18 +4049,35 @@ export async function updateGoogleSlidesRemote(
 
 // --- GOOGLE CALENDAR REST API ---
 export async function fetchCalendarListRemote(accessToken: string): Promise<CalendarListEntry[]> {
-  const res = await googleFetch<{
-    items?: Array<{
-      id: string;
-      summary?: string;
-      summaryOverride?: string;
-      backgroundColor?: string;
-      selected?: boolean;
-      primary?: boolean;
-      accessRole?: string;
-    }>;
-  }>(accessToken, 'https://www.googleapis.com/calendar/v3/users/me/calendarList?maxResults=25');
-  return (res.items || []).map((c) => ({
+  type ListItem = {
+    id: string;
+    summary?: string;
+    summaryOverride?: string;
+    backgroundColor?: string;
+    selected?: boolean;
+    primary?: boolean;
+    accessRole?: string;
+  };
+  const items: ListItem[] = [];
+  let page = '';
+  for (let n = 0; n < 8; n += 1) {
+    const res = await googleFetch<{
+      items?: Array<{
+        id: string;
+        summary?: string;
+        summaryOverride?: string;
+        backgroundColor?: string;
+        selected?: boolean;
+        primary?: boolean;
+        accessRole?: string;
+      }>;
+      nextPageToken?: string;
+    }>(accessToken, `https://www.googleapis.com/calendar/v3/users/me/calendarList?maxResults=250${page}`);
+    items.push(...(res.items || []));
+    if (!res.nextPageToken) break;
+    page = `&pageToken=${encodeURIComponent(res.nextPageToken)}`;
+  }
+  return items.map((c) => ({
     id: c.primary ? 'primary' : c.id,
     name: c.summaryOverride || c.summary || 'Agenda',
     color: c.backgroundColor || '#039BE5',
@@ -3936,17 +4094,17 @@ export async function fetchCalendarListRemote(accessToken: string): Promise<Cale
 export async function fetchCalendarEventsRemote(
   accessToken: string,
   calendars?: CalendarListEntry[],
-  options?: { timeMin?: string; timeMax?: string; maxPages?: number },
+  options?: { timeMin?: string; timeMax?: string; maxPages?: number; onCalendarError?: (calendarId: string) => void },
 ): Promise<CalendarEvent[]> {
   const defaultMin = new Date(Date.now() - 30 * 86400000).toISOString();
   const defaultMax = new Date(Date.now() + 90 * 86400000).toISOString();
   const timeMin = options?.timeMin || defaultMin;
   const timeMax = options?.timeMax || defaultMax;
-  const maxPages = Math.max(1, Math.min(options?.maxPages ?? 2, 4));
+  const maxPages = Math.max(1, Math.min(options?.maxPages ?? 10, 40));
 
   const targetCalendars =
     calendars && calendars.length > 0
-      ? calendars.filter((c) => c.checked).slice(0, 8)
+      ? calendars.filter((c) => c.checked)
       : [{ id: 'primary', name: 'Agenda principal', color: '#039BE5', checked: true, accessRole: 'owner' as const }];
 
   const groups = await mapWithConcurrency(targetCalendars, GOOGLE_BATCH_CONCURRENCY, async (cal) => {
@@ -3957,7 +4115,7 @@ export async function fetchCalendarEventsRemote(
       const params = new URLSearchParams({
         singleEvents: 'true',
         orderBy: 'startTime',
-        maxResults: '100',
+        maxResults: '250',
         timeMin,
         timeMax,
       });
@@ -3966,13 +4124,18 @@ export async function fetchCalendarEventsRemote(
       const data = await googleFetch<{ items?: RawGoogleCalendarEvent[]; nextPageToken?: string }>(
         accessToken,
         `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(cal.id)}/events?${params.toString()}`,
-      ).catch(() => ({ items: [] as RawGoogleCalendarEvent[], nextPageToken: undefined }));
+      ).catch(() => {
+        options?.onCalendarError?.(cal.id);
+        return { items: [] as RawGoogleCalendarEvent[], nextPageToken: undefined };
+      });
 
       const activeItems = (data.items || []).filter((ev) => ev.status !== 'cancelled');
       collected.push(...activeItems.map((ev) => parseCalendarEventFromGoogle(ev, cal.id, cal.color)));
 
       if (!data.nextPageToken) break;
       pageToken = data.nextPageToken;
+      // A cut-off calendar counts as failed so cached events beyond the cut survive.
+      if (page === maxPages - 1) options?.onCalendarError?.(cal.id);
     }
 
     return collected;
@@ -4136,7 +4299,9 @@ export function buildCalendarCreateRequest(
   const query = queryParams.toString() ? `?${queryParams.toString()}` : '';
   const url = `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(safeCalId)}/events${query}`;
 
-  const timeRange = buildCalendarEventTimeRangePayload(event.start, event.end, event.isAllDay, event.timeZone);
+  // Google refuses a repeating event without a time zone.
+  const timeZone = event.timeZone || (metadata.recurrence ? Intl.DateTimeFormat().resolvedOptions().timeZone : undefined);
+  const timeRange = buildCalendarEventTimeRangePayload(event.start, event.end, event.isAllDay, timeZone);
 
   const body: Record<string, unknown> = {
     summary: event.title,
@@ -4195,6 +4360,32 @@ export function buildCalendarUpdateRequest(
   return { url, body };
 }
 
+export async function fetchCalendarInstancesRemote(
+  accessToken: string,
+  calendarId: string,
+  eventId: string,
+  timeMin: string,
+  timeMax: string,
+  color?: string,
+): Promise<CalendarEvent[]> {
+  const items: RawGoogleCalendarEvent[] = [];
+  let pageToken: string | undefined;
+  for (let page = 0; page < 10; page += 1) {
+    const params = new URLSearchParams({ maxResults: '250', timeMin, timeMax });
+    if (pageToken) params.set('pageToken', pageToken);
+    const data = await googleFetch<{ items?: RawGoogleCalendarEvent[]; nextPageToken?: string }>(
+      accessToken,
+      `${calendarEventUrl(calendarId, eventId)}/instances?${params.toString()}`,
+    );
+    items.push(...(data.items || []));
+    pageToken = data.nextPageToken;
+    if (!pageToken) break;
+  }
+  return items
+    .filter((ev) => ev.status !== 'cancelled')
+    .map((ev) => parseCalendarEventFromGoogle(ev, calendarId, color));
+}
+
 export async function createCalendarEventRemote(
   accessToken: string,
   event: Omit<CalendarEvent, 'id'>,
@@ -4208,8 +4399,85 @@ export async function createCalendarEventRemote(
   return parseCalendarEventFromGoogle(created, calendarId, event.color);
 }
 
-export async function updateCalendarEventRemote(accessToken: string, event: CalendarEvent): Promise<void> {
-  const { url, body } = buildCalendarUpdateRequest(event);
+const calendarEventUrl = (calendarId: string, eventId: string) =>
+  `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId || 'primary')}/events/${encodeURIComponent(eventId)}`;
+
+export async function fetchCalendarEventRemote(
+  accessToken: string,
+  calendarId: string,
+  eventId: string,
+): Promise<RawGoogleCalendarEvent> {
+  return googleFetch<RawGoogleCalendarEvent>(accessToken, calendarEventUrl(calendarId, eventId));
+}
+
+/** PATCH replaces the whole guest list: keep what Google holds for each guest that stays. */
+function preserveAttendees(existing: RawGoogleCalendarEvent, body: Record<string, unknown>): void {
+  const wanted = body.attendees as Array<{ email: string }> | undefined;
+  if (!wanted) return;
+  const current = existing.attendees || [];
+  const byEmail = new Map(current.map((a) => [a.email?.toLowerCase(), a]));
+  const same = wanted.length === current.length && wanted.every((a) => byEmail.has(a.email.toLowerCase()));
+  if (same) {
+    delete body.attendees;
+  } else if (existing.attendeesOmitted) {
+    throw new Error('A lista de convidados está oculta aqui. Edite os convidados no Google Agenda.');
+  } else {
+    body.attendees = wanted.map((a) => byEmail.get(a.email.toLowerCase()) || { email: a.email });
+  }
+}
+
+const PATCH_KEYS: Record<string, string[]> = {
+  title: ['summary'],
+  description: ['description'],
+  location: ['location'],
+  start: ['start', 'end'],
+  end: ['start', 'end'],
+  isAllDay: ['start', 'end'],
+  timeZone: ['start', 'end'],
+  busyStatus: ['transparency'],
+  visibility: ['visibility'],
+  color: ['colorId'],
+  colorId: ['colorId'],
+  notificationMinutes: ['reminders'],
+  guestPermissions: ['guestsCanModify', 'guestsCanInviteOthers', 'guestsCanSeeOtherGuests'],
+  recurrence: ['recurrence', 'start', 'end'],
+  recurrenceRule: ['recurrence', 'start', 'end'],
+  recurrenceUntil: ['recurrence', 'start', 'end'],
+  attachments: ['attachments'],
+  guests: ['attendees'],
+  entryType: ['eventType', 'focusTimeProperties', 'outOfOfficeProperties'],
+  autoDeclineMeetings: ['focusTimeProperties', 'outOfOfficeProperties'],
+  mirroredFromEventId: ['extendedProperties'],
+};
+
+export async function updateCalendarEventRemote(
+  accessToken: string,
+  event: CalendarEvent,
+  changed?: Set<string>,
+): Promise<void> {
+  const request = buildCalendarUpdateRequest(event);
+  const { url } = request;
+  let { body } = request;
+  if (changed) {
+    const wanted = new Set(Array.from(changed).flatMap((field) => PATCH_KEYS[field] || []));
+    body = Object.fromEntries(Object.entries(body).filter(([key]) => wanted.has(key)));
+    if (changed.has('visibility') && event.visibility === 'default') body.visibility = 'default';
+    if (Object.keys(body).length === 0) return;
+  }
+  const reminders = body.reminders as { useDefault: boolean; overrides?: Array<{ method: string; minutes: number }> } | undefined;
+  if (body.attendees || reminders?.overrides) {
+    const existing = await fetchCalendarEventRemote(accessToken, event.calendarId, event.id);
+    preserveAttendees(existing, body);
+    const kept = existing.reminders?.overrides as Array<{ method?: string; minutes?: number }> | undefined;
+    if (reminders?.overrides && kept?.length) {
+      // Only the reminder the screen shows (the first) changes.
+      body.reminders = {
+        useDefault: false,
+        overrides: [{ method: kept[0].method || 'popup', minutes: reminders.overrides[0].minutes }, ...kept.slice(1)],
+      };
+    }
+    if (Object.keys(body).length === 0) return;
+  }
   await googleFetch(accessToken, url, {
     method: 'PATCH',
     body: JSON.stringify(body),
@@ -4230,18 +4498,40 @@ export async function rsvpCalendarEventRemote(
   );
   const currentAttendees = existing.attendees || [];
   const lower = userEmail.toLowerCase();
-  const hasSelf = currentAttendees.some((a) => a.email?.toLowerCase() === lower);
-  const updatedAttendees = hasSelf
-    ? currentAttendees.map((a) => (a.email?.toLowerCase() === lower ? { ...a, responseStatus: status } : a))
-    : [...currentAttendees, { email: userEmail, responseStatus: status }];
+  const mine =
+    currentAttendees.find((a) => a.email?.toLowerCase() === lower) ||
+    currentAttendees.find((a) => (a as { self?: boolean }).self);
+  if (!mine) throw new Error(`${userEmail} não está na lista de convidados deste evento.`);
+  const updated = { ...mine, responseStatus: status };
+  // With a hidden guest list only the own response may be sent.
+  const body = existing.attendeesOmitted
+    ? { attendeesOmitted: true, attendees: [updated] }
+    : { attendees: currentAttendees.map((a) => (a === mine ? updated : a)) };
+  await googleFetch(accessToken, calendarEventUrl(targetCal, eventId), {
+    method: 'PATCH',
+    body: JSON.stringify(body),
+  });
+}
+
+export async function moveCalendarEventRemote(
+  accessToken: string,
+  calendarId: string,
+  eventId: string,
+  destination: string,
+  sendUpdates: 'all' | 'none',
+): Promise<void> {
   await googleFetch(
     accessToken,
-    `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(targetCal)}/events/${encodeURIComponent(eventId)}`,
-    {
-      method: 'PATCH',
-      body: JSON.stringify({ attendees: updatedAttendees }),
-    },
+    `${calendarEventUrl(calendarId, eventId)}/move?destination=${encodeURIComponent(destination)}&sendUpdates=${sendUpdates}`,
+    { method: 'POST' },
   );
+}
+
+export async function createCalendarRemote(accessToken: string, name: string): Promise<{ id: string; summary?: string }> {
+  return googleFetch<{ id: string; summary?: string }>(accessToken, 'https://www.googleapis.com/calendar/v3/calendars', {
+    method: 'POST',
+    body: JSON.stringify({ summary: name }),
+  });
 }
 
 export interface FreeBusyResult {
@@ -4270,10 +4560,13 @@ export async function deleteCalendarEventRemote(
   accessToken: string,
   eventId: string,
   calendarId = 'primary',
+  sendUpdates?: 'all' | 'none',
 ): Promise<void> {
   await googleFetch(
     accessToken,
-    `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(eventId)}`,
+    `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(eventId)}${
+      sendUpdates ? `?sendUpdates=${sendUpdates}` : ''
+    }`,
     { method: 'DELETE' },
   );
 }
@@ -4295,7 +4588,7 @@ export async function quickAddCalendarEventRemote(
 // --- GOOGLE TASKS REST API ---
 export async function fetchTasksAndListsRemote(
   accessToken: string,
-): Promise<{ lists: TaskList[]; tasks: TaskItem[] }> {
+): Promise<{ lists: TaskList[]; tasks: TaskItem[]; failedListIds?: string[] }> {
   const listRes = await googleFetch<{ items?: Array<{ id: string; title?: string }> }>(
     accessToken,
     'https://tasks.googleapis.com/tasks/v1/users/@me/lists',
@@ -4303,6 +4596,7 @@ export async function fetchTasksAndListsRemote(
   const lists: TaskList[] = (listRes.items || []).map((l) => ({ id: l.id, title: l.title || 'Minhas tarefas' }));
   if (!lists.length) return { lists: [], tasks: [] };
 
+  const failedListIds: string[] = lists.slice(8).map((l) => l.id);
   const taskGroups = await mapWithConcurrency(
     lists.slice(0, 8),
     GOOGLE_BATCH_CONCURRENCY,
@@ -4310,11 +4604,14 @@ export async function fetchTasksAndListsRemote(
       const res = await googleFetch<{ items?: RawGoogleTask[] }>(
         accessToken,
         `https://tasks.googleapis.com/tasks/v1/lists/${encodeURIComponent(list.id)}/tasks?showCompleted=true&showHidden=true&maxResults=100`,
-      ).catch(() => ({ items: [] }));
+      ).catch(() => {
+        failedListIds.push(list.id);
+        return { items: [] as RawGoogleTask[] };
+      });
       return (res.items || []).map((t) => parseGoogleTaskToItem(t, list.id));
     },
   );
-  return { lists, tasks: taskGroups.flat() };
+  return { lists, tasks: taskGroups.flat(), failedListIds };
 }
 
 export async function createTaskListRemote(accessToken: string, title: string): Promise<TaskList> {
@@ -4342,6 +4639,11 @@ export async function deleteTaskListRemote(accessToken: string, listId: string):
   );
 }
 
+function toTaskDueIso(date: string): string {
+  const day = /^\d{4}-\d{2}-\d{2}/.exec(date)?.[0] ?? new Date(date).toISOString().slice(0, 10);
+  return `${day}T12:00:00.000Z`;
+}
+
 export async function createTaskRemote(
   accessToken: string,
   listId: string,
@@ -4356,7 +4658,7 @@ export async function createTaskRemote(
       body: JSON.stringify({
         title: task.title,
         notes: task.details || '',
-        due: task.date ? new Date(`${task.date}T12:00:00Z`).toISOString() : undefined,
+        due: task.date ? toTaskDueIso(task.date) : undefined,
       }),
     },
   );
@@ -4378,7 +4680,7 @@ export async function updateTaskRemote(
         ...(patch.title !== undefined ? { title: patch.title } : {}),
         ...(patch.details !== undefined ? { notes: patch.details } : {}),
         ...(patch.completed !== undefined ? { status: patch.completed ? 'completed' : 'needsAction' } : {}),
-        ...(patch.date !== undefined ? { due: patch.date ? new Date(`${patch.date}T12:00:00Z`).toISOString() : null } : {}),
+        ...(patch.date !== undefined ? { due: patch.date ? toTaskDueIso(patch.date) : null } : {}),
       }),
     },
   );
@@ -4521,21 +4823,21 @@ export const GOOGLE_CHAT_CONSOLE_CONFIG_URL =
   'https://console.cloud.google.com/apis/api/chat.googleapis.com/hangouts-chat?project=gen-lang-client-0911184903';
 
 export class GoogleChatSetupError extends Error {
-  readonly status = 404;
+  readonly status: number;
   readonly setupUrl = GOOGLE_CHAT_CONSOLE_CONFIG_URL;
   constructor(
     message = 'Google Chat app not found. To create a Chat app, you must turn on the Chat API and configure the app in the Google Cloud console.',
+    status = 404,
   ) {
     super(message);
+    this.status = status;
     this.name = 'GoogleChatSetupError';
   }
 }
 
 export class GoogleChatUnsupportedAccountError extends Error {
   readonly status = 403;
-  constructor(
-    message = 'A API do Google Chat requer uma conta corporativa do Google Workspace (contas @gmail.com pessoais não são suportadas).',
-  ) {
+  constructor(message = 'O Google Chat não está disponível para esta conta.') {
     super(message);
     this.name = 'GoogleChatUnsupportedAccountError';
   }
@@ -4544,60 +4846,99 @@ export class GoogleChatUnsupportedAccountError extends Error {
 export class GoogleChatPermissionError extends Error {
   readonly status = 403;
   readonly setupUrl = GOOGLE_CHAT_CONSOLE_CONFIG_URL;
-  constructor(
-    message = 'Permissão do Google Chat não concedida para esta conta corporativa. Reconecte a conta autorizando o acesso ao Chat ou habilite o app do Chat no domínio Workspace.',
-  ) {
+  constructor(message = 'Autorize novamente esta conta para usar o Google Chat.') {
     super(message);
     this.name = 'GoogleChatPermissionError';
   }
 }
 
-async function googleChatFetch<T>(
+export class GoogleChatApiError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'GoogleChatApiError';
+  }
+}
+
+const SCOPE_ERROR = /insufficient authentication scopes|ACCESS_TOKEN_SCOPE_INSUFFICIENT|insufficient.{0,20}scope/i;
+
+/** A Google error caused by a scope the account has not granted yet. */
+export function isMissingScopeError(err: unknown): boolean {
+  return err instanceof GoogleChatPermissionError || (err instanceof Error && SCOPE_ERROR.test(err.message));
+}
+
+function googleChatError(status: number, errText: string): Error {
+  let message = errText;
+  try {
+    message = (JSON.parse(errText) as { error?: { message?: string } }).error?.message || errText;
+  } catch {
+    // not JSON
+  }
+  message = message.slice(0, 300);
+  if (/chat app not found|SERVICE_DISABLED|has not been used in project|it is disabled/i.test(errText)) {
+    return new GoogleChatSetupError(message, status);
+  }
+  if (SCOPE_ERROR.test(errText)) return new GoogleChatPermissionError(message);
+  if (
+    (status === 403 || status === 400) &&
+    /consumer|gmail\.com|requires a google workspace|only available to google workspace/i.test(errText)
+  ) {
+    return new GoogleChatUnsupportedAccountError(message);
+  }
+  if (status === 403) return new GoogleChatPermissionError(message);
+  return new GoogleChatApiError(status, `Google Chat (${status}): ${message}`);
+}
+
+const CHAT_MAX_ATTEMPTS = 3;
+
+async function googleChatRequest(
   accessToken: string,
   url: string,
   init: RequestInit = {},
-): Promise<T> {
-  const res = await fetchWithTimeout(
-    url,
-    {
-      ...init,
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        ...(init.body ? { 'Content-Type': 'application/json' } : {}),
-        ...(init.headers || {}),
+  timeoutMs = GOOGLE_API_TIMEOUT_MS,
+): Promise<Response> {
+  const isRead = !init.method || init.method === 'GET';
+  for (let attempt = 1; ; attempt += 1) {
+    const res = await fetchWithTimeout(
+      url,
+      {
+        ...init,
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          ...(typeof init.body === 'string' ? { 'Content-Type': 'application/json' } : {}),
+          ...(init.headers || {}),
+        },
       },
-    },
-    GOOGLE_API_TIMEOUT_MS,
-  );
-  if (res.status === 401) {
+      timeoutMs,
+    );
+    if (res.ok) return res;
+    // A 429 was not processed, so even writes may repeat; a 503 write may have gone through.
+    if ((res.status === 429 || (res.status === 503 && isRead)) && attempt < CHAT_MAX_ATTEMPTS) {
+      const wait = parseRetryAfterSeconds(res.headers.get('retry-after'));
+      await new Promise((resolve) => setTimeout(resolve, Math.min(8_000, wait ? wait * 1000 : 500 * 2 ** attempt)));
+      continue;
+    }
     const errText = await res.text().catch(() => '');
-    if (/scope|permission|insufficient|chat app|not authorized/i.test(errText)) {
-      throw new GoogleChatPermissionError();
+    if (res.status === 401) {
+      if (/scope|permission|insufficient|chat app|not authorized/i.test(errText)) {
+        throw new GoogleChatPermissionError();
+      }
+      unauthorizedListener?.(accessToken);
+      throw new GoogleApiAuthError();
     }
-    unauthorizedListener?.(accessToken);
-    throw new GoogleApiAuthError();
+    if (res.status === 429) {
+      throw new GoogleApiQuotaError(res.status, parseRetryAfterSeconds(res.headers.get('retry-after')));
+    }
+    throw googleChatError(res.status, errText);
   }
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    if (res.status === 404 || /Chat app not found/i.test(errText)) {
-      throw new GoogleChatSetupError(
-        errText.includes('Google Chat app not found')
-          ? 'Google Chat app not found. To create a Chat app, you must turn on the Chat API and configure the app in the Google Cloud console.'
-          : undefined,
-      );
-    }
-    if (
-      res.status === 403 &&
-      /consumer|gmail\.com|not supported for consumer|requires a google workspace account/i.test(errText)
-    ) {
-      throw new GoogleChatUnsupportedAccountError();
-    }
-    if (res.status === 403) {
-      throw new GoogleChatPermissionError();
-    }
-    throw new Error(`Google Chat API (${res.status}): ${errText.slice(0, 220)}`);
-  }
-  return (await res.json()) as T;
+}
+
+async function googleChatFetch<T>(accessToken: string, url: string, init: RequestInit = {}): Promise<T> {
+  const res = await googleChatRequest(accessToken, url, init);
+  const text = await res.text();
+  return (text ? JSON.parse(text) : {}) as T;
 }
 
 export interface RemoteChatSpace {
@@ -4618,6 +4959,8 @@ export interface RemoteChatMessage {
   text?: string;
   formattedText?: string;
   createTime?: string;
+  lastUpdateTime?: string;
+  deleteTime?: string;
   thread?: {
     name?: string;
   };
@@ -4632,6 +4975,7 @@ export interface RemoteChatMessage {
     thumbnailUri?: string;
     downloadUri?: string;
     driveDataRef?: { driveFileId?: string };
+    attachmentDataRef?: { resourceName?: string };
   }>;
   sender?: {
     name?: string;
@@ -4650,98 +4994,235 @@ export interface RemoteChatMember {
   };
 }
 
+const CHAT_SPACE_CAP = 1000;
+
 export async function fetchChatSpacesRemote(
   accessToken: string,
-  pageSize = 40,
-): Promise<RemoteChatSpace[]> {
-  const res = await googleChatFetch<{ spaces?: RemoteChatSpace[] }>(
-    accessToken,
-    `https://chat.googleapis.com/v1/spaces?pageSize=${Math.min(100, Math.max(1, pageSize))}`,
-  );
-  return res.spaces || [];
+): Promise<{ spaces: RemoteChatSpace[]; truncated: boolean }> {
+  const spaces: RemoteChatSpace[] = [];
+  let pageToken: string | undefined;
+  do {
+    const params = new URLSearchParams({ pageSize: '1000' });
+    if (pageToken) params.set('pageToken', pageToken);
+    const res = await googleChatFetch<{ spaces?: RemoteChatSpace[]; nextPageToken?: string }>(
+      accessToken,
+      `https://chat.googleapis.com/v1/spaces?${params.toString()}`,
+    );
+    spaces.push(...(res.spaces || []));
+    pageToken = res.nextPageToken;
+  } while (pageToken && spaces.length < CHAT_SPACE_CAP);
+  return { spaces: spaces.slice(0, CHAT_SPACE_CAP), truncated: Boolean(pageToken) || spaces.length > CHAT_SPACE_CAP };
 }
 
+/** Messages come back oldest first, whatever order was asked for. */
 export async function fetchChatSpaceMessagesPageRemote(
   accessToken: string,
   spaceName: string,
   pageSize = 30,
   pageToken?: string,
+  options?: { createdAfter?: string; showDeleted?: boolean },
 ): Promise<{ messages: RemoteChatMessage[]; nextPageToken?: string }> {
   const cleanSpace = spaceName.replace(/^\/+/, '');
+  const ascending = Boolean(options?.createdAfter);
   const params = new URLSearchParams({
     pageSize: String(Math.min(100, Math.max(1, pageSize))),
-    orderBy: 'createTime desc',
+    orderBy: ascending ? 'createTime asc' : 'createTime desc',
   });
+  if (options?.createdAfter) params.set('filter', `createTime > "${options.createdAfter}"`);
+  if (options?.showDeleted) params.set('showDeleted', 'true');
   if (pageToken) params.set('pageToken', pageToken);
   const res = await googleChatFetch<{ messages?: RemoteChatMessage[]; nextPageToken?: string }>(
     accessToken,
     `https://chat.googleapis.com/v1/${cleanSpace}/messages?${params.toString()}`,
   );
-  return {
-    messages: (res.messages || []).reverse(),
-    nextPageToken: res.nextPageToken,
-  };
+  const messages = res.messages || [];
+  return { messages: ascending ? messages : messages.reverse(), nextPageToken: res.nextPageToken };
 }
 
-export async function fetchChatSpaceMessagesRemote(
-  accessToken: string,
-  spaceName: string,
-  pageSize = 30,
-): Promise<RemoteChatMessage[]> {
-  const page = await fetchChatSpaceMessagesPageRemote(accessToken, spaceName, pageSize);
-  return page.messages;
-}
-
-export async function fetchChatMembersRemote(
-  accessToken: string,
-  spaceName: string,
-  pageSize = 20,
-): Promise<RemoteChatMember[]> {
+/** The e-mail works as an alias of the member id. */
+export async function fetchChatMemberRemote(accessToken: string, spaceName: string, email: string): Promise<RemoteChatMember> {
   const cleanSpace = spaceName.replace(/^\/+/, '');
-  const res = await googleChatFetch<{ memberships?: RemoteChatMember[] }>(
+  return googleChatFetch<RemoteChatMember>(
     accessToken,
-    `https://chat.googleapis.com/v1/${cleanSpace}/members?pageSize=${Math.min(100, Math.max(1, pageSize))}`,
+    `https://chat.googleapis.com/v1/${cleanSpace}/members/${encodeURIComponent(email)}`,
   );
-  return res.memberships || [];
+}
+
+export async function fetchChatMembersRemote(accessToken: string, spaceName: string): Promise<RemoteChatMember[]> {
+  const cleanSpace = spaceName.replace(/^\/+/, '');
+  const members: RemoteChatMember[] = [];
+  let pageToken: string | undefined;
+  for (let page = 0; page < 5; page += 1) {
+    const params = new URLSearchParams({ pageSize: '100' });
+    if (pageToken) params.set('pageToken', pageToken);
+    const res = await googleChatFetch<{ memberships?: RemoteChatMember[]; nextPageToken?: string }>(
+      accessToken,
+      `https://chat.googleapis.com/v1/${cleanSpace}/members?${params.toString()}`,
+    );
+    members.push(...(res.memberships || []));
+    pageToken = res.nextPageToken;
+    if (!pageToken) break;
+  }
+  return members;
 }
 
 export async function sendChatMessageRemote(
   accessToken: string,
   spaceName: string,
   text: string,
-  options?: { threadName?: string },
+  options?: { threadName?: string; attachment?: ChatUploadedAttachment; requestId?: string },
 ): Promise<RemoteChatMessage> {
   const cleanSpace = spaceName.replace(/^\/+/, '');
   const hasThread = Boolean(options?.threadName?.trim());
-  const url = hasThread
-    ? `https://chat.googleapis.com/v1/${cleanSpace}/messages?messageReplyOption=REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD`
-    : `https://chat.googleapis.com/v1/${cleanSpace}/messages`;
-  const payload: Record<string, unknown> = { text: text.trim() };
-  if (hasThread) {
-    payload.thread = { name: options!.threadName!.trim() };
-  }
-  return googleChatFetch<RemoteChatMessage>(
-    accessToken,
-    url,
-    {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    },
-  );
+  const query = new URLSearchParams();
+  if (hasThread) query.set('messageReplyOption', 'REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD');
+  // Repeating a requestId returns the message already created instead of posting it twice.
+  if (options?.requestId) query.set('requestId', options.requestId);
+  const url = `https://chat.googleapis.com/v1/${cleanSpace}/messages${query.size ? `?${query}` : ''}`;
+  const payload: Record<string, unknown> = {};
+  if (text.trim()) payload.text = text.trim();
+  if (options?.attachment) payload.attachment = [options.attachment];
+  if (hasThread) payload.thread = { name: options!.threadName!.trim() };
+  return googleChatFetch<RemoteChatMessage>(accessToken, url, { method: 'POST', body: JSON.stringify(payload) });
 }
+
+export const CHAT_ATTACHMENT_MAX_BYTES = 200 * 1024 * 1024;
+const MEDIA_TIMEOUT_MS = 10 * 60_000;
+
+export interface ChatUploadedAttachment {
+  attachmentDataRef: { resourceName?: string; attachmentUploadToken?: string };
+}
+
+export async function uploadChatAttachmentRemote(
+  accessToken: string,
+  spaceName: string,
+  file: File,
+): Promise<ChatUploadedAttachment> {
+  const cleanSpace = spaceName.replace(/^\/+/, '');
+  const boundary = `gos_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`;
+  const body = new Blob([
+    `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify({ filename: file.name })}\r\n`,
+    `--${boundary}\r\nContent-Type: ${file.type || 'application/octet-stream'}\r\n\r\n`,
+    file,
+    `\r\n--${boundary}--`,
+  ]);
+  const res = await googleChatRequest(
+    accessToken,
+    `https://chat.googleapis.com/upload/v1/${cleanSpace}/attachments:upload?uploadType=multipart`,
+    { method: 'POST', headers: { 'Content-Type': `multipart/related; boundary=${boundary}` }, body },
+    MEDIA_TIMEOUT_MS,
+  );
+  const data = (await res.json()) as ChatUploadedAttachment;
+  return { attachmentDataRef: data.attachmentDataRef };
+}
+
+export async function downloadChatMediaRemote(accessToken: string, resourceName: string): Promise<Blob> {
+  const res = await googleChatRequest(
+    accessToken,
+    `https://chat.googleapis.com/v1/media/${encodeURI(resourceName)}?alt=media`,
+    {},
+    MEDIA_TIMEOUT_MS,
+  );
+  return res.blob();
+}
+
+/** Google-native files have no bytes of their own and come out as PDF. */
+export async function downloadChatDriveFileRemote(accessToken: string, fileId: string): Promise<Blob> {
+  const base = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}`;
+  const headers = { Authorization: `Bearer ${accessToken}` };
+  let res = await fetchWithTimeout(`${base}?alt=media&supportsAllDrives=true`, { headers }, MEDIA_TIMEOUT_MS);
+  if (res.status === 403) {
+    res = await fetchWithTimeout(`${base}/export?mimeType=application%2Fpdf`, { headers }, MEDIA_TIMEOUT_MS);
+  }
+  if (!res.ok) throw new Error(`Não foi possível baixar o arquivo do Drive (${res.status}).`);
+  return res.blob();
+}
+
+const chatMembership = (email: string) => ({ member: { name: `users/${email.trim()}`, type: 'HUMAN' } });
 
 export async function createChatSpaceRemote(
   accessToken: string,
-  input: { displayName: string; spaceType: 'SPACE' | 'DIRECT_MESSAGE' },
+  input: {
+    displayName: string;
+    spaceType: 'SPACE' | 'GROUP_CHAT' | 'DIRECT_MESSAGE';
+    recipientEmail?: string;
+    memberEmails?: string[];
+  },
 ): Promise<RemoteChatSpace> {
-  const payload =
-    input.spaceType === 'DIRECT_MESSAGE'
-      ? { spaceType: 'DIRECT_MESSAGE' }
-      : { spaceType: 'SPACE', displayName: input.displayName.trim() };
-  return googleChatFetch<RemoteChatSpace>(accessToken, 'https://chat.googleapis.com/v1/spaces', {
+  const isDm = input.spaceType === 'DIRECT_MESSAGE';
+  const emails = isDm ? [input.recipientEmail || ''] : (input.memberEmails || []).filter((e) => e.trim());
+  const space = {
+    spaceType: input.spaceType,
+    ...(input.spaceType === 'SPACE' ? { displayName: input.displayName.trim() } : {}),
+  };
+  const setup = isDm || input.spaceType === 'GROUP_CHAT' || emails.length > 0;
+  return googleChatFetch<RemoteChatSpace>(
+    accessToken,
+    `https://chat.googleapis.com/v1/${setup ? 'spaces:setup' : 'spaces'}`,
+    { method: 'POST', body: JSON.stringify(setup ? { space, memberships: emails.map(chatMembership) } : space) },
+  );
+}
+
+export async function addChatMemberRemote(accessToken: string, spaceName: string, email: string): Promise<void> {
+  const cleanSpace = spaceName.replace(/^\/+/, '');
+  await googleChatFetch(accessToken, `https://chat.googleapis.com/v1/${cleanSpace}/members`, {
     method: 'POST',
-    body: JSON.stringify(payload),
+    body: JSON.stringify(chatMembership(email)),
   });
+}
+
+export async function listOwnChatReactionsRemote(
+  accessToken: string,
+  messageName: string,
+  userId: string,
+  unicodeEmoji: string,
+): Promise<string[]> {
+  const cleanName = messageName.replace(/^\/+/, '');
+  const filter = `user.name = "users/${userId}" AND emoji.unicode = "${unicodeEmoji}"`;
+  const res = await googleChatFetch<{ reactions?: Array<{ name?: string }> }>(
+    accessToken,
+    `https://chat.googleapis.com/v1/${cleanName}/reactions?filter=${encodeURIComponent(filter)}`,
+  );
+  return (res.reactions || []).map((r) => r.name || '').filter(Boolean);
+}
+
+export async function deleteChatReactionRemote(accessToken: string, reactionName: string): Promise<void> {
+  await googleChatFetch(accessToken, `https://chat.googleapis.com/v1/${reactionName}`, { method: 'DELETE' });
+}
+
+export async function fetchGoogleUserIdRemote(accessToken: string): Promise<string> {
+  const res = await googleFetch<{ sub?: string }>(accessToken, 'https://openidconnect.googleapis.com/v1/userinfo');
+  return res?.sub || '';
+}
+
+export interface ChatPersonInfo {
+  name?: string;
+  email?: string;
+  avatar?: string;
+}
+
+/** People API lookup for Chat user ids (users/{id} is people/{id}), 200 per call. */
+export async function fetchPeopleByIdRemote(accessToken: string, ids: string[]): Promise<Map<string, ChatPersonInfo>> {
+  const found = new Map<string, ChatPersonInfo>();
+  for (let start = 0; start < ids.length; start += 200) {
+    const params = new URLSearchParams({ personFields: 'names,emailAddresses,photos' });
+    for (const id of ids.slice(start, start + 200)) params.append('resourceNames', `people/${id}`);
+    params.append('sources', 'READ_SOURCE_TYPE_PROFILE');
+    params.append('sources', 'READ_SOURCE_TYPE_CONTACT');
+    const res = await googleFetch<{
+      responses?: Array<{ requestedResourceName?: string; person?: RawGooglePerson }>;
+    }>(accessToken, `https://people.googleapis.com/v1/people:batchGet?${params.toString()}`);
+    for (const entry of res.responses || []) {
+      const id = entry.requestedResourceName?.replace('people/', '');
+      if (!id) continue;
+      found.set(id, {
+        name: entry.person?.names?.[0]?.displayName?.trim() || undefined,
+        email: entry.person?.emailAddresses?.[0]?.value?.trim() || undefined,
+        avatar: entry.person?.photos?.find((p) => !p.default)?.url,
+      });
+    }
+  }
+  return found;
 }
 
 export async function updateChatMessageRemote(
@@ -4810,8 +5291,14 @@ export async function fetchChatSpaceReadStateRemote(
   if (res.status === 404) {
     return { name: `users/me/${cleanSpace}/spaceReadState`, lastReadTime: undefined };
   }
+  if (res.status === 429) {
+    throw new GoogleApiQuotaError(res.status, parseRetryAfterSeconds(res.headers.get('retry-after')));
+  }
   if (res.status === 401 || res.status === 403) {
     const errText = await res.text().catch(() => '');
+    if (res.status === 403 && /rateLimitExceeded|quota exceeded|RESOURCE_EXHAUSTED/i.test(errText)) {
+      throw new GoogleApiQuotaError(res.status, parseRetryAfterSeconds(res.headers.get('retry-after')));
+    }
     if (isScopeOrPermission401Error(errText) || res.status === 403) {
       throw new GoogleChatPermissionError();
     }
@@ -4860,7 +5347,9 @@ interface RemoteGoogleFormItem {
   title?: string;
   description?: string;
   questionItem?: {
+    image?: unknown;
     question?: {
+      grading?: unknown;
       questionId?: string;
       required?: boolean;
       textQuestion?: { paragraph?: boolean };
@@ -4909,7 +5398,8 @@ interface RemoteGoogleFormResponse {
 
 function mapRemoteFormItemToQuestion(item: RemoteGoogleFormItem, index: number): FormQuestion | null {
   const q = item.questionItem?.question;
-  if (!q) return null;
+  // Grids, file uploads, ratings, time questions etc. are not modelled, so they are never edited.
+  if (!q || !(q.textQuestion || q.choiceQuestion || q.scaleQuestion || q.dateQuestion)) return null;
   const id = q.questionId || item.itemId || `q_remote_${index}`;
   const title = item.title || `Pergunta ${index + 1}`;
   const description = item.description || undefined;
@@ -5038,6 +5528,7 @@ export async function fetchGoogleFormRemote(
     accountEmail,
     questions,
     responses,
+    remoteItemIds: questions.map((q) => q.itemId).filter((id): id is string => Boolean(id)),
   };
 }
 
@@ -5072,6 +5563,8 @@ export async function fetchGoogleFormsListRemote(
         accountEmail,
         questions: [],
         responses: [],
+        remoteItemIds: [],
+        incomplete: true,
       };
     }
   });
@@ -5132,8 +5625,7 @@ export async function syncGoogleFormRemote(
     accessToken,
     `https://forms.googleapis.com/v1/forms/${safeId}`,
   );
-  const existingItemCount = (remoteCurrent.items || []).length;
-  const requests = buildGoogleFormSyncRequests(form, existingItemCount);
+  const requests = buildGoogleFormSyncRequests(form, remoteCurrent.items || []);
 
   await googleFetch(
     accessToken,

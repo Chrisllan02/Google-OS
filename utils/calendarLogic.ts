@@ -1,3 +1,4 @@
+import { parseTaskDate } from './tasksLogic';
 import type { CalendarEvent, CalendarListEntry, TaskItem } from './GASBridge';
 
 export type CalendarViewMode = 'day' | 'fourDays' | 'week' | 'month' | 'year' | 'schedule';
@@ -578,7 +579,7 @@ export function expandEventsForDay(
   if (includeTasks && tasks.length > 0) {
     for (const t of tasks) {
       if (!t.date) continue;
-      const tDate = new Date(t.date);
+      const tDate = parseTaskDate(t.date);
       if (Number.isNaN(tDate.getTime()) || !isSameDay(tDate, targetDay)) continue;
 
       const start = new Date(targetDay);
@@ -903,6 +904,10 @@ export function exportEventsToICS(events: EnrichedCalendarEvent[]): string {
 
   lines.push('END:VCALENDAR');
   return lines.join('\r\n');
+}
+
+export function isLocalCalendarId(calendarId: string | undefined): boolean {
+  return /(^|::)cal_/.test(calendarId || '');
 }
 
 export function parseICSContent(icsText: string): EnrichedCalendarEvent[] {
@@ -1418,4 +1423,128 @@ export function findNextFreeSlotsAcrossAccounts(
   }
 
   return suggestions;
+}
+
+export interface TimeInterval {
+  start: number;
+  end: number;
+}
+
+export function mergeTimeIntervals(intervals: TimeInterval[]): TimeInterval[] {
+  const sorted = intervals.filter((i) => i.end > i.start).sort((a, b) => a.start - b.start);
+  const merged: TimeInterval[] = [];
+  for (const next of sorted) {
+    const last = merged[merged.length - 1];
+    if (last && next.start <= last.end) last.end = Math.max(last.end, next.end);
+    else merged.push({ ...next });
+  }
+  return merged;
+}
+
+/** Free slots in half hour steps. Hours are device time, 08 to 18 on weekdays unless told otherwise. */
+export function findFreeMeetingSlots(
+  busy: TimeInterval[],
+  fromMs: number,
+  toMs: number,
+  durationMs: number,
+  limit = 20,
+  options?: { workHours?: { start: number; end: number }; includeWeekends?: boolean },
+): TimeInterval[] {
+  const hours = options?.workHours || { start: 8, end: 18 };
+  const taken = mergeTimeIntervals(busy);
+  const step = 30 * 60_000;
+  const slots: TimeInterval[] = [];
+  for (let start = Math.ceil(fromMs / step) * step; start + durationMs <= toMs && slots.length < limit; start += step) {
+    const from = new Date(start);
+    const end = start + durationMs;
+    const dayStart = new Date(from).setHours(0, hours.start * 60, 0, 0);
+    const dayEnd = new Date(from).setHours(0, hours.end * 60, 0, 0);
+    const weekend = from.getDay() === 0 || from.getDay() === 6;
+    if ((weekend && !options?.includeWeekends) || start < dayStart || end > dayEnd) continue;
+    const clash = taken.find((b) => b.start < end && b.end > start);
+    if (clash) continue;
+    slots.push({ start, end });
+    start = end - step;
+  }
+  return slots;
+}
+
+/**
+ * Rewrites a series rule when the whole series moves to another day. Returns undefined when the rule
+ * needs no change and throws when no single rewrite would be right.
+ */
+export function shiftRecurrenceRule(
+  recurrence: string[] | undefined,
+  oldStartIso: string,
+  newStartIso: string,
+  timeZone?: string,
+): string[] | undefined {
+  const dayOf = (iso: string) => {
+    const parts = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' })
+      .format(new Date(iso))
+      .split('-')
+      .map(Number);
+    const [year, month, day] = parts;
+    return {
+      month,
+      day,
+      weekday: ['SU', 'MO', 'TU', 'WE', 'TH', 'FR', 'SA'][new Date(Date.UTC(year, month - 1, day)).getUTCDay()],
+      lastOfMonth: day === new Date(Date.UTC(year, month, 0)).getUTCDate(),
+      lastOfWeekday: day + 7 > new Date(Date.UTC(year, month, 0)).getUTCDate(),
+      key: `${year}-${month}-${day}`,
+    };
+  };
+  const before = dayOf(oldStartIso);
+  const after = dayOf(newStartIso);
+  if (before.key === after.key) return undefined;
+  const refuse = () => {
+    throw new Error('Esta série tem uma regra com vários dias. Mude a repetição ou altere só este evento.');
+  };
+  let changed = false;
+  const next = (recurrence || []).map((line) => {
+    if (!line.startsWith('RRULE:')) return line;
+    const parts = line.slice('RRULE:'.length).split(';').map((part) => part.split('='));
+    for (const part of parts) {
+      const [name, value] = part;
+      if (name === 'BYSETPOS' || name === 'BYYEARDAY' || name === 'BYWEEKNO') refuse();
+      if (name !== 'BYDAY' && name !== 'BYMONTHDAY' && name !== 'BYMONTH') continue;
+      if (value.includes(',')) refuse();
+      if (name === 'BYDAY') {
+        const ordinal = value.slice(0, -2);
+        const nextOrdinal = !ordinal ? '' : Number(ordinal) < 0 && after.lastOfWeekday ? '-1' : String(Math.ceil(after.day / 7));
+        part[1] = `${nextOrdinal}${after.weekday}`;
+      } else if (name === 'BYMONTHDAY') {
+        part[1] = Number(value) < 0 && after.lastOfMonth ? value : String(after.day);
+      } else {
+        part[1] = String(after.month);
+      }
+      changed = changed || part[1] !== value;
+    }
+    return `RRULE:${parts.map((part) => part.join('=')).join(';')}`;
+  });
+  return changed ? next : undefined;
+}
+
+/** Fields of an edit that really differ from the event; only these are sent to Google. */
+export function changedCalendarFields(current: CalendarEvent, data: Partial<CalendarEvent>): Set<string> {
+  const normalize = (key: string, value: unknown): string => {
+    if (key === 'start' || key === 'end') return String(Date.parse(String(value)));
+    if (key === 'guests') {
+      return JSON.stringify(((value as CalendarEvent['guests']) || []).map((g) => g.email.toLowerCase()).sort());
+    }
+    if (value === undefined || value === '' || value === false || value === 'none') return '';
+    if (Array.isArray(value) && value.length === 0) return '';
+    return JSON.stringify(value);
+  };
+  const keys = [
+    'title', 'description', 'location', 'start', 'end', 'isAllDay', 'timeZone', 'busyStatus', 'visibility',
+    'color', 'colorId', 'notificationMinutes', 'guestPermissions', 'recurrence', 'recurrenceRule',
+    'recurrenceUntil', 'attachments', 'guests', 'entryType', 'autoDeclineMeetings', 'mirroredFromEventId',
+  ] as const;
+  const changed = new Set<string>();
+  for (const key of keys) {
+    if (data[key] === undefined || normalize(key, data[key]) === normalize(key, current[key])) continue;
+    changed.add(key);
+  }
+  return changed;
 }

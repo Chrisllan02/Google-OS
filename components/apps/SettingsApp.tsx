@@ -18,13 +18,11 @@ import {
   Video,
   Volume2,
   BellOff,
-  Lock,
   Trash2,
   KeyRound,
   Check,
   ExternalLink,
   EyeOff,
-  FileText,
   Download,
   RotateCcw,
   Globe,
@@ -59,7 +57,6 @@ import {
   resetUserSettings,
   type WorkspaceUserSettings,
   type WorkspaceNotificationSettings,
-  type WorkspacePrivacySettings,
   type WorkspaceLanguage,
   type WorkspaceTimezone,
   type WorkspaceDensity,
@@ -107,7 +104,7 @@ interface SettingsAppProps {
   hasWorkspaceToken?: boolean;
   authBusy?: boolean;
   onSignInGoogle?: () => void;
-  onSignOutGoogle?: () => void;
+  onSignOutGoogle?: (options?: { alwaysAsk?: boolean }) => void;
   onSyncGoogleWorkspace?: () => void;
   connectedAccounts?: ConnectedAccountRecord[];
   onAddGoogleAccount?: (loginHint?: string) => void | Promise<void>;
@@ -137,6 +134,18 @@ export default function SettingsApp({
 }: SettingsAppProps) {
   const [activeTab, setActiveTab] = useState<'profile' | 'appearance' | 'notifications' | 'storage' | 'privacy' | 'ai-offline'>('profile');
   const isOnline = useOnlineStatus();
+  const [accountBusy, setAccountBusy] = useState<string | null>(null);
+  const accountsBusy = authBusy || accountBusy !== null;
+  const runAccountAction = async (key: string, action: () => void | Promise<void>) => {
+    setAccountBusy(key);
+    try {
+      await action();
+    } catch (err) {
+      showToast?.(err instanceof Error ? err.message : 'Não foi possível concluir a ação na conta.');
+    } finally {
+      setAccountBusy(null);
+    }
+  };
   const [aiConfig, setAiConfig] = useState<LocalAIConfig>(() => loadAIConfig());
   const [aiEndpointError, setAiEndpointError] = useState<string>('');
   const [aiTestBusy, setAiTestBusy] = useState<boolean>(false);
@@ -182,8 +191,6 @@ export default function SettingsApp({
   const [showPasswordModal, setShowPasswordModal] = useState(false);
   const [showPlanModal, setShowPlanModal] = useState(false);
   const [showClearCacheConfirm, setShowClearCacheConfirm] = useState(false);
-  const [showSignOutConfirm, setShowSignOutConfirm] = useState(false);
-  const [mfaEnabled, setMfaEnabled] = useState<boolean>(false);
   const [liveDriveFiles, setLiveDriveFiles] = useState<DriveItem[]>(data?.files || []);
   const [driveQuota, setDriveQuota] = useState<{
     limitBytes: number;
@@ -386,9 +393,6 @@ export default function SettingsApp({
   }, [settings]);
 
   useEffect(() => {
-    bridge.getSecurityState().then((sec) => {
-      setMfaEnabled(Boolean(sec?.mfaEnabled));
-    }).catch(() => {});
     bridge.getAllDriveItems().then((items) => {
       if (Array.isArray(items)) setLiveDriveFiles(items);
     }).catch(() => {});
@@ -418,10 +422,6 @@ export default function SettingsApp({
         setShowClearCacheConfirm(false);
         return;
       }
-      if (showSignOutConfirm) {
-        setShowSignOutConfirm(false);
-        return;
-      }
       if (editingDisplayName) {
         setDisplayNameDraft(settings.displayName);
         setEditingDisplayName(false);
@@ -439,7 +439,6 @@ export default function SettingsApp({
     showAccountModal,
     showPlanModal,
     showClearCacheConfirm,
-    showSignOutConfirm,
     editingDisplayName,
     settings.displayName,
     onClose,
@@ -522,15 +521,6 @@ export default function SettingsApp({
     ) {
       await requestBrowserNotifications(false);
     }
-    toast(`${label} ${nextVal ? 'ativado' : 'desativado'}`);
-  };
-
-  const togglePrivacyKey = (key: keyof WorkspacePrivacySettings, label: string) => {
-    const nextVal = !settings.privacy[key];
-    setSettings((prev) => ({
-      ...prev,
-      privacy: { ...prev.privacy, [key]: nextVal },
-    }));
     toast(`${label} ${nextVal ? 'ativado' : 'desativado'}`);
   };
 
@@ -651,7 +641,7 @@ export default function SettingsApp({
         <div className={`mt-auto p-3 border-t ${isDarkMode ? 'border-white/[0.08]' : 'border-black/[0.06]'}`}>
           <button
             type="button"
-            onClick={() => setShowSignOutConfirm(true)}
+            onClick={() => onSignOutGoogle?.({ alwaysAsk: true })}
             className="w-full flex items-center gap-3 px-3.5 py-2 rounded-xl text-[13px] font-medium text-[#FF3B30] hover:bg-[#FF3B30]/10 transition-colors"
           >
             <LogOut size={17} />
@@ -676,7 +666,7 @@ export default function SettingsApp({
           <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
-              onClick={() => setShowSignOutConfirm(true)}
+              onClick={() => onSignOutGoogle?.({ alwaysAsk: true })}
               aria-label="Sair da conta"
               className="md:hidden px-2.5 py-1.5 rounded-lg text-xs font-medium text-red-500 hover:bg-red-500/10 flex items-center gap-1"
             >
@@ -1194,113 +1184,13 @@ export default function SettingsApp({
             {/* TAB 5: PRIVACIDADE (100% implementada) */}
             {activeTab === 'privacy' && (
               <div className="space-y-5">
-                <div className={`rounded-2xl border overflow-hidden ${cardSurface}`}>
-                  <div className={`px-5 py-3 border-b ${rowDivider} text-xs font-semibold ${mutedText}`}>
-                    Controles de dados e privacidade do Workspace
-                  </div>
-
-                  <div className={`p-4 flex items-center justify-between border-b ${rowDivider}`}>
-                    <div className="flex items-center gap-3.5">
-                      <Lock size={19} className={mutedText} />
-                      <div>
-                        <div className="text-sm font-medium">Bloqueio automático por inatividade</div>
-                        <div className={`text-xs ${mutedText}`}>Exige validação ao retornar após períodos ociosos</div>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      aria-label="Alternar bloqueio automático"
-                      onClick={() => togglePrivacyKey('sessionLockOnIdle', 'Bloqueio por inatividade')}
-                      className="text-[#1A73E8]"
-                    >
-                      {settings.privacy.sessionLockOnIdle ? (
-                        <ToggleRight size={34} className="fill-blue-500/20" />
-                      ) : (
-                        <ToggleLeft size={34} className="text-gray-400" />
-                      )}
-                    </button>
-                  </div>
-
-                  <div className={`p-4 flex items-center justify-between border-b ${rowDivider}`}>
-                    <div className="flex items-center gap-3.5">
-                      <FileText size={19} className={mutedText} />
-                      <div>
-                        <div className="text-sm font-medium">Registrar histórico de auditoria</div>
-                        <div className={`text-xs ${mutedText}`}>Mantém logs de acessos e alterações para segurança Zero-Trust</div>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      aria-label="Alternar logs de auditoria"
-                      onClick={() => togglePrivacyKey('activityAuditLog', 'Histórico de auditoria')}
-                      className="text-[#1A73E8]"
-                    >
-                      {settings.privacy.activityAuditLog ? (
-                        <ToggleRight size={34} className="fill-blue-500/20" />
-                      ) : (
-                        <ToggleLeft size={34} className="text-gray-400" />
-                      )}
-                    </button>
-                  </div>
-
-                  <div className={`p-4 flex items-center justify-between border-b ${rowDivider}`}>
-                    <div className="flex items-center gap-3.5">
-                      <EyeOff size={19} className={mutedText} />
-                      <div>
-                        <div className="text-sm font-medium">Ocultar prévia de mensagens sensíveis</div>
-                        <div className={`text-xs ${mutedText}`}>Exibe apenas o remetente nas notificações da Home</div>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      aria-label="Ocultar prévia de mensagens"
-                      onClick={() => togglePrivacyKey('maskSensitivePreviews', 'Ocultação de prévias')}
-                      className="text-[#1A73E8]"
-                    >
-                      {settings.privacy.maskSensitivePreviews ? (
-                        <ToggleRight size={34} className="fill-blue-500/20" />
-                      ) : (
-                        <ToggleLeft size={34} className="text-gray-400" />
-                      )}
-                    </button>
-                  </div>
-
-                  <div className="p-4 flex items-center justify-between gap-4">
-                    <div>
-                      <div className="text-sm font-medium">Retenção do histórico de atividades</div>
-                      <div className={`text-xs ${mutedText}`}>Exclusão automática após o período selecionado</div>
-                    </div>
-                    <MinimalSelect
-                      ariaLabel="Período de retenção"
-                      value={String(settings.privacy.historyRetentionDays)}
-                      onChange={(val) => {
-                        const days = Number(val) as 30 | 90 | 365;
-                        setSettings((prev) => ({
-                          ...prev,
-                          privacy: { ...prev.privacy, historyRetentionDays: days },
-                        }));
-                        toast(`Retenção ajustada para ${days} dias`);
-                      }}
-                      isDarkMode={isDarkMode}
-                      compact
-                      alignRight
-                      className="min-w-[120px]"
-                      options={[
-                        { value: '30', label: '30 dias' },
-                        { value: '90', label: '90 dias' },
-                        { value: '365', label: '365 dias' },
-                      ]}
-                    />
-                  </div>
-                </div>
-
                 {/* Links rápidos Segurança & Permissões + Backup & Limpeza */}
                 <div className={`rounded-2xl border p-5 space-y-4 ${cardSurface}`}>
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div className="min-w-0">
-                      <div className="text-sm font-semibold">Segurança, MFA e Permissões</div>
+                      <div className="text-sm font-semibold">Segurança e Permissões</div>
                       <div className={`text-xs ${mutedText} mt-0.5`}>
-                        Autenticação em 2 fatores: {mfaEnabled ? 'Ativada' : 'Disponível na Central de Segurança'}
+                        O login é protegido pela verificação em duas etapas da sua Conta Google.
                       </div>
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
@@ -1484,20 +1374,24 @@ export default function SettingsApp({
                                   {!isAccConnected && onAddGoogleAccount && (
                                     <button
                                       type="button"
-                                      onClick={() => onAddGoogleAccount(acc.email)}
-                                      disabled={authBusy}
+                                      onClick={() =>
+                                        void runAccountAction(`reconnect:${acc.id}`, () => onAddGoogleAccount(acc.email))
+                                      }
+                                      disabled={accountsBusy}
                                       className="min-h-[30px] px-3 py-1 rounded-full bg-amber-500/15 hover:bg-amber-500/25 text-amber-700 dark:text-amber-300 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
                                     >
-                                      <RefreshCw size={12} className={authBusy ? 'animate-spin' : ''} />
-                                      <span>Reconectar</span>
+                                      <RefreshCw size={12} className={accountBusy === `reconnect:${acc.id}` ? 'animate-spin' : ''} />
+                                      <span>{accountBusy === `reconnect:${acc.id}` ? 'Conectando...' : 'Reconectar'}</span>
                                     </button>
                                   )}
 
                                   {onRemoveGoogleAccount && (
                                     <button
                                       type="button"
-                                      onClick={() => onRemoveGoogleAccount(acc.id)}
-                                      disabled={authBusy}
+                                      onClick={() =>
+                                        void runAccountAction(`remove:${acc.id}`, () => onRemoveGoogleAccount(acc.id))
+                                      }
+                                      disabled={accountsBusy}
                                       aria-label={`Remover ${acc.email}`}
                                       title={`Remover ${acc.email}`}
                                       className={`min-w-[30px] min-h-[30px] p-1.5 rounded-full inline-flex items-center justify-center cursor-pointer transition-colors disabled:opacity-50 ${
@@ -1506,7 +1400,11 @@ export default function SettingsApp({
                                           : 'text-black/45 hover:text-red-600 hover:bg-red-500/10'
                                       }`}
                                     >
-                                      <Trash2 size={14} />
+                                      {accountBusy === `remove:${acc.id}` ? (
+                                        <RefreshCw size={14} className="animate-spin" />
+                                      ) : (
+                                        <Trash2 size={14} />
+                                      )}
                                     </button>
                                   )}
                                 </div>
@@ -1523,18 +1421,18 @@ export default function SettingsApp({
                             data-testid="settings-add-google-account"
                             onClick={() => {
                               if (cloudUser && onAddGoogleAccount) {
-                                void onAddGoogleAccount();
+                                void runAccountAction('add', () => onAddGoogleAccount());
                               } else if (onSignInGoogle) {
                                 onSignInGoogle();
                               } else if (onAddGoogleAccount) {
-                                void onAddGoogleAccount();
+                                void runAccountAction('add', () => onAddGoogleAccount());
                               }
                             }}
-                            disabled={authBusy}
+                            disabled={accountsBusy}
                             className="min-h-[34px] inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full border border-[#1A73E8]/35 text-[#1A73E8] dark:text-[#8AB4F8] dark:border-[#8AB4F8]/35 hover:bg-[#1A73E8]/10 text-xs font-semibold transition-colors disabled:opacity-60 cursor-pointer"
                           >
-                            <Plus size={14} />
-                            <span>Adicionar conta Google</span>
+                            {accountBusy === 'add' ? <RefreshCw size={14} className="animate-spin" /> : <Plus size={14} />}
+                            <span>{accountBusy === 'add' ? 'Conectando...' : 'Adicionar conta Google'}</span>
                           </button>
                         ) : (
                           <div />
@@ -1544,7 +1442,7 @@ export default function SettingsApp({
                           {cloudUser && onSignOutGoogle && (
                             <button
                               type="button"
-                              onClick={onSignOutGoogle}
+                              onClick={() => onSignOutGoogle()}
                               disabled={authBusy}
                               className="min-h-[34px] px-3.5 py-1.5 rounded-full border border-red-500/30 text-red-600 dark:text-red-400 hover:bg-red-500/10 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
                             >
@@ -2263,10 +2161,6 @@ export default function SettingsApp({
                 <span className={mutedText}>Plano ativo</span>
                 <span className="font-medium tabular-nums">Workspace {storageStats.planGb} GB</span>
               </div>
-              <div className="flex justify-between gap-2 py-2">
-                <span className={mutedText}>Proteção Zero-Trust</span>
-                <span className="font-medium text-emerald-600">{mfaEnabled ? 'MFA Ativo' : 'Padrão'}</span>
-              </div>
             </div>
             <div className="flex justify-end gap-2 pt-2">
               {onOpenApp && (
@@ -2420,43 +2314,6 @@ export default function SettingsApp({
         </div>
       )}
 
-      {/* Modal: Sair da Conta */}
-      {showSignOutConfirm && (
-        <div
-          onClick={() => setShowSignOutConfirm(false)}
-          className="absolute inset-0 z-50 bg-black/55 backdrop-blur-sm flex items-center justify-center p-4"
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className={`w-full max-w-sm rounded-2xl border p-6 shadow-2xl space-y-4 ${isDarkMode ? 'bg-[#242529] border-white/10 text-white' : 'bg-white border-gray-200 text-[#202124]'}`}
-          >
-            <h3 className="text-base font-semibold">Encerrar sessão ativa?</h3>
-            <p className={`text-xs ${mutedText}`}>
-              Você desconectará a conta <strong>{data?.user?.email}</strong> deste Workspace e retornará para a tela inicial.
-            </p>
-            <div className="flex justify-end gap-2">
-              <button type="button" onClick={() => setShowSignOutConfirm(false)} className="px-3.5 py-2 rounded-lg text-xs hover:bg-black/10">
-                Cancelar
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setShowSignOutConfirm(false);
-                  if (onSignOutGoogle) {
-                    onSignOutGoogle();
-                  } else {
-                    toast('Sessão encerrada com segurança');
-                  }
-                  onClose();
-                }}
-                className="px-4 py-2 rounded-lg bg-red-600 text-white text-xs font-semibold"
-              >
-                Sair agora
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

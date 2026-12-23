@@ -1,7 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Shield,
-  ShieldCheck,
   Key,
   KeyRound,
   RefreshCw,
@@ -21,7 +20,6 @@ import { bridge, AuditLog, SecurityState, LogStatus } from '../../utils/GASBridg
 import {
   auth,
   getWorkspaceAccessToken,
-  signOutGoogle,
   subscribeWorkspaceStore,
 } from '../../utils/firebase';
 import { WORKSPACE_SCOPES } from '../../utils/googleWorkspaceApi';
@@ -34,7 +32,6 @@ import {
   calculateSecurityScore,
   evaluateSecurityChecklist,
   filterAuditLogs,
-  generateBackupCodes,
   getLocalIsoDate,
   getTotpRemainingSeconds,
   isValidSixDigitCode,
@@ -51,6 +48,7 @@ interface SecurityAppProps {
   isDarkMode?: boolean;
   showToast?: (msg: string) => void;
   onOpenApp?: (type: string, fileData?: AppOpenPayload) => void;
+  onRemoteSignOut?: () => void;
 }
 
 const SESSIONS_KEY = 'workspace_active_sessions_v2';
@@ -110,18 +108,18 @@ export default function SecurityApp({
   isDarkMode = false,
   showToast,
   onOpenApp,
+  onRemoteSignOut,
 }: SecurityAppProps) {
   const [logs, setLogs] = useState<AuditLog[]>([]);
   const [loadingLogs, setLoadingLogs] = useState(false);
   const [security, setSecurity] = useState<SecurityState>({ mfaEnabled: false, mfaSecret: '' });
 
-  // 2FA pairing & backup codes (kept strictly in memory — never written to localStorage)
+  // TOTP demo secret, kept only in memory
   const [pairingSecret, setPairingSecret] = useState('');
   const [showPairing, setShowPairing] = useState(false);
   const [verificationCode, setVerificationCode] = useState('');
   const [mfaError, setMfaError] = useState('');
   const [totpSecondsLeft, setTotpSecondsLeft] = useState(() => getTotpRemainingSeconds());
-  const [backupCodes, setBackupCodes] = useState<string[]>([]);
 
   const [currentSessionId] = useState<string>(() => getOrCreateBrowserSessionId());
   const [testTotpInput, setTestTotpInput] = useState('');
@@ -220,7 +218,7 @@ export default function SecurityApp({
         setSessions([current, ...others]);
       } else if (remoteList.length > 0) {
         toast('Esta sessão foi encerrada remotamente por outro dispositivo.');
-        signOutGoogle().catch(() => {});
+        onRemoteSignOut?.();
       }
     });
     return () => unsub();
@@ -310,7 +308,7 @@ export default function SecurityApp({
         setMfaError('Código TOTP incorreto ou expirado. Confira o código atual de 6 dígitos no autenticador.');
         await bridge.logAudit(
           'MFA_VERIFICATION_FAILED',
-          `Tentativa de ${enable ? 'ativação' : 'desativação'} de 2FA recusada por código TOTP inválido.`,
+          `Demonstração TOTP: código inválido na ${enable ? 'ativação' : 'desativação'}.`,
           'FAILURE'
         );
         loadLogs();
@@ -323,24 +321,7 @@ export default function SecurityApp({
     setSecurity(state);
     setVerificationCode('');
     setShowPairing(false);
-    if (enable) {
-      setBackupCodes(generateBackupCodes('', 6));
-      toast('Verificação em duas etapas (2FA) ativada para esta sessão. Códigos de referência disponíveis para cópia ou download.');
-    } else {
-      setBackupCodes([]);
-      toast('Verificação em duas etapas desativada.');
-    }
-    loadLogs();
-  };
-
-  const handleRegenerateBackupCodes = async () => {
-    const nextCodes = generateBackupCodes('', 6);
-    setBackupCodes(nextCodes);
-    await bridge.logAudit(
-      'BACKUP_CODES_REGENERATED',
-      'Novos códigos de referência 2FA foram gerados na sessão atual.'
-    );
-    toast('Novos códigos de referência gerados apenas para esta sessão.');
+    toast(enable ? 'Demonstração TOTP ativada. Ela não protege sua conta.' : 'Demonstração TOTP desativada.');
     loadLogs();
   };
 
@@ -353,33 +334,14 @@ export default function SecurityApp({
     }
   };
 
-  const handleDownloadBackupCodes = () => {
-    const content = [
-      'Google Workspace OS - Códigos de Referência (2FA)',
-      `Conta: ${data?.user?.email || 'Modo local (sem conta conectada)'}`,
-      `Gerado em: ${new Date().toLocaleString('pt-BR')}`,
-      'Observação: códigos de referência gerados apenas para a sessão atual.',
-      '',
-      ...backupCodes.map((c, idx) => `${idx + 1}. ${c}`),
-    ].join('\n');
-    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'workspace-codigos-referencia-2fa.txt';
-    a.click();
-    URL.revokeObjectURL(url);
-    toast('Códigos de referência baixados.');
-  };
-
   const handleRevokeSession = async (session: ActiveSession) => {
     if (session.isCurrent) return;
     setSessions((prev) => revokeActiveSession(prev, session.id));
     await bridge.logAudit(
       'SESSION_REVOKED',
-      `Sessão remota encerrada em ${session.deviceName} (${session.ipAddress}).`
+      `Sessão removida da lista local: ${session.deviceName} (${session.ipAddress}).`
     );
-    toast(`Sessão em ${session.deviceName} encerrada.`);
+    toast(`${session.deviceName} removido da lista local.`);
     loadLogs();
   };
 
@@ -389,9 +351,9 @@ export default function SecurityApp({
     setSessions((prev) => revokeOtherSessions(prev));
     await bridge.logAudit(
       'SESSIONS_REVOKED_ALL',
-      `${others.length === 1 ? '1 sessão externa encerrada' : `${others.length} sessões externas encerradas`} remotamente.`
+      `${others.length === 1 ? '1 sessão removida' : `${others.length} sessões removidas`} da lista local.`
     );
-    toast('Todas as outras sessões foram encerradas.');
+    toast('Outras sessões removidas da lista local.');
     loadLogs();
   };
 
@@ -399,10 +361,9 @@ export default function SecurityApp({
     setOauthApps((prev) => revokeOAuthGrant(prev, app.id));
     await bridge.logAudit(
       'OAUTH_REVOKED',
-      `Acesso OAuth do aplicativo "${app.name}" foi revogado.`,
-      'BLOCKED'
+      `Registro local de "${app.name}" removido. O acesso no Google não foi alterado.`
     );
-    toast(`Acesso de ${app.name} revogado.`);
+    toast('Registro removido. Para revogar o acesso, use a Conta Google.');
     loadLogs();
   };
 
@@ -439,21 +400,18 @@ export default function SecurityApp({
   const checklist = useMemo(
     () =>
       evaluateSecurityChecklist({
-        mfaEnabled: security.mfaEnabled,
         activeSessionsCount: sessions.length,
         oauthAppsCount: oauthApps.length,
         workspaceScopesCount,
         blockedAttacksCount: logCounts.BLOCKED,
       }),
-    [security.mfaEnabled, sessions.length, oauthApps.length, workspaceScopesCount, logCounts.BLOCKED]
+    [sessions.length, oauthApps.length, workspaceScopesCount, logCounts.BLOCKED]
   );
 
   const securityScore = useMemo(() => calculateSecurityScore(checklist), [checklist]);
 
   const handleChecklistAction = (itemId: string) => {
-    if (itemId === 'chk_mfa') {
-      handleStartPairing();
-    } else if (itemId === 'chk_sessions') {
+    if (itemId === 'chk_sessions') {
       handleRevokeAllOtherSessions();
     }
   };
@@ -530,86 +488,28 @@ export default function SecurityApp({
                 <div className="flex items-center gap-2">
                   <Shield className="text-[#1A73E8]" size={18} />
                   <h3 className={`font-medium text-sm ${textColor}`}>
-                    Verificação em duas etapas (2FA)
+                    Verificação em duas etapas
                   </h3>
                 </div>
-                <span
-                  className={`rounded-md border px-2 py-0.5 text-[11px] font-semibold ${
-                    security.mfaEnabled
-                      ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-600 dark:text-emerald-400'
-                      : 'bg-amber-500/10 border-amber-500/30 text-amber-700 dark:text-amber-300'
-                  }`}
-                >
-                  {security.mfaEnabled ? 'ATIVA' : 'DESATIVADA'}
-                </span>
               </div>
+
+              <p className={`text-xs leading-relaxed mb-3 ${subText}`}>
+                A proteção do seu login é a verificação em duas etapas da própria Conta Google. Este app não a altera.{' '}
+                <a
+                  href="https://myaccount.google.com/signinoptions/twosv"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-[#1A73E8] font-medium hover:underline inline-flex items-center gap-1"
+                >
+                  Configurar na Conta Google <ExternalLink size={12} />
+                </a>
+              </p>
+              <p className="text-[11px] font-semibold text-amber-700 dark:text-amber-300 mb-3">
+                Demonstração TOTP{security.mfaEnabled ? ' (ativa)' : ''}: não protege nada.
+              </p>
 
               {security.mfaEnabled ? (
                 <div className="space-y-4">
-                  <div
-                    className={`p-3 rounded-xl border text-xs ${
-                      isDarkMode
-                        ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-200'
-                        : 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                    }`}
-                  >
-                    <p className="font-medium flex items-center gap-1.5">
-                      <ShieldCheck size={15} /> Autenticador TOTP configurado para esta sessão
-                    </p>
-                    <p className="mt-1 opacity-80">
-                      A verificação em duas etapas protege ações críticas desta central na sessão atual. Os códigos abaixo são apenas de referência gerados nesta sessão (não ficam salvos após recarregar).
-                    </p>
-                  </div>
-
-                  {backupCodes.length > 0 && (
-                    <div
-                      className={`p-3 rounded-xl border ${
-                        isDarkMode ? 'bg-white/5 border-white/10' : 'bg-gray-50 border-gray-200'
-                      }`}
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
-                        <span className={`text-xs font-semibold ${subText}`}>
-                          Códigos de referência da sessão
-                        </span>
-                        <div className="flex items-center gap-2.5">
-                          <button
-                            type="button"
-                            onClick={handleRegenerateBackupCodes}
-                            className="text-xs text-[#1A73E8] hover:underline flex items-center gap-1"
-                          >
-                            <RefreshCw size={11} /> Gerar novos
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleCopyText(backupCodes.join('\n'), 'Códigos de referência')}
-                            className="text-xs text-[#1A73E8] hover:underline flex items-center gap-1"
-                          >
-                            <Copy size={11} /> Copiar
-                          </button>
-                          <button
-                            type="button"
-                            onClick={handleDownloadBackupCodes}
-                            className="text-xs text-[#1A73E8] hover:underline flex items-center gap-1"
-                          >
-                            <Download size={11} /> .txt
-                          </button>
-                        </div>
-                      </div>
-                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 font-mono text-xs tabular-nums">
-                        {backupCodes.map((code) => (
-                          <div
-                            key={code}
-                            className={`px-2 py-1 rounded text-center border ${
-                              isDarkMode ? 'bg-black/30 border-white/10' : 'bg-white border-gray-200'
-                            }`}
-                          >
-                            {code}
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
                   {security.mfaSecret && (
                     <div
                       className={`p-3 rounded-xl border space-y-2 ${
@@ -686,21 +586,21 @@ export default function SecurityApp({
                             onClick={() => handleToggleMfa(false)}
                             className="px-4 py-2 rounded-lg bg-[#EA4335] hover:bg-[#d93025] disabled:opacity-40 text-white text-xs font-medium whitespace-nowrap transition-colors"
                           >
-                            Desativar 2FA
+                            Desativar demonstração
                           </button>
                         </div>
                       </>
                     ) : (
                       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                         <p className={`text-xs ${subText}`}>
-                          A chave secreta não fica salva no navegador após recarregar. Você pode desativar ou gerar novos códigos de backup.
+                          A chave secreta não fica salva após recarregar.
                         </p>
                         <button
                           type="button"
                           onClick={() => handleToggleMfa(false)}
                           className="px-4 py-2 rounded-lg bg-[#EA4335] hover:bg-[#d93025] text-white text-xs font-medium whitespace-nowrap transition-colors shrink-0"
                         >
-                          Desativar 2FA
+                          Desativar demonstração
                         </button>
                       </div>
                     )}
@@ -714,7 +614,7 @@ export default function SecurityApp({
               ) : (
                 <div className="space-y-3">
                   <p className={`${subText} text-xs leading-relaxed`}>
-                    A verificação em duas etapas protege ações críticas desta Central de Segurança na sessão atual via aplicativo autenticador (Google Authenticator, Authy ou compatível).
+                    Veja como funcionam os códigos temporários de um aplicativo autenticador.
                   </p>
                   {!showPairing ? (
                     <button
@@ -723,7 +623,7 @@ export default function SecurityApp({
                       className="w-full rounded-lg bg-[#1A73E8] hover:bg-[#1557B0] text-white font-medium py-2.5 text-sm flex items-center justify-center gap-2 transition-colors"
                     >
                       <KeyRound size={16} />
-                      Configurar autenticador manual
+                      Testar demonstração
                     </button>
                   ) : (
                     <div
@@ -742,7 +642,7 @@ export default function SecurityApp({
                         </div>
 
                         <p className={`text-[11px] leading-relaxed ${subText}`}>
-                          No seu app autenticador, selecione a opção de inserir chave de configuração manualmente e utilize a chave Base32 ou o URI abaixo. Esta proteção vale para ações desta central na sessão atual.
+                          No seu app autenticador, selecione a opção de inserir chave de configuração manualmente e utilize a chave Base32 ou o URI abaixo. É apenas um teste.
                         </p>
 
                         <div className="space-y-1">
@@ -822,7 +722,7 @@ export default function SecurityApp({
                             disabled={!isValidSixDigitCode(verificationCode)}
                             className="flex-1 sm:flex-none px-4 py-2 rounded-lg bg-[#1A73E8] hover:bg-[#1557B0] disabled:opacity-40 font-medium text-white text-xs whitespace-nowrap transition-colors"
                           >
-                            Validar e ativar 2FA
+                            Validar código
                           </button>
                           <button
                             type="button"
@@ -925,7 +825,7 @@ export default function SecurityApp({
                 <div className="flex items-center gap-2">
                   <Monitor className="text-[#1A73E8]" size={17} />
                   <h3 className={`font-medium text-sm ${textColor}`}>
-                    Dispositivos Conectados ({sessions.length})
+                    Navegadores registrados ({sessions.length})
                   </h3>
                 </div>
                 {sessions.length > 1 && (
@@ -934,10 +834,21 @@ export default function SecurityApp({
                     onClick={handleRevokeAllOtherSessions}
                     className="min-h-[26px] inline-flex items-center px-2 rounded-full text-xs text-red-600 dark:text-red-400 hover:bg-red-500/10 whitespace-nowrap"
                   >
-                    Encerrar outras sessões
+                    Limpar outras da lista
                   </button>
                 )}
               </div>
+              <p className={`text-[11px] leading-snug mb-2 ${subText}`}>
+                Lista deste app. Remover não garante o logout do outro dispositivo.{' '}
+                <a
+                  href="https://myaccount.google.com/device-activity"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-[#1A73E8] hover:underline"
+                >
+                  Encerrar na Conta Google
+                </a>
+              </p>
               <div className="space-y-2">
                 {sessions.map((sess) => (
                   <div
@@ -971,10 +882,10 @@ export default function SecurityApp({
                       <button
                         type="button"
                         onClick={() => handleRevokeSession(sess)}
-                        aria-label={`Encerrar sessão ${sess.deviceName}`}
+                        aria-label={`Remover da lista ${sess.deviceName}`}
                         className="px-2.5 py-1.5 rounded-lg border border-red-200 dark:border-red-500/30 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10 text-[11px] font-medium flex items-center gap-1 shrink-0"
                       >
-                        <LogOut size={12} /> Encerrar
+                        <LogOut size={12} /> Remover
                       </button>
                     )}
                   </div>
@@ -983,7 +894,7 @@ export default function SecurityApp({
             </section>
           </div>
 
-          {/* Right Column (OAuth Apps + Attack Simulator + Audit Log) */}
+          {/* Right Column (OAuth Apps + Audit Log) */}
           <div className="lg:col-span-7 flex flex-col space-y-5">
             {/* Apps e Escopos OAuth do Google Workspace */}
             <section className={`${cardClass} p-5`}>
@@ -1019,7 +930,7 @@ export default function SecurityApp({
                   <div className="font-semibold mb-1.5 flex items-center justify-between gap-2">
                     <span>Sessão Google Workspace OS (Ativa)</span>
                     <span className="text-[11px] text-emerald-600 dark:text-emerald-400 font-semibold">
-                      {WORKSPACE_SCOPES.length} escopos autorizados
+                      {WORKSPACE_SCOPES.length} escopos solicitados
                     </span>
                   </div>
                   <div className="flex flex-wrap gap-1.5">
@@ -1050,6 +961,9 @@ export default function SecurityApp({
                 </p>
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                  <p className={`md:col-span-2 text-[11px] ${subText}`}>
+                    Registros locais: remover não revoga acesso no Google.
+                  </p>
                   {oauthApps.map((app) => (
                     <div
                       key={app.id}
@@ -1076,7 +990,7 @@ export default function SecurityApp({
                         onClick={() => handleRevokeOAuthApp(app)}
                         className="self-start px-2.5 py-1 rounded-md border border-red-200 dark:border-red-500/30 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10 text-[11px] font-medium"
                       >
-                        Revogar acesso
+                        Remover registro
                       </button>
                     </div>
                   ))}
@@ -1096,7 +1010,7 @@ export default function SecurityApp({
                   <div>
                     <h3 className={`font-medium text-sm ${textColor}`}>Auditor de Logs</h3>
                     <p className={`text-[11px] ${subText}`}>
-                      Histórico completo de acessos, alterações e bloqueios
+                      Registro local das ações feitas neste app
                     </p>
                   </div>
                 </div>

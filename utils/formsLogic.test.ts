@@ -115,10 +115,56 @@ test('filterForms and buildGoogleFormSyncRequests produce valid Google Forms API
   assert.equal(filterForms(forms, 'onboarding').length, 1);
   assert.equal(filterForms(forms, '').length, forms.length);
 
-  const requests = buildGoogleFormSyncRequests(forms[0], 2);
+  const requests = buildGoogleFormSyncRequests(forms[0], []);
   assert.ok(requests[0].updateFormInfo);
-  assert.equal(requests[1].deleteItem?.location.index, 1);
-  assert.equal(requests[2].deleteItem?.location.index, 0);
   const createCount = requests.filter((r) => Boolean(r.createItem)).length;
   assert.equal(createCount, forms[0].questions.length);
+});
+
+test('Forms sync diffs by itemId and never touches items the app does not model', () => {
+  const text = (itemId: string, title: string) => ({
+    itemId,
+    title,
+    questionItem: { question: { questionId: `q_${itemId}`, textQuestion: { paragraph: false } } },
+  });
+  const upload = { itemId: 'file', title: 'Anexo', questionItem: { question: { fileUploadQuestion: {} } } };
+  const remote = [text('a', 'Nome'), upload, text('b', 'Cargo'), text('c', 'Time')];
+  const question = (itemId: string, title: string) => ({
+    id: `q_${itemId}`,
+    itemId,
+    title,
+    type: 'short_text' as const,
+    required: false,
+  });
+
+  const form = createEmptyForm('Cadastro');
+  form.remoteItemIds = ['a', 'b', 'c'];
+  // "b" removed, "c" moved before "a", "a" renamed, one question added.
+  form.questions = [
+    question('c', 'Time'),
+    question('a', 'Nome completo'),
+    { id: 'new', title: 'Telefone', type: 'short_text', required: false },
+  ];
+
+  const requests = buildGoogleFormSyncRequests(form, remote).slice(1);
+  assert.deepEqual(requests[0], { deleteItem: { location: { index: 2 } } });
+  assert.equal(requests.filter((r) => r.deleteItem).length, 1);
+  const updates = requests.filter((r) => r.updateItem);
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].updateItem?.item.itemId, 'a');
+  assert.equal(requests.filter((r) => r.createItem).length, 1);
+
+  // Replaying the requests on the remote list must keep the upload item and give the local order.
+  const items: string[] = remote.map((i) => i.itemId);
+  for (const r of requests) {
+    if (r.deleteItem) items.splice(r.deleteItem.location.index, 1);
+    if (r.createItem) items.splice((r.createItem.location as { index: number }).index, 0, 'new');
+    if (r.moveItem) {
+      const [moved] = items.splice(r.moveItem.originalLocation.index, 1);
+      items.splice(r.moveItem.newLocation.index, 0, moved);
+    }
+    if (r.updateItem) assert.equal(items[r.updateItem.location.index], r.updateItem.item.itemId);
+  }
+  assert.deepEqual(items.filter((i) => i !== 'file'), ['c', 'a', 'new']);
+  assert.ok(items.includes('file'));
 });

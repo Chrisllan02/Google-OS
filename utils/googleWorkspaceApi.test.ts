@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  WORKSPACE_SCOPES,
   encodeBase64UrlUtf8,
   decodeBase64UrlUtf8,
   buildRfc2822Base64UrlEmail,
@@ -21,34 +20,8 @@ import {
   GoogleApiAuthError,
   fetchDriveFilesRemote,
   isScopeOrPermission401Error,
+  rsvpCalendarEventRemote,
 } from './googleWorkspaceApi';
-
-test('WORKSPACE_SCOPES includes all 23 approved Google Workspace scopes', () => {
-  assert.equal(WORKSPACE_SCOPES.length, 23);
-  assert.ok(WORKSPACE_SCOPES.includes('https://www.googleapis.com/auth/gmail.modify'));
-  assert.ok(WORKSPACE_SCOPES.includes('https://www.googleapis.com/auth/gmail.settings.basic'));
-  assert.ok(WORKSPACE_SCOPES.includes('https://www.googleapis.com/auth/drive'));
-  assert.ok(WORKSPACE_SCOPES.includes('https://www.googleapis.com/auth/drive.file'));
-  assert.ok(WORKSPACE_SCOPES.includes('https://www.googleapis.com/auth/drive.metadata.readonly'));
-  assert.ok(WORKSPACE_SCOPES.includes('https://www.googleapis.com/auth/calendar.events'));
-  assert.ok(WORKSPACE_SCOPES.includes('https://www.googleapis.com/auth/calendar.calendarlist.readonly'));
-  assert.ok(WORKSPACE_SCOPES.includes('https://www.googleapis.com/auth/calendar.freebusy'));
-  assert.ok(WORKSPACE_SCOPES.includes('https://www.googleapis.com/auth/tasks'));
-  assert.ok(WORKSPACE_SCOPES.includes('https://www.googleapis.com/auth/documents'));
-  assert.ok(WORKSPACE_SCOPES.includes('https://www.googleapis.com/auth/spreadsheets'));
-  assert.ok(WORKSPACE_SCOPES.includes('https://www.googleapis.com/auth/presentations'));
-  assert.ok(WORKSPACE_SCOPES.includes('https://www.googleapis.com/auth/forms.body'));
-  assert.ok(WORKSPACE_SCOPES.includes('https://www.googleapis.com/auth/forms.body.readonly'));
-  assert.ok(WORKSPACE_SCOPES.includes('https://www.googleapis.com/auth/forms.responses.readonly'));
-  assert.ok(WORKSPACE_SCOPES.includes('https://www.googleapis.com/auth/meetings.space.created'));
-  assert.ok(WORKSPACE_SCOPES.includes('https://www.googleapis.com/auth/contacts.readonly'));
-  assert.ok(WORKSPACE_SCOPES.includes('https://www.googleapis.com/auth/contacts.other.readonly'));
-  assert.ok(WORKSPACE_SCOPES.includes('https://www.googleapis.com/auth/chat.spaces.readonly'));
-  assert.ok(WORKSPACE_SCOPES.includes('https://www.googleapis.com/auth/chat.messages.readonly'));
-  assert.ok(WORKSPACE_SCOPES.includes('https://www.googleapis.com/auth/chat.messages.create'));
-  assert.ok(WORKSPACE_SCOPES.includes('https://www.googleapis.com/auth/chat.memberships.readonly'));
-  assert.ok(WORKSPACE_SCOPES.includes('https://www.googleapis.com/auth/chat.users.readstate'));
-});
 
 test('buildRfc2822Base64UrlEmail encodes UTF-8 headers safely without CRLF injection and supports multipart attachments', () => {
   const encoded = buildRfc2822Base64UrlEmail({
@@ -1575,3 +1548,23 @@ test('isScopeOrPermission401Error distinguishes insufficient scope 401 from expi
 
 
 
+
+test('answering an invitation never adds an attendee who was not invited', async () => {
+  const origFetch = globalThis.fetch;
+  const writes: string[] = [];
+  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+    if (init?.method && init.method !== 'GET') writes.push(String(init.body));
+    return new Response(JSON.stringify({ id: 'e1', attendees: [{ email: 'ana@x.test' }] }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  }) as typeof fetch;
+  try {
+    await assert.rejects(rsvpCalendarEventRemote('t', 'primary', 'e1', 'bia@x.test', 'accepted'), /convidados/);
+    assert.equal(writes.length, 0);
+    await rsvpCalendarEventRemote('t', 'primary', 'e1', 'ana@x.test', 'accepted');
+    assert.equal(writes.length, 1);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

@@ -1,5 +1,5 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
-import firebaseConfig from '../../firebase-applet-config.json';
+import firebaseConfig from '../../firebase-applet-config.json' with { type: 'json' };
 import { getNeonDb } from '../../db/client.ts';
 import type { NeonEnvSource } from '../../db/env.ts';
 import {
@@ -11,7 +11,7 @@ import {
   type UpsertOAuthConnectionInput,
 } from '../../db/repositories/oauthRepository.ts';
 import { createSlidingWindowRateLimiter, withTimeout } from '../../utils/perfUtils.ts';
-import { WORKSPACE_SCOPES } from '../../utils/googleWorkspaceApi.ts';
+import { WORKSPACE_SCOPES } from '../../utils/workspaceScopes.ts';
 import {
   extractBearerToken,
   isSameOriginRequest,
@@ -273,9 +273,6 @@ export async function handleGoogleOAuthStart(
   if (userRateLimiter.isLimited(`uid:${user.uid}`)) {
     return { status: 429, body: { error: 'Muitas solicitações. Tente novamente em instantes.' } };
   }
-  if (userRateLimiter.isLimited(`uid:${user.uid}`)) {
-    return { status: 429, body: { error: 'Limite de tentativas por minuto atingido.' } };
-  }
 
   const env = deps?.env ?? process.env;
   const cfg = resolveOAuthConfig(env);
@@ -286,7 +283,7 @@ export async function handleGoogleOAuthStart(
       body: {
         configured: false,
         mode: 'client-popup',
-        error: 'Conexão persistente no servidor ainda não configurada (configure DATABASE_URL, GOOGLE_OAUTH_CLIENT_SECRET e OAUTH_TOKEN_ENCRYPTION_KEY).',
+        error: 'A conexão persistente ainda não está disponível neste ambiente.',
       },
     };
   }
@@ -705,9 +702,6 @@ export async function handleGoogleOAuthTokens(
   if (userRateLimiter.isLimited(`uid:${user.uid}`)) {
     return { status: 429, body: { error: 'Muitas solicitações. Tente novamente em instantes.' } };
   }
-  if (userRateLimiter.isLimited(`uid:${user.uid}`)) {
-    return { status: 429, body: { error: 'Limite de renovações por minuto atingido.' } };
-  }
 
   const env = deps?.env ?? process.env;
   const cfg = resolveOAuthConfig(env);
@@ -798,10 +792,7 @@ export async function handleGoogleOAuthTokens(
 
         if (!tokenRes.ok || !tokenJson.access_token) {
           const isRevoked =
-            tokenJson.error === 'invalid_grant' ||
-            tokenJson.error === 'unauthorized_client' ||
-            tokenRes.status === 400 ||
-            tokenRes.status === 401;
+            tokenJson.error === 'invalid_grant' || tokenJson.error === 'unauthorized_client';
           await repo.updateStatus(user.uid, conn.publicAccountId, {
             status: isRevoked ? 'needs_reconnect' : 'connected',
             lastError: tokenJson.error || `http_${tokenRes.status}`,
@@ -871,7 +862,7 @@ export async function handleGoogleOAuthTokens(
 }
 
 /**
- * DELETE /api/auth/google/disconnect?accountId=<email>
+ * DELETE /api/auth/google/disconnect { accountId }
  * Revokes the Google refresh token (best-effort) and deletes the stored connection for `ownerUid`.
  */
 export async function handleGoogleOAuthDisconnect(
@@ -908,8 +899,8 @@ export async function handleGoogleOAuthDisconnect(
     return { status: 503, body: { configured: false, mode: 'client-popup' } };
   }
 
-  const parsedUrl = new URL(req.url || '/api/auth/google/disconnect', 'http://localhost');
-  const accountId = (parsedUrl.searchParams.get('accountId') || '').trim().toLowerCase();
+  const bodyObj = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+  const accountId = typeof bodyObj.accountId === 'string' ? bodyObj.accountId.trim().toLowerCase().slice(0, 254) : '';
   if (!accountId) {
     return { status: 400, body: { error: 'Informe a conta para desconectar.' } };
   }

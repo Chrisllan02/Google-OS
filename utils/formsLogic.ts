@@ -42,6 +42,9 @@ export interface WorkspaceFormItem {
   accountEmail?: string;
   questions: FormQuestion[];
   responses: FormResponseItem[];
+  /** Item ids this copy was loaded with; only these can be deleted remotely. */
+  remoteItemIds?: string[];
+  incomplete?: boolean;
 }
 
 export interface FormQuestionAnalytics {
@@ -66,6 +69,52 @@ export interface FormBatchUpdateRequest {
   deleteItem?: {
     location: { index: number };
   };
+  moveItem?: {
+    originalLocation: { index: number };
+    newLocation: { index: number };
+  };
+  updateItem?: {
+    item: Record<string, unknown>;
+    location: { index: number };
+    updateMask: string;
+  };
+}
+
+export interface RemoteFormItemRef {
+  itemId?: string;
+  title?: string;
+  description?: string;
+  questionItem?: { question?: object; image?: unknown };
+}
+
+type RemoteQuestionShape = {
+  questionId?: string;
+  required?: boolean;
+  textQuestion?: { paragraph?: boolean };
+  choiceQuestion?: { type?: string; options?: Array<{ value?: string; isOther?: boolean }> };
+  scaleQuestion?: { low?: number; high?: number; lowLabel?: string; highLabel?: string };
+  dateQuestion?: object;
+};
+
+function isModelledQuestion(q: RemoteQuestionShape | undefined): boolean {
+  return Boolean(q && (q.textQuestion || q.choiceQuestion || q.scaleQuestion || q.dateQuestion));
+}
+
+/** Comparable view of the fields the app can edit. */
+function questionSignature(title: string, description: string, q: RemoteQuestionShape): string {
+  return JSON.stringify([
+    title,
+    description,
+    Boolean(q.required),
+    q.textQuestion ? Boolean(q.textQuestion.paragraph) : null,
+    q.choiceQuestion
+      ? [q.choiceQuestion.type, (q.choiceQuestion.options || []).map((o) => (o.value || '').trim()).filter(Boolean)]
+      : null,
+    q.scaleQuestion
+      ? [q.scaleQuestion.low ?? 0, q.scaleQuestion.high ?? 5, q.scaleQuestion.lowLabel || '', q.scaleQuestion.highLabel || '']
+      : null,
+    Boolean(q.dateQuestion),
+  ]);
 }
 
 export const QUESTION_TYPE_LABELS: Record<FormQuestionType, string> = {
@@ -565,7 +614,7 @@ export function buildGoogleFormQuestionPayload(question: FormQuestion): Record<s
 
 export function buildGoogleFormSyncRequests(
   form: WorkspaceFormItem,
-  remoteExistingItemCount: number,
+  remoteItems: RemoteFormItemRef[],
 ): FormBatchUpdateRequest[] {
   const requests: FormBatchUpdateRequest[] = [
     {
@@ -579,20 +628,77 @@ export function buildGoogleFormSyncRequests(
     },
   ];
 
-  // Delete existing remote items in reverse order so indexes stay valid
-  for (let i = remoteExistingItemCount - 1; i >= 0; i -= 1) {
-    requests.push({ deleteItem: { location: { index: i } } });
+  const known = new Set(form.remoteItemIds ?? form.questions.map((q) => q.itemId).filter(Boolean));
+  const kept = new Set(form.questions.map((q) => q.itemId).filter(Boolean));
+  const working: Array<RemoteFormItemRef | null> = [...remoteItems];
+
+  for (let i = working.length - 1; i >= 0; i -= 1) {
+    const item = working[i]!;
+    const modelled = isModelledQuestion(item.questionItem?.question as RemoteQuestionShape | undefined);
+    if (modelled && item.itemId && known.has(item.itemId) && !kept.has(item.itemId)) {
+      requests.push({ deleteItem: { location: { index: i } } });
+      working.splice(i, 1);
+    }
   }
 
-  // Create current questions in exact order
-  form.questions.forEach((q, idx) => {
+  let previous = -1;
+  const used = new Set<string>();
+  for (const q of form.questions) {
+    let index = q.itemId && !used.has(q.itemId) ? working.findIndex((it) => it?.itemId === q.itemId) : -1;
+    const payload = buildGoogleFormQuestionPayload(q);
+
+    if (index < 0) {
+      previous += 1;
+      requests.push({ createItem: { item: payload, location: { index: previous } } });
+      working.splice(previous, 0, null);
+      continue;
+    }
+
+    used.add(q.itemId!);
+    const remote = working[index]!;
+    if (index < previous) {
+      requests.push({ moveItem: { originalLocation: { index }, newLocation: { index: previous } } });
+      working.splice(index, 1);
+      working.splice(previous, 0, remote);
+      index = previous;
+    }
+    previous = index;
+
+    const remoteQ = remote.questionItem?.question as RemoteQuestionShape | undefined;
+    if (!isModelledQuestion(remoteQ)) continue;
+    const nextQ = (payload.questionItem as { question: RemoteQuestionShape }).question;
+    const title = payload.title as string;
+    const description = (payload.description as string) || '';
+    const before = questionSignature(remote.title || '', remote.description || '', remoteQ!);
+    if (before === questionSignature(title, description, nextQ)) continue;
+
+    if (nextQ.choiceQuestion) {
+      // Keep per-option extras (images, branching) and the "Other" option.
+      const old = remoteQ!.choiceQuestion?.options || [];
+      nextQ.choiceQuestion = {
+        ...remoteQ!.choiceQuestion,
+        type: nextQ.choiceQuestion.type,
+        options: [
+          ...(nextQ.choiceQuestion.options || []).map((o) => old.find((p) => p.value === o.value) ?? o),
+          ...(nextQ.choiceQuestion.type === 'DROP_DOWN' ? [] : old.filter((o) => o.isOther)),
+        ],
+      };
+    }
+    if (nextQ.dateQuestion && remoteQ!.dateQuestion) nextQ.dateQuestion = remoteQ!.dateQuestion;
+    const { textQuestion, choiceQuestion, scaleQuestion, dateQuestion, ...base } = remoteQ!;
     requests.push({
-      createItem: {
-        item: buildGoogleFormQuestionPayload(q),
-        location: { index: idx },
+      updateItem: {
+        item: {
+          itemId: remote.itemId,
+          title,
+          description,
+          questionItem: { ...remote.questionItem, question: { ...base, ...nextQ } },
+        },
+        location: { index },
+        updateMask: 'title,description,questionItem',
       },
     });
-  });
+  }
 
   return requests;
 }

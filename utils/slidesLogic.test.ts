@@ -23,6 +23,8 @@ import {
   toggleResolveSlideComment,
   addSlideCommentReply,
   deleteSlideComment,
+  normalizeImageElements,
+  pickDeckOnLoad,
   SLIDE_CANVAS_WIDTH,
   SLIDE_CANVAS_HEIGHT,
 } from './slidesLogic';
@@ -171,4 +173,24 @@ test('slide comment lifecycle helpers filter, resolve/reopen, reply, and delete 
 
   const deleted = deleteSlideComment(reopened, 'sc1');
   assert.equal(deleted.length, 0);
+});
+
+test('remote images render and dirty local decks win over remote', () => {
+  const deck = (content: string) => ({
+    ...createDefaultInvestorDeck(),
+    slides: [
+      {
+        ...createDefaultInvestorDeck().slides[0],
+        elements: [{ id: 'i', type: 'image' as const, content, x: 0, y: 0, w: 10, h: 10, style: {} }],
+      },
+    ],
+  });
+  const url = 'https://example.com/a.png';
+  assert.equal(normalizeImageElements(deck(url).slides)[0].elements[0].imageUrl, url);
+  const remote = deck('https://example.com/remote.png');
+  assert.equal(pickDeckOnLoad(remote, { bundle: deck(url), dirtyLocal: true })?.slides[0].elements[0].content, url);
+  assert.equal(
+    pickDeckOnLoad(remote, { bundle: deck(url), dirtyLocal: false })?.slides[0].elements[0].content,
+    'https://example.com/remote.png',
+  );
 });

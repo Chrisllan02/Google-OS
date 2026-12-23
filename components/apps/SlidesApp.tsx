@@ -56,9 +56,14 @@ import { GoogleIcons } from '../GoogleIcons';
 import MinimalSelect from '../MinimalSelect';
 import { pluralizePt } from '../../utils/ptFormat';
 import { decodeBase64Utf8, encodeBase64Utf8 } from '../../utils/sanitize';
-import { bridge, Permission } from '../../utils/GASBridge';
+import { bridge, Permission, type RemoteBase } from '../../utils/GASBridge';
 import { formatShortAccountTag, pickAccountColor } from '../../utils/accountsStore';
-import WorkspaceFileGallery, { type WorkspaceTemplateOption } from './WorkspaceFileGallery';
+import WorkspaceFileGallery, {
+  SyncNotice,
+  isStaleSyncError,
+  type SyncNoticeState,
+  type WorkspaceTemplateOption,
+} from './WorkspaceFileGallery';
 import {
   SlideDeckBundle,
   SlidePage,
@@ -93,7 +98,16 @@ import {
   toggleResolveSlideComment,
   addSlideCommentReply,
   deleteSlideComment,
+  normalizeImageElements,
+  pickDeckOnLoad,
 } from '../../utils/slidesLogic';
+import {
+  markCreatedInApp,
+  wasCreatedInApp,
+  markOurRemoteVersion,
+  isOurRemoteVersion,
+} from '../../utils/docsLogic';
+import { confirmWorkspaceAction } from '../../utils/workspaceConfirm';
 import type { AppOpenPayload, DashboardData, TaskItem } from '../../utils/GASBridge';
 import type { EnrichedDriveItem } from '../../utils/driveLogic';
 
@@ -206,6 +220,73 @@ const SlideThumbnailView: React.FC<{ slide: SlidePage }> = ({ slide }) => (
   </svg>
 );
 
+interface StoredDeck {
+  bundle: SlideDeckBundle;
+  dirtyLocal?: boolean;
+  updatedAt?: string;
+  base?: RemoteBase | null;
+}
+
+const deckStorageKey = (id: string) => `workspace_slides_deck_v1_${id}`;
+
+function readStoredDeck(id: string): StoredDeck | null {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(deckStorageKey(id)) || 'null') as StoredDeck | null;
+    return parsed?.bundle?.slides?.length ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredDeck(id: string, bundle: SlideDeckBundle, dirtyLocal: boolean, base?: RemoteBase | null): void {
+  const prev = readStoredDeck(id);
+  // The base is fixed when a copy becomes dirty; reopening must never move it forward.
+  const nextBase = !dirtyLocal
+    ? null
+    : base !== undefined
+    ? base
+    : prev?.dirtyLocal
+    ? prev.base ?? null
+    : bridge.getRemoteBase(id);
+  try {
+    localStorage.setItem(
+      deckStorageKey(id),
+      JSON.stringify({ bundle, dirtyLocal, base: nextBase, updatedAt: new Date().toISOString() }),
+    );
+  } catch {
+    // ignore
+  }
+}
+
+function parseDeckPayload(raw: string, title: string): SlideDeckBundle | null {
+  try {
+    const trimmed = raw.trim();
+    const parsed = JSON.parse(
+      trimmed.startsWith('{') || trimmed.startsWith('[') ? trimmed : decodeBase64Utf8(trimmed),
+    );
+    if (Array.isArray(parsed?.slides) && parsed.slides.length > 0) {
+      return { ...parsed, slides: normalizeImageElements(parsed.slides) };
+    }
+    if (Array.isArray(parsed) && parsed.length > 0) {
+      const pages: SlidePage[] = parsed.map((s: SlidePage, idx: number) => ({
+        id: s.id || `remote-slide-${idx + 1}`,
+        background: s.background || '#FFFFFF',
+        layout: s.layout || 'blank',
+        notes: s.notes || '',
+        transition: s.transition || 'fade',
+        elements: Array.isArray(s.elements) ? s.elements : [],
+      }));
+      return { ...createBlankDeck(title), slides: normalizeImageElements(pages) };
+    }
+  } catch {
+    // unknown payload format
+  }
+  return null;
+}
+
+const errorText = (err: unknown, fallback: string) =>
+  err instanceof Error && err.message ? err.message : fallback;
+
 export default function SlidesApp({
   onClose,
   data,
@@ -305,6 +386,13 @@ export default function SlidesApp({
 
   const stageAreaRef = useRef<HTMLDivElement>(null);
   const saveTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingSaveRef = useRef<{ deckId: string; bundle: SlideDeckBundle } | null>(null);
+  const [loadedDeckId, setLoadedDeckId] = useState<string>('');
+  const loadedDeckIdRef = useRef<string>('');
+  const [remoteReadyId, setRemoteReadyId] = useState<string>('');
+  const [notice, setNotice] = useState<SyncNoticeState>({ id: '' });
+  const [loadError, setLoadError] = useState<string>('');
+  const [reloadTick, setReloadTick] = useState<number>(0);
   const editSnapshotRef = useRef<SlidePage[] | null>(null);
   const bundleRef = useRef<SlideDeckBundle>(bundle);
   bundleRef.current = bundle;
@@ -340,7 +428,7 @@ export default function SlidesApp({
     }
     window.addEventListener('resize', updateFit);
     return () => window.removeEventListener('resize', updateFit);
-  }, [viewMode, rightPanel, showNotes]);
+  }, [viewMode, rightPanel, showNotes, loadedDeckId, galleryMode]);
 
   // Sync incoming Drive payload if another deck is opened while Slides is mounted
   useEffect(() => {
@@ -348,7 +436,6 @@ export default function SlidesApp({
       setGalleryMode('editor');
     }
     if (data?.id && data.id !== activeDeckId) {
-      if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
       setActiveDeckId(data.id);
       setTitle(data.name || 'Apresentação sem título');
       setUndoStack([]);
@@ -379,90 +466,231 @@ export default function SlidesApp({
     };
   }, [activeDeckId]);
 
+  const flushPendingSave = useCallback(() => {
+    if (saveTimeoutRef.current) {
+      clearTimeout(saveTimeoutRef.current);
+      saveTimeoutRef.current = null;
+    }
+    const pending = pendingSaveRef.current;
+    if (!pending) return;
+    pendingSaveRef.current = null;
+    writeStoredDeck(pending.deckId, pending.bundle, true);
+    void bridge
+      .saveFileContent(pending.deckId, encodeBase64Utf8(JSON.stringify(pending.bundle)))
+      .catch(() => undefined);
+    setSaveState('saved');
+  }, []);
+
+  useEffect(() => flushPendingSave, [flushPendingSave]);
+
+  const showDeck = useCallback((deckId: string, deck: SlideDeckBundle, remoteReady: boolean) => {
+    loadedDeckIdRef.current = deckId;
+    bundleRef.current = deck;
+    setBundle(deck);
+    setLoadedDeckId(deckId);
+    setRemoteReadyId(remoteReady ? deckId : '');
+    setLoadError('');
+    setActiveSlideIdx(0);
+    setSelectedElementId(null);
+    setEditingElementId(null);
+    setUndoStack([]);
+    setRedoStack([]);
+  }, []);
+
   useEffect(() => {
+    flushPendingSave();
+    if (loadedDeckIdRef.current === activeDeckId) return;
     let mounted = true;
-    if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
-    bridge.getFileContent(activeDeckId).then((res) => {
+    loadedDeckIdRef.current = '';
+    setLoadedDeckId('');
+    setLoadError('');
+    const load = async () => {
+      const items = await bridge.getAllDriveItems();
+      const item = items.find((i) => i.id === activeDeckId);
+      const needsRemote =
+        bridge.isRemoteDriveFile(activeDeckId) ||
+        Boolean(item?.mimeType?.startsWith('application/vnd.google-apps'));
+      const deckTitle = item?.name || title;
+      let parsed: SlideDeckBundle | null = null;
+      let fromCache = false;
+      let error = '';
+      try {
+        const res = await bridge.getFileContent(activeDeckId, { trackVersion: true });
+        fromCache = Boolean(res.fromCache);
+        if (res.success && res.data) parsed = parseDeckPayload(res.data, deckTitle);
+        else error = (res as { error?: string }).error || '';
+      } catch (err) {
+        error = errorText(err, '');
+      }
       if (!mounted) return;
-      if (res.success && res.data) {
-        try {
-          const trimmed = res.data.trim();
-          const rawJson = trimmed.startsWith('{') || trimmed.startsWith('[') ? trimmed : decodeBase64Utf8(trimmed);
-          const parsed = JSON.parse(rawJson);
-          if (parsed && Array.isArray(parsed.slides) && parsed.slides.length > 0) {
-            setBundle(parsed);
-            setActiveSlideIdx(0);
-            setSelectedElementId(null);
-            setEditingElementId(null);
-            setUndoStack([]);
-            setRedoStack([]);
-            return;
-          }
-          if (Array.isArray(parsed) && parsed.length > 0) {
-            const baseDeck = createBlankDeck(title);
-            const remotePages: SlidePage[] = parsed.map((s: SlidePage, idx: number) => ({
-              id: s.id || `remote-slide-${idx + 1}`,
-              background: s.background || '#FFFFFF',
-              layout: s.layout || 'blank',
-              notes: s.notes || '',
-              transition: s.transition || 'fade',
-              elements: Array.isArray(s.elements) ? s.elements : [],
-            }));
-            setBundle({ ...baseDeck, slides: remotePages });
-            setActiveSlideIdx(0);
-            setSelectedElementId(null);
-            setEditingElementId(null);
-            setUndoStack([]);
-            setRedoStack([]);
-            return;
-          }
-        } catch {
-          // Ignore legacy payload format and initialize fresh deck
+      const stored = readStoredDeck(activeDeckId);
+      if (needsRemote && !parsed && !stored?.dirtyLocal) {
+        setLoadError(error || 'Verifique sua conexão e a conta Google.');
+        return;
+      }
+      const picked =
+        pickDeckOnLoad(needsRemote ? (fromCache && stored ? null : parsed) : stored ? null : parsed, stored) ||
+        createBlankDeck(deckTitle);
+      let conflict: string | undefined;
+      let missingBase = false;
+      if (needsRemote && stored?.dirtyLocal && parsed && !fromCache) {
+        if (stored.base) {
+          if (bridge.getRemoteBase(activeDeckId)?.modifiedTime !== stored.base.modifiedTime) conflict = 'O arquivo mudou no Google depois destas edições.';
+          bridge.setRemoteBase(activeDeckId, stored.base);
+        } else {
+          missingBase = true;
+          conflict = 'Não dá para saber se o Google mudou desde estas edições.';
         }
       }
-      setBundle(createBlankDeck(title));
-      setActiveSlideIdx(0);
-      setSelectedElementId(null);
-      setEditingElementId(null);
-      setUndoStack([]);
-      setRedoStack([]);
+      setNotice({ id: activeDeckId, offline: fromCache, unsaved: needsRemote && Boolean(stored?.dirtyLocal), conflict });
+      showDeck(
+        activeDeckId,
+        { ...picked, slides: normalizeImageElements(picked.slides) },
+        !needsRemote || (Boolean(parsed) && !fromCache && !missingBase),
+      );
+    };
+    load().catch((err) => {
+      if (mounted) setLoadError(errorText(err, 'Tente novamente.'));
     });
     return () => {
       mounted = false;
     };
-  }, [activeDeckId]);
+  }, [activeDeckId, reloadTick]);
 
-  const handleSyncSlidesToGoogle = useCallback(async () => {
-    if (!bridge.isRemoteDriveFile(activeDeckId) || syncingCloud) return;
+  const reloadDeck = () => {
+    flushPendingSave();
+    loadedDeckIdRef.current = '';
+    setLoadedDeckId('');
+    setReloadTick((n) => n + 1);
+  };
+
+  const discardAndReload = async () => {
+    const deckId = activeDeckId;
+    const confirmed = await confirmWorkspaceAction({
+      title: 'Descartar edições locais?',
+      description: 'As edições que só existem neste dispositivo serão trocadas pela versão do Google.',
+      confirmLabel: 'Descartar e recarregar',
+      danger: true,
+    });
+    if (!confirmed) return;
+    flushPendingSave();
+    const stored = readStoredDeck(deckId);
+    if (stored) writeStoredDeck(deckId, stored.bundle, false);
+    reloadDeck();
+  };
+
+  const canSyncRemote =
+    bridge.isRemoteDriveFile(activeDeckId) &&
+    loadedDeckId === activeDeckId &&
+    remoteReadyId === activeDeckId;
+
+  const saveDeckAsCopy = async (deckId: string) => {
+    const deck = bundleRef.current;
+    const synced = JSON.stringify(deck.slides);
+    const items = await bridge.getAllDriveItems();
+    const created = await bridge.createDriveDocument(
+      'slide',
+      `Cópia de ${title}`,
+      null,
+      items.find((i) => i.id === deckId)?.accountId,
+    );
+    if (!created) return;
+    markCreatedInApp(created.id);
+    await bridge.getFileContent(created.id, { trackVersion: true }).catch(() => undefined);
+    writeStoredDeck(created.id, deck, true);
+    let ok = false;
+    let failure = '';
+    try {
+      ok = await bridge.syncSlidesToGoogle(created.id, deck.slides, created.name);
+    } catch (err) {
+      failure = errorText(err, '');
+    }
+    // Edits made while the copy was uploading move to the new deck.
+    flushPendingSave();
+    const stillOpen = loadedDeckIdRef.current === deckId;
+    const latest = stillOpen ? bundleRef.current : readStoredDeck(deckId)?.bundle ?? deck;
+    const changed = JSON.stringify(latest.slides) !== synced;
+    const base = bridge.getRemoteBase(created.id);
+    if (ok) markOurRemoteVersion(created.id, base?.modifiedTime);
+    writeStoredDeck(created.id, latest, !ok || changed, base);
+    if (ok) localStorage.removeItem(deckStorageKey(deckId));
+    setDriveDecks((prev) => [created, ...prev]);
+    if (stillOpen) {
+      showDeck(created.id, latest, true);
+      setNotice({ id: created.id });
+      setActiveDeckId(created.id);
+      setTitle(created.name);
+    }
+    showToast?.(
+      !ok
+        ? failure || 'Cópia criada no Drive, mas o conteúdo ficou só neste dispositivo.'
+        : changed
+          ? `Salvo como "${created.name}". Salve de novo para enviar as últimas edições.`
+          : `Salvo como "${created.name}" no Google Slides`,
+    );
+  };
+
+  const handleSaveAsNew = async () => {
+    if (syncingCloud || loadedDeckIdRef.current !== activeDeckId) return;
     setSyncingCloud(true);
     try {
-      const ok = await bridge.syncSlidesToGoogle(activeDeckId, bundleRef.current.slides, title);
-      if (ok) {
-        showToast?.('Apresentação salva diretamente no Google Slides');
-      }
-    } catch {
-      showToast?.('Não foi possível salvar no Google Slides. Verifique sua conexão.');
+      flushPendingSave();
+      await saveDeckAsCopy(activeDeckId);
+    } catch (err) {
+      showToast?.(errorText(err, 'Não foi possível salvar a cópia no Google Slides.'));
     } finally {
       setSyncingCloud(false);
     }
-  }, [activeDeckId, syncingCloud, title, showToast]);
+  };
+
+  const handleSyncSlidesToGoogle = async () => {
+    const deckId = activeDeckId;
+    if (!canSyncRemote || syncingCloud || loadedDeckIdRef.current !== deckId) return;
+    setSyncingCloud(true);
+    try {
+      flushPendingSave();
+      const deck = bundleRef.current;
+      const synced = JSON.stringify(deck.slides);
+
+      if (wasCreatedInApp(deckId) && isOurRemoteVersion(deckId, bridge.getRemoteBase(deckId)?.modifiedTime)) {
+        if (await bridge.syncSlidesToGoogle(deckId, deck.slides, title)) {
+          const base = bridge.getRemoteBase(deckId);
+          markOurRemoteVersion(deckId, base?.modifiedTime);
+          const stored = readStoredDeck(deckId);
+          if (stored) {
+            writeStoredDeck(deckId, stored.bundle, JSON.stringify(stored.bundle.slides) !== synced, base);
+          }
+          setNotice({ id: deckId });
+          showToast?.('Apresentação salva diretamente no Google Slides');
+        }
+        return;
+      }
+
+      const confirmed = await confirmWorkspaceAction({
+        title: 'Salvar como nova apresentação?',
+        description:
+          'Sobrescrever a original apagaria tabelas, gráficos, anotações e layouts. Suas edições vão para uma cópia e a original fica intacta.',
+        confirmLabel: 'Salvar cópia',
+      });
+      if (confirmed) await saveDeckAsCopy(deckId);
+    } catch (err) {
+      if (isStaleSyncError(err)) setNotice({ id: deckId, conflict: (err as Error).message });
+      showToast?.(errorText(err, 'Não foi possível salvar no Google Slides. Verifique sua conexão.'));
+    } finally {
+      setSyncingCloud(false);
+    }
+  };
 
   // Persist deck changes automatically to GASBridge
   const scheduleSave = useCallback(
     (nextBundle: SlideDeckBundle) => {
+      if (loadedDeckIdRef.current !== activeDeckId) return;
       setSaveState('saving');
       if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
-      saveTimeoutRef.current = setTimeout(async () => {
-        try {
-          const encoded = encodeBase64Utf8(JSON.stringify(nextBundle));
-          await bridge.saveFileContent(activeDeckId, encoded);
-          setSaveState('saved');
-        } catch {
-          setSaveState('saved');
-        }
-      }, 650);
+      pendingSaveRef.current = { deckId: activeDeckId, bundle: nextBundle };
+      saveTimeoutRef.current = setTimeout(flushPendingSave, 650);
     },
-    [activeDeckId]
+    [activeDeckId, flushPendingSave]
   );
 
   const commitSlides = useCallback(
@@ -609,41 +837,9 @@ export default function SlidesApp({
   // Keyboard shortcuts (Editor & Presentation mode)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (galleryMode === 'gallery') {
-    return (
-      <WorkspaceFileGallery
-        appType="slide"
-        items={driveDecks}
-        onOpenItem={(item) => {
-          setActiveDeckId(item.id);
-          setTitle(item.name);
-          setActiveSlideIdx(0);
-          setUndoStack([]);
-          setRedoStack([]);
-          setSelectedElementId(null);
-          setEditingElementId(null);
-          setGalleryMode('editor');
-        }}
-        onCreateBlank={handleCreateBlankDeck}
-        onCreateFromTemplate={handleCreateDeckFromTemplate}
-        onDeleteItem={async (item) => {
-          const ok = await bridge.trashDriveItem(item.id);
-          if (ok) {
-            setDriveDecks((prev) => prev.filter((d) => d.id !== item.id));
-            toast(`"${item.name}" movido para a lixeira`);
-          }
-        }}
-        onRefreshItems={async () => {
-          const items = await bridge.getAllDriveItems();
-          setDriveDecks(items.filter((i) => i.type === 'slide' && !i.trashed));
-        }}
-        onClose={onClose}
-        isDarkMode={isDarkMode}
-      />
-    );
-  }
+      if (galleryMode === 'gallery') return;
 
-  if (isPresenting) {
+      if (isPresenting) {
         if (e.key === 'Escape') {
           setIsPresenting(false);
           setLaserActive(false);
@@ -692,7 +888,7 @@ export default function SlidesApp({
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isPresenting, presentableIndices.length, selectedElement, editingElementId, handleUndo, handleRedo]);
+  }, [galleryMode, isPresenting, presentableIndices.length, selectedElement, editingElementId, handleUndo, handleRedo]);
 
   // Presentation Timer
   useEffect(() => {
@@ -705,25 +901,41 @@ export default function SlidesApp({
   }, [isPresenting]);
 
   const commitDeckTitle = async () => {
+    const deckId = activeDeckId;
     const clean = title.trim() || 'Apresentação sem título';
     setTitle(clean);
-    if (activeDeckId) {
-      try {
-        const ok = await bridge.renameDriveItem(activeDeckId, clean);
-        if (ok) {
-          toast(`Apresentação renomeada para "${clean}"`);
-        }
-      } catch {
-        toast('Não foi possível renomear a apresentação no Drive.');
+    const previous = driveDecks.find((d) => d.id === deckId)?.name;
+    if (!deckId || previous === clean) return;
+    try {
+      const before = bridge.getRemoteBase(deckId)?.modifiedTime;
+      const ok = await bridge.renameDriveItem(deckId, clean);
+      if (!ok) {
+        if (previous) setTitle(previous);
+        return;
       }
+      const stored = readStoredDeck(deckId);
+      if (stored?.dirtyLocal && before && stored.base?.modifiedTime === before) {
+        writeStoredDeck(deckId, stored.bundle, true, bridge.getRemoteBase(deckId));
+      }
+      if (isOurRemoteVersion(deckId, before)) markOurRemoteVersion(deckId, bridge.getRemoteBase(deckId)?.modifiedTime);
+      setDriveDecks((prev) => prev.map((d) => (d.id === deckId ? { ...d, name: clean } : d)));
+      toast(`Apresentação renomeada para "${clean}"`);
+    } catch (err) {
+      if (previous) setTitle(previous);
+      toast(errorText(err, 'Não foi possível renomear a apresentação no Drive.'));
     }
   };
 
   const handleToggleStar = async () => {
     const next = !isStarred;
-    setIsStarred(next);
-    await bridge.setStarredDriveItem(activeDeckId, next);
-    toast(next ? 'Adicionado aos itens com estrela' : 'Removido dos itens com estrela');
+    try {
+      const ok = await bridge.setStarredDriveItem(activeDeckId, next);
+      if (!ok) return;
+      setIsStarred(next);
+      toast(next ? 'Adicionado aos itens com estrela' : 'Removido dos itens com estrela');
+    } catch (err) {
+      toast(errorText(err, 'Não foi possível atualizar o favorito.'));
+    }
   };
 
   // Slide Operations
@@ -769,19 +981,50 @@ export default function SlidesApp({
     toast(target.skipped ? `Slide ${idx + 1} incluído na apresentação` : `Slide ${idx + 1} marcado para pular`);
   };
 
+  const createDeckFile = async (name: string, deck: SlideDeckBundle) => {
+    try {
+      flushPendingSave();
+      const item = await bridge.createDriveDocument('slide', name);
+      if (!item) return;
+      const remote = bridge.isRemoteDriveFile(item.id);
+      markCreatedInApp(item.id);
+      if (remote) await bridge.getFileContent(item.id, { trackVersion: true }).catch(() => undefined);
+      writeStoredDeck(item.id, deck, remote);
+      await bridge.saveFileContent(item.id, encodeBase64Utf8(JSON.stringify(deck)));
+      setDriveDecks((prev) => [item, ...prev]);
+      showDeck(item.id, deck, true);
+      setActiveDeckId(item.id);
+      setTitle(item.name);
+      setGalleryMode('editor');
+      if (!remote) {
+        toast(`Apresentação "${item.name}" criada neste dispositivo`);
+        return;
+      }
+      let ok = false;
+      try {
+        ok = await bridge.syncSlidesToGoogle(item.id, deck.slides, item.name);
+      } catch (err) {
+        toast(errorText(err, 'Não foi possível salvar no Google Slides.'));
+        return;
+      }
+      if (ok) {
+        const base = bridge.getRemoteBase(item.id);
+        markOurRemoteVersion(item.id, base?.modifiedTime);
+        const latest = readStoredDeck(item.id)?.bundle ?? deck;
+        writeStoredDeck(item.id, latest, JSON.stringify(latest.slides) !== JSON.stringify(deck.slides), base);
+      }
+      toast(
+        ok
+          ? `Apresentação "${item.name}" criada e salva no Google Slides`
+          : 'Apresentação criada no Drive, mas o conteúdo ficou só neste dispositivo.'
+      );
+    } catch (err) {
+      toast(errorText(err, 'Não foi possível criar a apresentação.'));
+    }
+  };
+
   const handleMakeDeckCopy = async () => {
-    const copyName = `Cópia de ${title}`;
-    const newItem = await bridge.createDriveDocument('slide', copyName);
-    const clonedBundle: SlideDeckBundle = JSON.parse(JSON.stringify(bundle));
-    await bridge.saveFileContent(newItem.id, encodeBase64Utf8(JSON.stringify(clonedBundle)));
-    setDriveDecks((prev) => [newItem, ...prev]);
-    setActiveDeckId(newItem.id);
-    setTitle(newItem.name);
-    setBundle(clonedBundle);
-    setActiveSlideIdx(0);
-    setUndoStack([]);
-    setRedoStack([]);
-    toast(`Cópia "${copyName}" criada no Drive`);
+    await createDeckFile(`Cópia de ${title}`, JSON.parse(JSON.stringify(bundle)) as SlideDeckBundle);
   };
 
   const handleApplyLayout = (layout: SlideLayoutId) => {
@@ -1029,32 +1272,24 @@ export default function SlidesApp({
   // Tasks integration
   const handleExportNotesToTasks = async () => {
     const notesText = activeSlide.notes.trim() || `Revisar Slide ${activeSlideIdx + 1}: ${title}`;
-    const result = await bridge.createTask(notesText, `Origem: ${title} · Slide ${activeSlideIdx + 1}`);
-    if (onUpdateTasks && data?.tasks && result.task) {
-      onUpdateTasks([result.task, ...data.tasks]);
+    try {
+      const result = await bridge.createTask(notesText, `Origem: ${title} · Slide ${activeSlideIdx + 1}`);
+      if (!result.success) return;
+      if (onUpdateTasks && data?.tasks && result.task) {
+        onUpdateTasks([result.task, ...data.tasks]);
+      }
+      toast('Ação enviada para o Google Tarefas');
+    } catch (err) {
+      toast(errorText(err, 'Não foi possível criar a tarefa.'));
     }
-    toast('Ação enviada para o Google Tarefas');
   };
 
   const handleCreateBlankDeck = async () => {
     const deckTitle = 'Apresentação sem título';
-    const newItem = await bridge.createDriveDocument('slide', deckTitle);
-    const createdBundle = createBlankDeck(deckTitle);
-    const encoded = encodeBase64Utf8(JSON.stringify(createdBundle));
-    await bridge.saveFileContent(newItem.id, encoded);
-    setDriveDecks((prev) => [newItem, ...prev]);
-    setActiveDeckId(newItem.id);
-    setTitle(newItem.name);
-    setBundle(createdBundle);
-    setActiveSlideIdx(0);
-    setUndoStack([]);
-    setRedoStack([]);
-    setGalleryMode('editor');
-    toast(`Apresentação "${newItem.name}" criada`);
+    await createDeckFile(deckTitle, createBlankDeck(deckTitle));
   };
 
   const handleCreateDeckFromTemplate = async (tpl: WorkspaceTemplateOption) => {
-    const newItem = await bridge.createDriveDocument('slide', tpl.title);
     const createdBundle = createBlankDeck(tpl.title);
     if (createdBundle.slides[0]?.elements?.[0]) {
       createdBundle.slides[0].elements[0].content = tpl.title;
@@ -1062,17 +1297,7 @@ export default function SlidesApp({
     if (createdBundle.slides[0]?.elements?.[1]) {
       createdBundle.slides[0].elements[1].content = tpl.subtitle;
     }
-    const encoded = encodeBase64Utf8(JSON.stringify(createdBundle));
-    await bridge.saveFileContent(newItem.id, encoded);
-    setDriveDecks((prev) => [newItem, ...prev]);
-    setActiveDeckId(newItem.id);
-    setTitle(newItem.name);
-    setBundle(createdBundle);
-    setActiveSlideIdx(0);
-    setUndoStack([]);
-    setRedoStack([]);
-    setGalleryMode('editor');
-    toast(`Apresentação "${tpl.title}" criada`);
+    await createDeckFile(tpl.title, createdBundle);
   };
 
   const handleOpenShareModal = async () => {
@@ -1089,18 +1314,26 @@ export default function SlidesApp({
 
   const handleAddSharePermission = async () => {
     if (!shareEmail.trim() || !shareEmail.includes('@')) return;
-    await bridge.addDrivePermission(activeDeckId, shareEmail.trim(), shareRole);
-    const updated = await bridge.getFilePermissions(activeDeckId);
-    setPermissions(updated);
-    setShareEmail('');
-    toast('Permissão adicionada');
+    try {
+      const ok = await bridge.addDrivePermission(activeDeckId, shareEmail.trim(), shareRole);
+      if (!ok) return;
+      setPermissions(await bridge.getFilePermissions(activeDeckId));
+      setShareEmail('');
+      toast('Permissão adicionada');
+    } catch (err) {
+      toast(errorText(err, 'Não foi possível compartilhar a apresentação.'));
+    }
   };
 
   const handleRemoveSharePermission = async (email: string) => {
-    await bridge.removeDrivePermission(activeDeckId, email);
-    const updated = await bridge.getFilePermissions(activeDeckId);
-    setPermissions(updated);
-    toast(`Acesso removido para ${email}`);
+    try {
+      const ok = await bridge.removeDrivePermission(activeDeckId, email);
+      if (!ok) return;
+      setPermissions(await bridge.getFilePermissions(activeDeckId));
+      toast(`Acesso removido para ${email}`);
+    } catch (err) {
+      toast(errorText(err, 'Não foi possível remover o acesso.'));
+    }
   };
 
   const deckStats = useMemo(() => computeDeckStats(slides), [slides]);
@@ -1285,10 +1518,14 @@ export default function SlidesApp({
         onCreateBlank={handleCreateBlankDeck}
         onCreateFromTemplate={handleCreateDeckFromTemplate}
         onDeleteItem={async (item) => {
-          const ok = await bridge.trashDriveItem(item.id);
-          if (ok) {
-            setDriveDecks((prev) => prev.filter((d) => d.id !== item.id));
-            toast(`"${item.name}" movido para a lixeira`);
+          try {
+            const ok = await bridge.trashDriveItem(item.id);
+            if (ok) {
+              setDriveDecks((prev) => prev.filter((d) => d.id !== item.id));
+              toast(`"${item.name}" movido para a lixeira`);
+            }
+          } catch (err) {
+            toast(errorText(err, 'Não foi possível mover para a lixeira.'));
           }
         }}
         onRefreshItems={async () => {
@@ -1298,6 +1535,33 @@ export default function SlidesApp({
         onClose={onClose}
         isDarkMode={isDarkMode}
       />
+    );
+  }
+
+  if (loadedDeckId !== activeDeckId) {
+    return (
+      <div className={`flex flex-col h-full items-center justify-center gap-3 p-6 text-center text-sm ${bgMain}`}>
+        {loadError ? (
+          <>
+            <p role="alert">Não foi possível carregar "{title}". {loadError}</p>
+            <button
+              type="button"
+              onClick={reloadDeck}
+              className="px-4 py-2 rounded-full bg-[#1A73E8] text-white text-xs font-semibold"
+            >
+              Tentar de novo
+            </button>
+          </>
+        ) : (
+          <p role="status">Carregando "{title}"...</p>
+        )}
+        <button type="button" onClick={() => setGalleryMode('gallery')} className="text-xs underline">
+          Voltar para a galeria
+        </button>
+        <button type="button" onClick={onClose} className="text-xs underline">
+          Fechar
+        </button>
+      </div>
     );
   }
 
@@ -1585,7 +1849,17 @@ export default function SlidesApp({
               )}
             </div>
 
-            {bridge.isRemoteDriveFile(activeDeckId) && (
+            {bridge.isRemoteDriveFile(activeDeckId) && !canSyncRemote && (
+              <button
+                type="button"
+                onClick={reloadDeck}
+                className="px-2.5 py-1.5 rounded-full border border-amber-500/60 text-xs font-semibold whitespace-nowrap"
+              >
+                Recarregar do Google
+              </button>
+            )}
+
+            {canSyncRemote && (
               <button
                 type="button"
                 data-testid="slides-cloud-sync-btn"
@@ -2166,6 +2440,14 @@ export default function SlidesApp({
           </div>
         )}
       </div>
+
+      {notice.id === activeDeckId && (
+        <SyncNotice
+          notice={notice}
+          onDiscard={() => void discardAndReload()}
+          onSaveAsNew={() => void handleSaveAsNew()}
+        />
+      )}
 
       {/* MAIN WORKSPACE BODY */}
       <div className="flex-1 flex flex-col-reverse md:flex-row overflow-hidden relative">
@@ -3151,8 +3433,8 @@ export default function SlidesApp({
                           ? 'Qualquer pessoa com o link pode acessar'
                           : 'Acesso restrito a convidados'
                       );
-                    } catch {
-                      toast('Não foi possível atualizar o acesso geral no Drive.');
+                    } catch (err) {
+                      toast(errorText(err, 'Não foi possível atualizar o acesso geral no Drive.'));
                     }
                   }}
                   className={`flex-1 min-w-[160px] rounded-lg border px-2.5 py-1.5 text-xs outline-none ${
@@ -3177,8 +3459,8 @@ export default function SlidesApp({
                         if (!ok) return;
                         setGeneralRole(nextRole);
                         toast('Permissão do link atualizada');
-                      } catch {
-                        toast('Não foi possível atualizar a permissão no Drive.');
+                      } catch (err) {
+                        toast(errorText(err, 'Não foi possível atualizar a permissão no Drive.'));
                       }
                     }}
                     className={`rounded-lg border px-2.5 py-1.5 text-xs outline-none ${
@@ -3197,9 +3479,13 @@ export default function SlidesApp({
               <button
                 type="button"
                 onClick={async () => {
-                  const link = await bridge.getDriveShareLink(activeDeckId);
-                  navigator.clipboard?.writeText(link).catch(() => {});
-                  toast('Link da apresentação copiado');
+                  try {
+                    const link = await bridge.getDriveShareLink(activeDeckId);
+                    await navigator.clipboard.writeText(link);
+                    toast('Link da apresentação copiado');
+                  } catch (err) {
+                    toast(errorText(err, 'Não foi possível copiar o link.'));
+                  }
                 }}
                 className="px-3.5 py-1.5 rounded-full border border-[#1A73E8] text-[#1A73E8] text-xs font-medium hover:bg-[#1A73E8]/10"
               >

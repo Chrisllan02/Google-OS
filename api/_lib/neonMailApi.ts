@@ -5,7 +5,7 @@ import {
   type IdTokenVerifier,
   type RequestHeaders,
 } from './gemini.ts';
-import { createSlidingWindowRateLimiter } from '../../utils/perfUtils';
+import { createSlidingWindowRateLimiter } from '../../utils/perfUtils.ts';
 import { getNeonDb, getNeonStatus } from '../../db/client.ts';
 import type { NeonEnvSource } from '../../db/env.ts';
 import {
@@ -396,8 +396,9 @@ export async function handleNeonMailApiRequest(
       };
     }
 
-    // DELETE /api/db/mail?accountId=...
-    const accountId = asTrimmedString(query.get('accountId'), 256);
+    // DELETE /api/db/mail { accountId }
+    const bodyObj = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const accountId = asTrimmedString(bodyObj.accountId, 256);
     if (!accountId) {
       return { status: 400, body: { error: 'Informe o identificador da conta para remover.' } };
     }

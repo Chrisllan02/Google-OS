@@ -12,7 +12,12 @@ import { GoogleIcons } from '../GoogleIcons';
 import { bridge, Permission } from '../../utils/GASBridge';
 import type { EnrichedDriveItem } from '../../utils/driveLogic';
 import { formatShortAccountTag, pickAccountColor } from '../../utils/accountsStore';
-import WorkspaceFileGallery, { type WorkspaceTemplateOption } from './WorkspaceFileGallery';
+import WorkspaceFileGallery, {
+  SyncNotice,
+  isStaleSyncError,
+  type SyncNoticeState,
+  type WorkspaceTemplateOption,
+} from './WorkspaceFileGallery';
 import { encodeBase64Utf8, escapeHtml, sanitizeSafeUrl } from '../../utils/sanitize';
 import { fastClone } from '../../utils/perfUtils';
 import {
@@ -53,7 +58,11 @@ import {
   toggleResolveSheetComment,
   addSheetCommentReply,
   deleteSheetComment,
+  pickSpreadsheetOnLoad,
 } from '../../utils/sheetsLogic';
+import { DEFAULT_PAGE_SETUP, markOurRemoteVersion, isOurRemoteVersion } from '../../utils/docsLogic';
+import type { RemoteBase } from '../../utils/GASBridge';
+import { confirmWorkspaceAction } from '../../utils/workspaceConfirm';
 import type { AppOpenPayload, CalendarEvent, DashboardData, TaskItem } from '../../utils/GASBridge';
 import MinimalSelect from '../MinimalSelect';
 import { pluralizePt } from '../../utils/ptFormat';
@@ -227,6 +236,45 @@ function parseRemoteSpreadsheetDoc(
   }
 }
 
+type StoredSpreadsheet = SpreadsheetDocument & { dirtyLocal?: boolean; base?: RemoteBase | null };
+
+const sheetStorageKey = (id: string) => `workspace_sheet_doc_v2_${id}`;
+const PLACEHOLDER_SHEET_ID = 'sheet_loading';
+
+function readStoredSheet(id: string): StoredSpreadsheet | null {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(sheetStorageKey(id)) || 'null');
+    return parsed && Array.isArray(parsed.sheets) && parsed.sheets.length > 0 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredSheet(doc: SpreadsheetDocument, dirtyLocal: boolean, base?: RemoteBase | null): void {
+  const prev = readStoredSheet(doc.id);
+  // The base is fixed when a copy becomes dirty; reopening must never move it forward.
+  const nextBase = !dirtyLocal
+    ? null
+    : base !== undefined
+    ? base
+    : prev?.dirtyLocal
+    ? prev.base ?? null
+    : bridge.getRemoteBase(doc.id);
+  try {
+    localStorage.setItem(
+      sheetStorageKey(doc.id),
+      JSON.stringify({ ...doc, dirtyLocal, base: nextBase, updatedAt: new Date().toISOString() }),
+    );
+  } catch {
+    // ignore
+  }
+}
+
+const stripStored = ({ dirtyLocal: _dirty, base: _base, ...doc }: StoredSpreadsheet): SpreadsheetDocument => doc;
+
+const errorText = (err: unknown, fallback: string) =>
+  err instanceof Error && err.message ? err.message : fallback;
+
 export default function SheetsApp({
   onClose,
   data,
@@ -253,20 +301,22 @@ export default function SheetsApp({
   );
 
   const [doc, setDoc] = useState<SpreadsheetDocument>(() => {
-    try {
-      const saved = localStorage.getItem(`workspace_sheet_doc_v2_${initialFileId}`);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (parsed && Array.isArray(parsed.sheets) && parsed.sheets.length > 0) {
-          return parsed;
-        }
-      }
-    } catch {
-      // ignore
-    }
-    return createBlankSpreadsheet(initialFileId, initialFileName);
+    if (data?.id) return createBlankSpreadsheet(PLACEHOLDER_SHEET_ID, initialFileName);
+    const stored = readStoredSheet(initialFileId);
+    if (!stored) return createBlankSpreadsheet(initialFileId, initialFileName);
+    return stripStored(stored);
   });
-
+  const [pendingOpen, setPendingOpen] = useState<{
+    id: string;
+    name: string;
+    starred: boolean;
+    error?: string;
+  } | null>(() => (data?.id ? { id: data.id, name: initialFileName, starred: false } : null));
+  const [loadedRemoteId, setLoadedRemoteId] = useState<string>('');
+  const [notice, setNotice] = useState<SyncNoticeState>({ id: '' });
+  const loadedDocRef = useRef<SpreadsheetDocument>(doc);
+  const baseSheetsRef = useRef<SheetTab[]>(doc.sheets);
+  const pendingSaveRef = useRef<SpreadsheetDocument | null>(null);
   const [activeSheetId, setActiveSheetId] = useState<string>(() => doc.sheets[0]?.id || 'tab_1');
   const [driveSheets, setDriveSheets] = useState<EnrichedDriveItem[]>([]);
   const [saveState, setSaveState] = useState<'saved' | 'saving'>('saved');
@@ -386,107 +436,152 @@ export default function SheetsApp({
     void loadDriveSheets();
   }, [loadDriveSheets]);
 
-  useEffect(() => {
-    if (!data?.id) return;
-    setGalleryMode('editor');
-    if (data.id === doc.id) return;
-    let cancelled = false;
+  const flushPendingSave = useCallback(() => {
     if (saveTimerRef.current) {
       clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
     }
+    const pending = pendingSaveRef.current;
+    if (!pending) return;
+    pendingSaveRef.current = null;
+    writeStoredSheet(
+      pending,
+      Boolean(readStoredSheet(pending.id)?.dirtyLocal) || pending.sheets !== baseSheetsRef.current,
+    );
+    void bridge
+      .updateDriveItemMeta(pending.id, {
+        name: pending.title,
+        isStarred: Boolean(pending.starred),
+        date: 'Editado agora',
+        modifiedIso: new Date().toISOString(),
+      })
+      ?.catch?.(() => undefined);
+  }, []);
 
-    const loadSheet = async () => {
-      // For remote Google Sheets, prefer fresh remote multi-tab grid before falling back to local cache
-      if (bridge.isRemoteDriveFile(data.id)) {
-        try {
-          const remoteRes = await bridge.getFileContent(data.id);
-          if (!cancelled && remoteRes.success && remoteRes.data) {
-            const nextDoc = parseRemoteSpreadsheetDoc(
-              data.id,
-              data.name || 'Planilha Google',
-              remoteRes.data
-            );
-            if (nextDoc) {
-              setDoc(nextDoc);
-              setActiveSheetId(nextDoc.sheets[0].id);
-              setUndoStack([]);
-              setRedoStack([]);
-              setEditingCellId(null);
-              return;
-            }
-          }
-        } catch {
-          // fallback to local cache below
-        }
-      }
+  const showLoadedDoc = useCallback((next: SpreadsheetDocument, remoteLoaded: boolean) => {
+    flushPendingSave();
+    loadedDocRef.current = next;
+    baseSheetsRef.current = next.sheets;
+    setLoadedRemoteId(remoteLoaded ? next.id : '');
+    setDoc(next);
+    setActiveSheetId(next.sheets[0].id);
+    setUndoStack([]);
+    setRedoStack([]);
+    setEditingCellId(null);
+    setPendingOpen(null);
+  }, [flushPendingSave]);
 
-      if (cancelled) return;
-      try {
-        const saved = localStorage.getItem(`workspace_sheet_doc_v2_${data.id}`);
-        if (saved) {
-          const parsed = JSON.parse(saved);
-          if (parsed && Array.isArray(parsed.sheets) && parsed.sheets.length > 0) {
-            setDoc(parsed);
-            setActiveSheetId(parsed.sheets[0].id);
-            setUndoStack([]);
-            setRedoStack([]);
-            setEditingCellId(null);
-            return;
-          }
-        }
-      } catch {
-        // ignore
-      }
-      const nextDoc = createBlankSpreadsheet(data.id, data.name || 'Planilha sem título');
-      setDoc(nextDoc);
-      setActiveSheetId(nextDoc.sheets[0].id);
-      setUndoStack([]);
-      setRedoStack([]);
+  const openSpreadsheet = useCallback(
+    async (id: string, name: string, starred = false) => {
+      const reqId = ++switchReqIdRef.current;
+      flushPendingSave();
       setEditingCellId(null);
-    };
+      setPendingOpen({ id, name, starred });
+      let error = '';
+      let remoteDoc: SpreadsheetDocument | null = null;
+      let fromCache = false;
+      let truncated = false;
+      let needsRemote = bridge.isRemoteDriveFile(id);
+      try {
+        const items = await bridge.getAllDriveItems();
+        const item = items.find((i) => i.id === id);
+        needsRemote = needsRemote || Boolean(item?.mimeType?.startsWith('application/vnd.google-apps'));
+        starred = starred || Boolean(item?.isStarred);
+        if (needsRemote) {
+          const res = await bridge.getFileContent(id, { trackVersion: true });
+          if (res.success && res.data) {
+            remoteDoc = parseRemoteSpreadsheetDoc(id, name, res.data, starred);
+            fromCache = Boolean(res.fromCache);
+            truncated = Boolean(remoteDoc && (JSON.parse(res.data) as { truncated?: boolean }).truncated);
+          } else {
+            error = (res as { error?: string }).error || '';
+          }
+        }
+      } catch (err) {
+        error = errorText(err, '');
+      }
+      if (switchReqIdRef.current !== reqId) return;
 
-    void loadSheet();
-    return () => {
-      cancelled = true;
-    };
-  }, [data?.id, data?.name, doc.id]);
+      const stored = readStoredSheet(id);
+      let conflict: string | undefined;
+      let missingBase = false;
+      if (needsRemote && stored?.dirtyLocal && remoteDoc && !fromCache) {
+        if (stored.base) {
+          if (bridge.getRemoteBase(id)?.modifiedTime !== stored.base.modifiedTime) conflict = 'O arquivo mudou no Google depois destas edições.';
+          bridge.setRemoteBase(id, stored.base);
+        } else {
+          missingBase = true;
+          conflict = 'Não dá para saber se o Google mudou desde estas edições.';
+        }
+      }
+      setNotice({ id, offline: fromCache, truncated, unsaved: needsRemote && Boolean(stored?.dirtyLocal), conflict });
+      if (remoteDoc) {
+        const base = fromCache && stored ? { ...stored, dirtyLocal: true } : stored;
+        showLoadedDoc(stripStored(pickSpreadsheetOnLoad(remoteDoc, base) as StoredSpreadsheet), !fromCache && !missingBase);
+        return;
+      }
+      if (needsRemote && !stored?.dirtyLocal) {
+        setPendingOpen({ id, name, starred, error: error || 'Verifique sua conexão e a conta Google.' });
+        return;
+      }
+      if (needsRemote) notify('Sem acesso ao Google Sheets. Mostrando sua cópia local não salva.');
+      if (stored) {
+        showLoadedDoc(stripStored(stored), false);
+        return;
+      }
+      const blank = createBlankSpreadsheet(id, name);
+      blank.starred = starred;
+      showLoadedDoc(blank, false);
+    },
+    [flushPendingSave, showLoadedDoc, notify],
+  );
+
+  useEffect(() => {
+    if (!data?.id) return;
+    setGalleryMode('editor');
+    void openSpreadsheet(data.id, data.name || 'Planilha sem título');
+  }, [data?.id]);
+
+  const canSyncRemote = bridge.isRemoteDriveFile(doc.id) && loadedRemoteId === doc.id;
 
   const handleSyncSheetToGoogle = useCallback(async () => {
-    if (!bridge.isRemoteDriveFile(doc.id) || syncingCloud) return;
+    if (!canSyncRemote || syncingCloud) return;
     setSyncingCloud(true);
     try {
+      flushPendingSave();
+      const syncedSheets = doc.sheets;
       const ok = await bridge.syncSpreadsheetTabsToGoogle(
         doc.id,
-        doc.sheets.map((s) => ({ name: s.name, cells: s.cells })),
+        syncedSheets.map((s) => ({ name: s.name, cells: s.cells })),
         doc.title,
       );
       if (ok) {
+        const base = bridge.getRemoteBase(doc.id);
+        markOurRemoteVersion(doc.id, base?.modifiedTime);
+        const stored = readStoredSheet(doc.id);
+        if (stored) {
+          const same = JSON.stringify(stored.sheets) === JSON.stringify(syncedSheets);
+          writeStoredSheet(stripStored(stored), !same, base);
+          if (same) baseSheetsRef.current = syncedSheets;
+        }
+        setNotice((prev) => ({ id: doc.id, truncated: prev.id === doc.id && prev.truncated }));
         showToast?.(`Todas as ${pluralizePt(doc.sheets.length, 'aba', 'abas')} e estilos salvos no Google Sheets`);
       }
-    } catch {
-      showToast?.('Não foi possível salvar no Google Sheets. Verifique sua conexão.');
+    } catch (err) {
+      if (isStaleSyncError(err)) setNotice((prev) => ({ ...prev, id: doc.id, conflict: (err as Error).message }));
+      showToast?.(errorText(err, 'Não foi possível salvar no Google Sheets. Verifique sua conexão.'));
     } finally {
       setSyncingCloud(false);
     }
-  }, [doc.id, doc.title, doc.sheets, syncingCloud, showToast]);
+  }, [canSyncRemote, doc.id, doc.title, doc.sheets, syncingCloud, showToast, flushPendingSave]);
 
   useEffect(() => {
+    if (doc === loadedDocRef.current || doc.id === PLACEHOLDER_SHEET_ID) return;
     setSaveState('saving');
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-    const currentDoc = doc;
+    pendingSaveRef.current = doc;
     saveTimerRef.current = setTimeout(() => {
-      try {
-        localStorage.setItem(`workspace_sheet_doc_v2_${currentDoc.id}`, JSON.stringify(currentDoc));
-        void bridge.updateDriveItemMeta(currentDoc.id, {
-          name: currentDoc.title,
-          isStarred: Boolean(currentDoc.starred),
-          date: 'Editado agora',
-          modifiedIso: new Date().toISOString(),
-        });
-      } catch {
-        // ignore
-      }
+      flushPendingSave();
       setSaveState('saved');
     }, 320);
     return () => {
@@ -495,7 +590,9 @@ export default function SheetsApp({
         saveTimerRef.current = null;
       }
     };
-  }, [doc]);
+  }, [doc, flushPendingSave]);
+
+  useEffect(() => flushPendingSave, [flushPendingSave]);
 
   const activeCellId = useMemo(
     () => coordToCellId(selectedCoord.r, selectedCoord.c),
@@ -1173,82 +1270,26 @@ export default function SheetsApp({
   };
 
   const handleSwitchSpreadsheet = async (item: EnrichedDriveItem) => {
-    const reqId = ++switchReqIdRef.current;
-    if (saveTimerRef.current) {
-      clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = null;
-    }
-    setUndoStack([]);
-    setRedoStack([]);
-    setEditingCellId(null);
     setContextMenu(null);
     setTabMenuId(null);
     setGeneralAccess(item.generalAccess === 'anyone_with_link' ? 'anyone_with_link' : 'restricted');
     setGeneralAccessRole(item.generalRole || 'viewer');
+    await openSpreadsheet(item.id, item.name, Boolean(item.isStarred));
+  };
 
-    const saved = localStorage.getItem(`workspace_sheet_doc_v2_${item.id}`);
-    if (bridge.isRemoteDriveFile(item.id) && !saved) {
-      try {
-        const remoteRes = await bridge.getFileContent(item.id);
-        if (switchReqIdRef.current !== reqId) return;
-        if (remoteRes.success && remoteRes.data) {
-          const remoteDoc = parseRemoteSpreadsheetDoc(
-            item.id,
-            item.name,
-            remoteRes.data,
-            Boolean(item.isStarred)
-          );
-          if (remoteDoc) {
-            setDoc(remoteDoc);
-            setActiveSheetId(remoteDoc.sheets[0].id);
-            return;
-          }
-        }
-      } catch {
-        // Fallback to blank/local cache when offline
-      }
-    }
-
-    if (bridge.isRemoteDriveFile(item.id) && saved) {
-      // Refresh remote content in case there is no newer local cache or remote has real tabs
-      try {
-        const remoteRes = await bridge.getFileContent(item.id);
-        if (switchReqIdRef.current !== reqId) return;
-        if (remoteRes.success && remoteRes.data) {
-          const remoteDoc = parseRemoteSpreadsheetDoc(
-            item.id,
-            item.name,
-            remoteRes.data,
-            Boolean(item.isStarred)
-          );
-          if (remoteDoc) {
-            setDoc(remoteDoc);
-            setActiveSheetId(remoteDoc.sheets[0].id);
-            return;
-          }
-        }
-      } catch {
-        // Fallback to local cache below when offline
-      }
-    }
-
-    if (switchReqIdRef.current !== reqId) return;
-    if (saved) {
-      try {
-        const parsed = JSON.parse(saved);
-        if (parsed && Array.isArray(parsed.sheets) && parsed.sheets.length > 0) {
-          setDoc(parsed);
-          setActiveSheetId(parsed.sheets[0].id);
-          return;
-        }
-      } catch {
-        // ignore
-      }
-    }
-    const nextDoc = createBlankSpreadsheet(item.id, item.name);
-    nextDoc.starred = Boolean(item.isStarred);
-    setDoc(nextDoc);
-    setActiveSheetId(nextDoc.sheets[0].id);
+  const discardAndReload = async () => {
+    const docId = doc.id;
+    const confirmed = await confirmWorkspaceAction({
+      title: 'Descartar edições locais?',
+      description: 'As edições que só existem neste dispositivo serão trocadas pela versão do Google.',
+      confirmLabel: 'Descartar e recarregar',
+      danger: true,
+    });
+    if (!confirmed) return;
+    flushPendingSave();
+    const stored = readStoredSheet(docId);
+    if (stored) writeStoredSheet(stripStored(stored), false);
+    await openSpreadsheet(docId, doc.title, Boolean(doc.starred));
   };
 
   const handleCommitSheetTitle = async () => {
@@ -1256,14 +1297,29 @@ export default function SheetsApp({
     if (clean !== doc.title) {
       setDoc((prev) => ({ ...prev, title: clean }));
     }
+    const docId = doc.id;
+    const previous = driveSheets.find((item) => item.id === docId)?.name;
+    if (previous === clean) return;
+    const revert = () => {
+      if (previous) setDoc((prev) => (prev.id === docId ? { ...prev, title: previous } : prev));
+    };
     try {
-      const ok = await bridge.renameDriveItem(doc.id, clean);
-      if (ok) {
-        await loadDriveSheets();
-        notify(`Planilha renomeada para "${clean}"`);
+      const before = bridge.getRemoteBase(docId)?.modifiedTime;
+      const ok = await bridge.renameDriveItem(docId, clean);
+      if (!ok) {
+        revert();
+        return;
       }
-    } catch {
-      notify('Não foi possível renomear a planilha no Drive.');
+      const stored = readStoredSheet(docId);
+      if (stored?.dirtyLocal && before && stored.base?.modifiedTime === before) {
+        writeStoredSheet(stripStored(stored), true, bridge.getRemoteBase(docId));
+      }
+      if (isOurRemoteVersion(docId, before)) markOurRemoteVersion(docId, bridge.getRemoteBase(docId)?.modifiedTime);
+      await loadDriveSheets();
+      notify(`Planilha renomeada para "${clean}"`);
+    } catch (err) {
+      revert();
+      notify(errorText(err, 'Não foi possível renomear a planilha no Drive.'));
     }
   };
 
@@ -1275,35 +1331,85 @@ export default function SheetsApp({
       setDoc((prev) => ({ ...prev, starred: next }));
       await loadDriveSheets();
       notify(next ? 'Adicionado aos favoritos no Drive' : 'Removido dos favoritos');
-    } catch {
-      notify('Não foi possível atualizar favorito no Drive.');
+    } catch (err) {
+      notify(errorText(err, 'Não foi possível atualizar favorito no Drive.'));
     }
+  };
+
+  const createSheetFile = async (title: string, cells: Record<string, SheetCell>, tabs?: SheetTab[]) => {
+    try {
+      const item = await bridge.createDriveDocument('sheet', title);
+      if (!item) return false;
+      switchReqIdRef.current += 1;
+      flushPendingSave();
+      const next = createBlankSpreadsheet(item.id, item.name);
+      if (tabs) next.sheets = tabs;
+      else next.sheets[0].cells = cells;
+      const remote = bridge.isRemoteDriveFile(item.id);
+      const hasCells = next.sheets.some((s) => Object.keys(s.cells).length > 0);
+      if (remote) {
+        await bridge.getFileContent(item.id, { trackVersion: true }).catch(() => undefined);
+        markOurRemoteVersion(item.id, bridge.getRemoteBase(item.id)?.modifiedTime);
+      }
+      writeStoredSheet(next, remote && hasCells);
+      setNotice({ id: item.id });
+      showLoadedDoc(next, remote);
+      setShowTemplatesModal(false);
+      setOpenMenu(null);
+      setGalleryMode('editor');
+      await loadDriveSheets();
+      if (!remote) {
+        notify(`Planilha "${item.name}" criada neste dispositivo.`);
+      } else if (!hasCells) {
+        notify(`Planilha "${item.name}" criada no Google Drive.`);
+      } else {
+        let ok = false;
+        try {
+          ok = await bridge.syncSpreadsheetTabsToGoogle(
+            item.id,
+            next.sheets.map((s) => ({ name: s.name, cells: s.cells })),
+            item.name,
+          );
+        } catch (err) {
+          notify(errorText(err, 'Não foi possível salvar no Google Sheets.'));
+          return false;
+        }
+        if (ok) {
+          const base = bridge.getRemoteBase(item.id);
+          markOurRemoteVersion(item.id, base?.modifiedTime);
+          const latest = readStoredSheet(item.id);
+          if (latest) {
+            const same = JSON.stringify(latest.sheets) === JSON.stringify(next.sheets);
+            writeStoredSheet(stripStored(latest), !same, base);
+          }
+        }
+        notify(
+          ok
+            ? `Planilha "${item.name}" criada e salva no Google Drive.`
+            : 'Planilha criada no Drive, mas o conteúdo ficou só neste dispositivo.',
+        );
+        return ok;
+      }
+      return remote;
+    } catch (err) {
+      notify(errorText(err, 'Não foi possível criar a planilha.'));
+      return false;
+    }
+  };
+
+  const saveAsNewSpreadsheet = async () => {
+    const original = doc;
+    flushPendingSave();
+    const ok = await createSheetFile(`Cópia de ${original.title}`, {}, original.sheets);
+    const stored = readStoredSheet(original.id);
+    if (ok && stored) writeStoredSheet(stripStored(stored), false);
   };
 
   const handleCreateNewSpreadsheet = async () => {
-    const title = 'Planilha sem título';
-    const createdDriveItem = await bridge.createDriveDocument('sheet', title);
-    const newSpreadsheet = createBlankSpreadsheet(createdDriveItem.id, createdDriveItem.name);
-    localStorage.setItem(`workspace_sheet_doc_v2_${createdDriveItem.id}`, JSON.stringify(newSpreadsheet));
-    if (saveTimerRef.current) {
-      clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = null;
-    }
-    setUndoStack([]);
-    setRedoStack([]);
-    setEditingCellId(null);
-    setDoc(newSpreadsheet);
-    setActiveSheetId(newSpreadsheet.sheets[0].id);
-    await loadDriveSheets();
-    setShowTemplatesModal(false);
-    setOpenMenu(null);
-    setGalleryMode('editor');
-    notify(`Planilha "${createdDriveItem.name}" criada e salva no Google Drive.`);
+    await createSheetFile('Planilha sem título', {});
   };
 
   const handleCreateSheetFromTemplate = async (tpl: WorkspaceTemplateOption) => {
-    const createdDriveItem = await bridge.createDriveDocument('sheet', tpl.title);
-    const newSpreadsheet = createBlankSpreadsheet(createdDriveItem.id, createdDriveItem.name);
     const starterCells: Record<string, SheetCell> =
       tpl.id === 'monthly-budget'
         ? {
@@ -1334,20 +1440,7 @@ export default function SheetsApp({
             B2: { raw: selfName },
             C2: { raw: 'Em andamento' },
           };
-    newSpreadsheet.sheets[0].cells = starterCells;
-    localStorage.setItem(`workspace_sheet_doc_v2_${createdDriveItem.id}`, JSON.stringify(newSpreadsheet));
-    if (saveTimerRef.current) {
-      clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = null;
-    }
-    setUndoStack([]);
-    setRedoStack([]);
-    setEditingCellId(null);
-    setDoc(newSpreadsheet);
-    setActiveSheetId(newSpreadsheet.sheets[0].id);
-    await loadDriveSheets();
-    setGalleryMode('editor');
-    notify(`Planilha "${tpl.title}" criada`);
+    await createSheetFile(tpl.title, starterCells);
   };
 
   const handleAddSheetTab = () => {
@@ -1494,13 +1587,48 @@ export default function SheetsApp({
     tableHtml += `</table>`;
 
     const docTitle = `Relatório — ${doc.title}`;
-    const newDriveDoc = await bridge.createDriveDocument('doc', docTitle);
     const fullHtml = `<h1>${escapeHtml(docTitle)}</h1><p>Tabela sincronizada a partir da planilha <strong>${escapeHtml(doc.title)}</strong> (${escapeHtml(selectedRangeString)}):</p>${tableHtml}`;
-    await bridge.saveFileContent(newDriveDoc.id, encodeBase64Utf8(fullHtml));
     setOpenMenu(null);
-    notify('Tabela exportada para um novo Google Docs!');
-    if (onOpenApp) {
-      onOpenApp('doc', { id: newDriveDoc.id, name: newDriveDoc.name });
+    try {
+      const newDriveDoc = await bridge.createDriveDocument('doc', docTitle);
+      if (!newDriveDoc) return;
+      const bundleKey = `workspace_docs_bundle_v2_${newDriveDoc.id}`;
+      const bundle = {
+        title: newDriveDoc.name,
+        tabs: [{ id: 'tab-main', title: 'Documento', icon: '📄', html: fullHtml }],
+        comments: [],
+        versions: [],
+        pageSetup: { ...DEFAULT_PAGE_SETUP },
+        updatedAt: new Date().toISOString(),
+        dirtyLocal: true,
+      };
+      if (bridge.isRemoteDriveFile(newDriveDoc.id)) {
+        await bridge.getFileContent(newDriveDoc.id, { trackVersion: true }).catch(() => undefined);
+      }
+      localStorage.setItem(bundleKey, JSON.stringify({ ...bundle, base: bridge.getRemoteBase(newDriveDoc.id) }));
+      await bridge.saveFileContent(newDriveDoc.id, encodeBase64Utf8(fullHtml));
+      if (!bridge.isRemoteDriveFile(newDriveDoc.id)) {
+        notify('Tabela exportada para um novo documento neste dispositivo.');
+      } else {
+        let ok = false;
+        try {
+          ok = await bridge.syncDocToGoogle(newDriveDoc.id, fullHtml, newDriveDoc.name);
+          if (ok) {
+            const base = bridge.getRemoteBase(newDriveDoc.id);
+            localStorage.setItem(bundleKey, JSON.stringify({ ...bundle, base }));
+          }
+          notify(
+            ok
+              ? 'Novo Google Docs criado. A tabela vai como texto simples; a formatada fica neste dispositivo.'
+              : 'Documento criado, mas a tabela ficou só neste dispositivo.',
+          );
+        } catch (err) {
+          notify(errorText(err, 'Documento criado, mas a tabela não foi salva no Google Docs.'));
+        }
+      }
+      onOpenApp?.('doc', { id: newDriveDoc.id, name: newDriveDoc.name });
+    } catch (err) {
+      notify(errorText(err, 'Não foi possível exportar para o Google Docs.'));
     }
   };
 
@@ -1686,16 +1814,51 @@ export default function SheetsApp({
         onCreateBlank={handleCreateNewSpreadsheet}
         onCreateFromTemplate={handleCreateSheetFromTemplate}
         onDeleteItem={async (item) => {
+          try {
           const ok = await bridge.trashDriveItem(item.id);
           if (ok) {
             setDriveSheets((prev) => prev.filter((s) => s.id !== item.id));
             notify(`"${item.name}" movido para a lixeira`);
+          }
+          } catch (err) {
+            notify(errorText(err, 'Não foi possível mover para a lixeira.'));
           }
         }}
         onRefreshItems={loadDriveSheets}
         onClose={onClose}
         isDarkMode={isDarkMode}
       />
+    );
+  }
+
+  if (pendingOpen) {
+    return (
+      <div
+        className={`flex flex-col h-full w-full items-center justify-center gap-3 p-6 text-center text-sm ${
+          isDarkMode ? 'bg-[#18191C] text-[#E8EAED]' : 'bg-[#F8FAFD] text-[#202124]'
+        }`}
+      >
+        {pendingOpen.error ? (
+          <>
+            <p role="alert">Não foi possível carregar "{pendingOpen.name}". {pendingOpen.error}</p>
+            <button
+              type="button"
+              onClick={() => void openSpreadsheet(pendingOpen.id, pendingOpen.name, pendingOpen.starred)}
+              className="px-4 py-2 rounded-full bg-[#1A73E8] text-white text-xs font-semibold"
+            >
+              Tentar de novo
+            </button>
+          </>
+        ) : (
+          <p role="status">Carregando "{pendingOpen.name}"...</p>
+        )}
+        <button type="button" onClick={() => setGalleryMode('gallery')} className="text-xs underline">
+          Voltar para a galeria
+        </button>
+        <button type="button" onClick={onClose} className="text-xs underline">
+          Fechar
+        </button>
+      </div>
     );
   }
 
@@ -1863,7 +2026,17 @@ export default function SheetsApp({
               )}
             </button>
 
-            {bridge.isRemoteDriveFile(doc.id) && (
+            {bridge.isRemoteDriveFile(doc.id) && !canSyncRemote && (
+              <button
+                type="button"
+                onClick={() => void openSpreadsheet(doc.id, doc.title, Boolean(doc.starred))}
+                className="px-2.5 py-1.5 rounded-full border border-amber-500/60 text-xs font-semibold whitespace-nowrap"
+              >
+                Recarregar do Google
+              </button>
+            )}
+
+            {canSyncRemote && (
               <button
                 type="button"
                 data-testid="sheets-cloud-sync-btn"
@@ -3101,6 +3274,14 @@ export default function SheetsApp({
         )}
       </div>
 
+      {notice.id === doc.id && (
+        <SyncNotice
+          notice={notice}
+          onDiscard={() => void discardAndReload()}
+          onSaveAsNew={() => void saveAsNewSpreadsheet()}
+        />
+      )}
+
       {/* MAIN WORKSPACE: 2D SPREADSHEET GRID + LIVE CHART / COMMENTS DRAWERS */}
       <div className="flex-1 flex min-h-0 overflow-hidden relative">
         <div ref={gridContainerRef} className="flex-1 overflow-auto relative">
@@ -3483,6 +3664,12 @@ export default function SheetsApp({
                                   );
                                 })()}
                               </svg>
+                            ) : evaluated.error === '#NAME?' ||
+                              evaluated.error === '#ERROR!' ||
+                              evaluated.error === 'Erro na fórmula' ? (
+                              <span className="opacity-60" title="Fórmula que só o Google Sheets calcula">
+                                {cell?.raw}
+                              </span>
                             ) : (
                               <span>{evaluated.display}</span>
                             )}
@@ -5266,11 +5453,15 @@ export default function SheetsApp({
               <button
                 onClick={async () => {
                   if (!shareEmail.trim()) return;
-                  await bridge.addDrivePermission(doc.id, shareEmail.trim(), shareRole);
-                  const updated = await bridge.getFilePermissions(doc.id);
-                  setSharePermissions(updated);
-                  setShareEmail('');
-                  notify(`Acesso concedido para ${shareEmail.trim()}.`);
+                  try {
+                    const ok = await bridge.addDrivePermission(doc.id, shareEmail.trim(), shareRole);
+                    if (!ok) return;
+                    setSharePermissions(await bridge.getFilePermissions(doc.id));
+                    setShareEmail('');
+                    notify(`Acesso concedido para ${shareEmail.trim()}.`);
+                  } catch (err) {
+                    notify(errorText(err, 'Não foi possível compartilhar o arquivo.'));
+                  }
                 }}
                 className="px-3.5 py-2 rounded-lg bg-[#0F9D58] text-white font-semibold shrink-0"
               >
@@ -5292,10 +5483,14 @@ export default function SheetsApp({
                     {p.role !== 'owner' && (
                       <button
                         onClick={async () => {
-                          await bridge.removeDrivePermission(doc.id, p.email);
-                          const updated = await bridge.getFilePermissions(doc.id);
-                          setSharePermissions(updated);
-                          notify(`Acesso removido para ${p.email}.`);
+                          try {
+                            const ok = await bridge.removeDrivePermission(doc.id, p.email);
+                            if (!ok) return;
+                            setSharePermissions(await bridge.getFilePermissions(doc.id));
+                            notify(`Acesso removido para ${p.email}.`);
+                          } catch (err) {
+                            notify(errorText(err, 'Não foi possível remover o acesso.'));
+                          }
                         }}
                         className="p-1 rounded text-gray-400 hover:text-red-500"
                         title="Remover acesso"
@@ -5342,8 +5537,8 @@ export default function SheetsApp({
                             ? 'Qualquer pessoa com o link pode acessar.'
                             : 'Acesso alterado para Restrito.'
                         );
-                      } catch {
-                        notify('Não foi possível atualizar o acesso geral no Drive.');
+                      } catch (err) {
+                        notify(errorText(err, 'Não foi possível atualizar o acesso geral no Drive.'));
                       }
                     }}
                     aria-label="Nível de acesso geral"
@@ -5368,8 +5563,8 @@ export default function SheetsApp({
                         const roleLabel =
                           nextRole === 'editor' ? 'Editor' : nextRole === 'commenter' ? 'Comentador' : 'Leitor';
                         notify(`Link público atualizado para ${roleLabel}.`);
-                      } catch {
-                        notify('Não foi possível atualizar a permissão no Drive.');
+                      } catch (err) {
+                        notify(errorText(err, 'Não foi possível atualizar a permissão no Drive.'));
                       }
                     }}
                     aria-label="Permissão do acesso geral"
@@ -5388,9 +5583,13 @@ export default function SheetsApp({
             <div className="flex items-center justify-between pt-3 border-t border-gray-200 dark:border-white/10">
               <button
                 onClick={async () => {
-                  const link = await bridge.getDriveShareLink(doc.id);
-                  if (navigator.clipboard) await navigator.clipboard.writeText(link);
-                  notify('Link de compartilhamento copiado!');
+                  try {
+                    const link = await bridge.getDriveShareLink(doc.id);
+                    await navigator.clipboard.writeText(link);
+                    notify('Link de compartilhamento copiado!');
+                  } catch (err) {
+                    notify(errorText(err, 'Não foi possível copiar o link.'));
+                  }
                 }}
                 className="px-3 py-1.5 rounded-lg border border-gray-300 dark:border-white/15 text-xs font-semibold flex items-center gap-1.5"
               >

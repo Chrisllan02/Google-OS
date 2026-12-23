@@ -11,12 +11,12 @@ export interface LocalAIConfig {
 }
 
 export const AI_CONFIG_STORAGE_KEY = 'workspace_ai_provider_config_v1';
-export const DEFAULT_BYOK_GEMINI_MODEL = 'gemini-2.5-flash';
+export const DEFAULT_BYOK_GEMINI_MODEL = 'gemini-3.8-flash';
 
 export const BYOK_GEMINI_MODELS: Array<{ id: string; label: string; hint: string }> = [
-  { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash', hint: 'Rápido e gratuito na cota do AI Studio' },
-  { id: 'gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash Lite', hint: 'Mais leve e maior limite diário' },
-  { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro', hint: 'Raciocínio avançado para análises longas' },
+  { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', hint: 'Rápido, com cota gratuita' },
+  { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite', hint: 'Mais leve e econômico' },
+  { id: 'gemini-4-carbon', label: 'Gemini 4 Carbon', hint: 'Raciocínio avançado, só na cota paga' },
 ];
 
 export const DEFAULT_AI_CONFIG: LocalAIConfig = {
@@ -85,7 +85,10 @@ const SAFE_BYOK_MODEL_REGEX = /^[a-zA-Z0-9._-]{3,64}$/;
 export function normalizeByokModel(raw: unknown): string {
   if (typeof raw !== 'string') return DEFAULT_BYOK_GEMINI_MODEL;
   const trimmed = raw.trim();
-  return SAFE_BYOK_MODEL_REGEX.test(trimmed) ? trimmed : DEFAULT_BYOK_GEMINI_MODEL;
+  if (!SAFE_BYOK_MODEL_REGEX.test(trimmed)) return DEFAULT_BYOK_GEMINI_MODEL;
+  // gemini-2.5-* is retired; Pro goes to Flash so nobody starts paying without choosing it.
+  if (trimmed.startsWith('gemini-2.5-flash-lite')) return 'gemini-3.5-flash-lite';
+  return trimmed.startsWith('gemini-2.5-') ? DEFAULT_BYOK_GEMINI_MODEL : trimmed;
 }
 
 export function parseAIConfig(raw: string | null): LocalAIConfig {

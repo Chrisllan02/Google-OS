@@ -172,7 +172,7 @@ ${styles ? `<style>${styles}</style>` : ''}
         ref={iframeRef}
         title={title}
         srcDoc={srcDoc}
-        sandbox="allow-same-origin allow-popups"
+        sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox"
         scrolling="auto"
         className="w-full block border-0"
         style={{ height: `${frameHeight}px`, minHeight: `${MIN_FRAME_HEIGHT}px` }}

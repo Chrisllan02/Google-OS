@@ -311,6 +311,7 @@ export function formatMeetingSummaryHtml(input: MeetSummaryInput): string {
 
 export type MeetPeerMessage =
   | { type: 'knock'; name?: string }
+  | { type: 'mute' }
   | { type: 'chat'; senderName?: string; message: string }
   | { type: 'emoji'; emoji: string }
   | { type: 'status'; mic?: boolean; cam?: boolean; handRaised?: boolean; name?: string; isScreenSharing?: boolean }
@@ -338,6 +339,8 @@ export function sanitizeMeetPeerMessage(value: unknown): MeetPeerMessage | null 
       const name = trimBoundedString(raw.name, MAX_PEER_NAME_LEN) ?? undefined;
       return { type: 'knock', name };
     }
+    case 'mute':
+      return { type: 'mute' };
     case 'chat': {
       const message = trimBoundedString(raw.message, MAX_PEER_CHAT_LEN);
       if (!message) return null;
@@ -399,6 +402,11 @@ export function isOfficialMeetUrl(rawUrl: string): boolean {
   } catch {
     return false;
   }
+}
+
+export function getRealEventMeetUrl(ev: { id?: string; meetLink?: string; isDemo?: boolean }): string | null {
+  if (ev.isDemo || !ev.meetLink || ev.id?.startsWith('ev_')) return null;
+  return isOfficialMeetUrl(ev.meetLink) ? ev.meetLink : null;
 }
 
 export function buildOfficialMeetUrl(codeOrUrl: string): string | null {

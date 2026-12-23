@@ -10,11 +10,52 @@ export const RECURRENCE_LABELS: Record<TaskRecurrence, string> = {
   yearly: 'Anual',
 };
 
+export function parseTaskDate(value: string): Date {
+  return new Date(/^\d{4}-\d{2}-\d{2}$/.test(value) ? `${value}T12:00:00` : value);
+}
+
+export function toTaskDay(value: string | undefined): string {
+  if (!value) return '';
+  const d = parseTaskDate(value);
+  if (Number.isNaN(d.getTime())) return '';
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+export function isGoogleTask(task: Pick<TaskItem, 'id' | 'accountId'>): boolean {
+  return Boolean(task.accountId) && !/^(tk_|sub_)/.test(String(task.id));
+}
+
+export function findTaskById(tasks: TaskItem[], id: string): TaskItem | undefined {
+  for (const t of tasks) {
+    if (t.id === id) return t;
+    const sub = (t.subtasks || []).find((s) => s.id === id);
+    if (sub) return { ...sub, listId: sub.listId || t.listId, accountId: sub.accountId || t.accountId };
+  }
+  return undefined;
+}
+
+export function patchTaskById(tasks: TaskItem[], id: string, patch: Partial<TaskItem>): TaskItem[] {
+  return tasks.map((t) => {
+    if (t.id === id) return { ...t, ...patch };
+    if (!(t.subtasks || []).some((s) => s.id === id)) return t;
+    return { ...t, subtasks: (t.subtasks || []).map((s) => (s.id === id ? { ...s, ...patch } : s)) };
+  });
+}
+
+export function toRemoteTaskPatch(updates: Partial<TaskItem>): Partial<TaskItem> {
+  const patch: Partial<TaskItem> = {};
+  if ('title' in updates) patch.title = updates.title;
+  if ('details' in updates) patch.details = updates.details;
+  if ('completed' in updates) patch.completed = updates.completed;
+  if ('date' in updates) patch.date = toTaskDay(updates.date);
+  return patch;
+}
+
 export function computeNextRecurrenceDate(
   currentIso: string | undefined,
   recurrence: TaskRecurrence
 ): string {
-  const parsed = currentIso ? new Date(currentIso) : new Date();
+  const parsed = currentIso ? parseTaskDate(currentIso) : new Date();
   const base = Number.isNaN(parsed.getTime()) ? new Date() : parsed;
   const next = new Date(base);
   if (recurrence === 'daily') {
@@ -165,7 +206,7 @@ function startOfLocalDay(d: Date): number {
 
 export function isTaskDueToday(dateIso: string | undefined, now = new Date()): boolean {
   if (!dateIso) return false;
-  const parsed = new Date(dateIso);
+  const parsed = parseTaskDate(dateIso);
   if (Number.isNaN(parsed.getTime())) return false;
   return startOfLocalDay(parsed) === startOfLocalDay(now);
 }
@@ -176,7 +217,7 @@ export function isTaskOverdue(
   now = new Date()
 ): boolean {
   if (!dateIso || completed) return false;
-  const parsed = new Date(dateIso);
+  const parsed = parseTaskDate(dateIso);
   if (Number.isNaN(parsed.getTime())) return false;
   return startOfLocalDay(parsed) < startOfLocalDay(now);
 }

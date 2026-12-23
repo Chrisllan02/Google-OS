@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  normalizeByokModel,
   DEFAULT_AI_CONFIG,
   validateLocalEndpoint,
   parseAIConfig,
@@ -71,7 +72,7 @@ test('parseAIConfig supports BYOK mode with validated model and persistence pref
     }),
   );
   assert.equal(parsed.mode, 'byok');
-  assert.equal(parsed.byokModel, 'gemini-2.5-pro');
+  assert.equal(parsed.byokModel, 'gemini-3.8-flash');
   assert.equal(parsed.byokPersistKey, false);
 
   const invalidModel = parseAIConfig(
@@ -83,4 +84,12 @@ test('parseAIConfig supports BYOK mode with validated model and persistence pref
   assert.equal(invalidModel.mode, 'byok');
   assert.equal(invalidModel.byokModel, DEFAULT_AI_CONFIG.byokModel);
   assert.equal(invalidModel.byokPersistKey, true);
+});
+
+test('normalizeByokModel migrates retired models without moving anyone to the paid one', () => {
+  assert.equal(normalizeByokModel('gemini-2.5-flash'), 'gemini-3.8-flash');
+  assert.equal(normalizeByokModel('gemini-2.5-flash-lite'), 'gemini-3.5-flash-lite');
+  assert.equal(normalizeByokModel('gemini-2.5-pro'), 'gemini-3.8-flash');
+  assert.equal(normalizeByokModel('gemini-4-carbon'), 'gemini-4-carbon');
+  assert.equal(normalizeByokModel('../x y'), 'gemini-3.8-flash');
 });

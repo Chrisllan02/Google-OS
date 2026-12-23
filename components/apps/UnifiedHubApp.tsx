@@ -55,12 +55,19 @@ import { formatChatTimeShort } from '../../utils/chatLogic';
 import { GOOGLE_CHAT_CONSOLE_CONFIG_URL } from '../../utils/googleWorkspaceApi';
 import { isPhotoUrl, makeInitialsAvatar } from '../../utils/avatars';
 import { EmailHtmlFrame } from '../EmailHtmlFrame';
+import { escapeHtml } from '../../utils/sanitize';
 import OrganizationSelectorDropdown from '../OrganizationSelectorDropdown';
+import UnifiedFeed from '../hub/UnifiedFeed';
+import AccountHealth, { accountNeedsReconnect } from '../hub/AccountHealth';
+import { parseMutedChatIds, readChatPrefsRaw, setHubFilter, useHubFilter } from '../hub/hubStore';
+import { openTarget, type OpenApp } from '../hub/openTarget';
+import { buildActivityFeed } from '../../utils/activityFeed';
 
 interface UnifiedHubAppProps {
   onClose: () => void;
   data: DashboardData;
-  onOpenApp?: (type: string, payload?: AppOpenPayload) => void;
+  onOpenApp?: OpenApp;
+  onAddGoogleAccount?: (loginHint?: string) => void | Promise<void>;
   onUpdateEmails?: (emails: EmailItem[]) => void;
   onUpdateEvents?: (events: CalendarEvent[]) => void;
   onUpdateChatSpaces?: (spaces: ChatSpace[]) => void;
@@ -96,6 +103,7 @@ export default function UnifiedHubApp({
   onClose,
   data,
   onOpenApp,
+  onAddGoogleAccount,
   onUpdateEmails,
   onUpdateEvents,
   onUpdateChatSpaces,
@@ -114,7 +122,9 @@ export default function UnifiedHubApp({
     setLocalOrgId(orgId);
     onSelectOrg?.(orgId);
   };
-  const [selectedAccountId, setSelectedAccountId] = useState<'all' | string>('all');
+  const selectedAccountId = useHubFilter().accountId;
+  const setSelectedAccountId = (accountId: string) => setHubFilter({ accountId });
+  const [view, setView] = useState<'feed' | 'channels' | 'health'>('feed');
   const [activeTab, setActiveTab] = useState<ChannelTab>('mail');
   const [mobileAccountsOpen, setMobileAccountsOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -230,7 +240,7 @@ export default function UnifiedHubApp({
   );
 
   useEffect(() => {
-    if (selectedAccountId === 'all') return;
+    if (selectedAccountId === 'all' || orgScopedAccounts.length === 0) return;
     const normSelected = normalizeAccountId(selectedAccountId);
     const stillInOrg = orgScopedAccounts.some(
       (a) => normalizeAccountId(a.id || a.email) === normSelected,
@@ -274,6 +284,20 @@ export default function UnifiedHubApp({
     }
     return map;
   }, [effectiveAccounts]);
+
+  const chatPrefsRaw = readChatPrefsRaw();
+  const feedItems = useMemo(
+    () => buildActivityFeed({ emails, events, chatSpaces, tasks: data.tasks, mutedChatIds: parseMutedChatIds(chatPrefsRaw) }, effectiveAccounts),
+    [emails, events, chatSpaces, data.tasks, chatPrefsRaw, effectiveAccounts],
+  );
+
+  const feedScope = useMemo(() => {
+    if (selectedAccountId !== 'all') return new Set([normalizeAccountId(selectedAccountId)]);
+    if (activeOrgId === 'all') return null;
+    return new Set(orgScopedAccounts.map((a) => normalizeAccountId(a.id || a.email)));
+  }, [selectedAccountId, activeOrgId, orgScopedAccounts]);
+
+  const brokenAccounts = accounts.filter(accountNeedsReconnect).length;
 
   const metricsByAccount = useMemo(
     () =>
@@ -408,7 +432,8 @@ export default function UnifiedHubApp({
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : '';
-      if (msg && !msg.toLowerCase().includes('popup-closed')) {
+      const code = (err as { code?: string })?.code || msg;
+      if (msg && !code.includes('popup-closed-by-user')) {
         showToast?.(msg);
       }
     } finally {
@@ -417,20 +442,24 @@ export default function UnifiedHubApp({
   };
 
   const handleRemoveAccount = async (accountId: string) => {
-    await bridge.disconnectAccount(accountId);
-    if (selectedAccountId === accountId) setSelectedAccountId('all');
-    const fresh = await bridge.getInitialData();
-    setEmails(fresh.emails || []);
-    setEvents(fresh.events || []);
-    setCalendars(fresh.calendars || []);
-    setChatSpaces(fresh.chatSpaces || []);
-    setChatMessagesMap(fresh.chatMessages || {});
-    setChatMeta(bridge.getChatSyncMeta());
-    onUpdateEmails?.(fresh.emails || []);
-    onUpdateEvents?.(fresh.events || []);
-    onUpdateChatSpaces?.(fresh.chatSpaces || []);
-    await onRefreshDashboard?.();
-    showToast?.('Conta removida da visão unificada.');
+    try {
+      await bridge.disconnectAccount(accountId);
+      if (selectedAccountId === accountId) setSelectedAccountId('all');
+      const fresh = await bridge.getInitialData();
+      setEmails(fresh.emails || []);
+      setEvents(fresh.events || []);
+      setCalendars(fresh.calendars || []);
+      setChatSpaces(fresh.chatSpaces || []);
+      setChatMessagesMap(fresh.chatMessages || {});
+      setChatMeta(bridge.getChatSyncMeta());
+      onUpdateEmails?.(fresh.emails || []);
+      onUpdateEvents?.(fresh.events || []);
+      onUpdateChatSpaces?.(fresh.chatSpaces || []);
+      await onRefreshDashboard?.();
+      showToast?.('Conta removida da visão unificada.');
+    } catch (err) {
+      showToast?.(err instanceof Error ? err.message : 'Não foi possível remover a conta.');
+    }
   };
 
   const handleSyncAll = async () => {
@@ -483,9 +512,13 @@ export default function UnifiedHubApp({
     setLoadingEmailBody(needsBodyLoad);
 
     if (!email.read) {
-      const updated = await bridge.markEmailReadSilent(email);
-      setEmails(updated);
-      onUpdateEmails?.(updated);
+      try {
+        const updated = await bridge.markEmailReadSilent(email);
+        setEmails(updated);
+        onUpdateEmails?.(updated);
+      } catch (err) {
+        showToast?.(err instanceof Error ? err.message : 'Não foi possível marcar como lido.');
+      }
     }
 
     try {
@@ -514,7 +547,7 @@ export default function UnifiedHubApp({
       const res = await bridge.sendEmail(
         selectedEmail.senderEmail || selectedEmail.sender,
         subject,
-        emailReplyText.trim(),
+        escapeHtml(emailReplyText.trim()).replace(/\n/g, '<br/>'),
         [],
         {
           threadId: selectedEmail.threadId,
@@ -582,9 +615,13 @@ export default function UnifiedHubApp({
     setSelectedSpaceId(space.id);
     setChatReplyText('');
     if (space.unreadCount > 0) {
-      const updated = await bridge.markChatSpaceRead(space.id);
-      setChatSpaces(updated);
-      onUpdateChatSpaces?.(updated);
+      try {
+        const updated = await bridge.markChatSpaceRead(space.id);
+        setChatSpaces(updated);
+        onUpdateChatSpaces?.(updated);
+      } catch (err) {
+        showToast?.(err instanceof Error ? err.message : 'Não foi possível marcar como lido.');
+      }
     }
   };
 
@@ -958,6 +995,59 @@ export default function UnifiedHubApp({
 
         {/* Right Unified Columns / Tabs */}
         <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
+          <div role="tablist" aria-label="Visão da Central" className={`flex gap-1.5 px-3 py-2 border-b shrink-0 ${borderClass}`}>
+            {(
+              [
+                ['feed', 'Tudo'],
+                ['channels', 'Canais'],
+                ['health', brokenAccounts > 0 ? `Contas (${brokenAccounts})` : 'Saúde'],
+              ] as const
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                role="tab"
+                aria-selected={view === id}
+                data-testid={`hub-view-${id}`}
+                onClick={() => setView(id)}
+                className={`px-3.5 min-h-[36px] rounded-xl text-sm font-medium cursor-pointer ${
+                  view === id
+                    ? isDarkMode
+                      ? 'bg-[#8ab4f8]/20 text-[#8ab4f8]'
+                      : 'bg-[#e8f0fe] text-[#1967d2]'
+                    : mutedText
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          {view === 'feed' && (
+            <UnifiedFeed
+              items={feedItems}
+              accounts={effectiveAccounts}
+              scope={feedScope}
+              query={searchQuery}
+              onOpen={(request) => {
+                if (onOpenApp) void openTarget(request, onOpenApp);
+              }}
+              onChanged={async () => {
+                await onRefreshDashboard?.();
+              }}
+              showToast={showToast}
+            />
+          )}
+
+          {view === 'health' && (
+            <AccountHealth
+              accounts={accounts}
+              onReconnect={onAddGoogleAccount ?? handleAddGoogleAccount}
+            />
+          )}
+
+          {view === 'channels' && (
+          <>
           {/* Mobile & Tablet Channel Switcher */}
           <div
             className={`xl:hidden px-3 py-2 border-b shrink-0 ${borderClass} ${
@@ -1632,6 +1722,8 @@ export default function UnifiedHubApp({
               </div>
             </section>
           </div>
+          </>
+          )}
         </div>
       </div>
     </div>

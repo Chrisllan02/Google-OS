@@ -1049,3 +1049,33 @@ export function exportDeckToHtml(title: string, slides: SlidePage[]): string {
 
   return `<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"/><title>${escapeHtml(title)}</title></head><body style="background:#f1f5f9;font-family:sans-serif;padding:24px;">${slideBlocks}</body></html>`;
 }
+
+/** Remote images arrive with the URL in `content`; the editor renders `imageUrl`. */
+export function normalizeImageElements(slides: SlidePage[]): SlidePage[] {
+  return slides.map((slide) => ({
+    ...slide,
+    elements: slide.elements.map((el) =>
+      el.type === 'image' && !el.imageUrl && isSafeSlideImageUrl(el.content)
+        ? { ...el, imageUrl: el.content }
+        : el,
+    ),
+  }));
+}
+
+/** Deck to show on load: unsynced local edits first, otherwise remote pages with local-only extras. */
+export function pickDeckOnLoad(
+  remote: SlideDeckBundle | null,
+  stored: { bundle: SlideDeckBundle; dirtyLocal?: boolean } | null,
+): SlideDeckBundle | null {
+  if (stored?.dirtyLocal || !remote) return stored?.bundle ?? remote;
+  if (!stored) return remote;
+  return {
+    ...stored.bundle,
+    slides: remote.slides.map((slide) => {
+      const prev = stored.bundle.slides.find((s) => s.id === slide.id);
+      return prev
+        ? { ...slide, notes: slide.notes || prev.notes, transition: prev.transition, layout: prev.layout }
+        : slide;
+    }),
+  };
+}

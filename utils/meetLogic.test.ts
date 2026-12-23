@@ -17,6 +17,7 @@ import {
   resolveSpotlightParticipant,
   formatMeetingSummaryHtml,
   sanitizeMeetPeerMessage,
+  getRealEventMeetUrl,
   type MeetPoll,
   type MeetQuestion,
 } from './meetLogic';
@@ -231,3 +232,11 @@ test('isOfficialMeetUrl and buildOfficialMeetUrl validate official Google Meet l
   assert.equal(buildOfficialMeetUrl('   '), null);
 });
 
+
+test('getRealEventMeetUrl ignores invented links from local and demo events', () => {
+  const meetLink = 'https://meet.google.com/abc-defg-hij';
+  assert.equal(getRealEventMeetUrl({ id: 'g123', meetLink }), meetLink);
+  assert.equal(getRealEventMeetUrl({ id: 'ev_1', meetLink }), null);
+  assert.equal(getRealEventMeetUrl({ id: 'demo_ev_daily', isDemo: true, meetLink }), null);
+  assert.deepEqual(sanitizeMeetPeerMessage({ type: 'mute', extra: 1 }), { type: 'mute' });
+});

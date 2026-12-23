@@ -172,7 +172,7 @@ export default function PermissionsApp({
       await bridge.createPermission(currentUserEmail, email, resource, access, expiresAt || undefined);
       setCollabEmail('');
       setExpiresAt('');
-      toast(`Regra de compartilhamento aplicada para ${email}.`);
+      toast(`Regra salva para ${email}. Registro local, não concede acesso no Google.`);
       loadPermissions();
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Não foi possível criar a regra de compartilhamento.';
@@ -185,11 +185,7 @@ export default function PermissionsApp({
     const next: AccessLevel = perm.accessLevel === 'read' ? 'write' : 'read';
     try {
       await bridge.updatePermission(perm.id, next);
-      toast(
-        `Acesso de ${perm.collaboratorEmail} alterado para ${
-          next === 'read' ? 'Somente leitura' : 'Leitura e escrita'
-        }.`
-      );
+      toast(`Regra de ${perm.collaboratorEmail} atualizada. Registro local, não concede acesso no Google.`);
       loadPermissions();
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Não foi possível atualizar a regra de acesso.';
@@ -201,7 +197,7 @@ export default function PermissionsApp({
     try {
       await bridge.revokePermission(perm.id);
       setConfirmDeleteId(null);
-      toast(`Acessos de ${perm.collaboratorEmail} revogados.`);
+      toast(`Regra de ${perm.collaboratorEmail} removida. Registro local, não altera o acesso no Google.`);
       loadPermissions();
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Não foi possível revogar o acesso.';
@@ -327,7 +323,7 @@ export default function PermissionsApp({
               Permissões de Compartilhamento
             </h2>
             <p className={`hidden sm:block text-xs truncate ${subText}`}>
-              Governança de compartilhamentos no Drive, Agenda, Tarefas e Keep
+              Arquivos compartilhados do Drive e registros locais de regras
             </p>
           </div>
         </div>
@@ -454,9 +450,13 @@ export default function PermissionsApp({
               >
                 <KeyRound className="text-[#1A73E8]" size={17} />
                 <h3 className={`font-medium text-sm ${textColor}`}>
-                  Nova regra de compartilhamento
+                  Nova regra (registro local)
                 </h3>
               </div>
+
+              <p className="text-[11px] font-semibold text-amber-700 dark:text-amber-300 mb-3">
+                Registro local, não concede acesso no Google. Para compartilhar de verdade, use o compartilhamento do próprio Drive ou Agenda.
+              </p>
 
               <form onSubmit={handleCreateShare} noValidate className="space-y-4 text-xs">
                 <div className="space-y-1.5">
@@ -547,7 +547,7 @@ export default function PermissionsApp({
                   disabled={!collabEmail.trim()}
                   className="w-full rounded-lg bg-[#1A73E8] hover:bg-[#1557B0] disabled:opacity-40 text-white font-medium py-2.5 text-sm transition-colors"
                 >
-                  Aplicar política de acesso
+                  Salvar registro local
                 </button>
               </form>
             </section>
@@ -693,14 +693,14 @@ export default function PermissionsApp({
               >
                 <Users className="text-[#1A73E8]" size={17} />
                 <h3 className={`font-medium text-sm ${textColor}`}>
-                  Regras concedidas por você ({filteredByMe.length})
+                  Regras registradas por você ({filteredByMe.length})
                 </h3>
               </div>
 
               <div className="space-y-2 max-h-[240px] overflow-y-auto custom-scrollbar pr-1">
                 {filteredByMe.length === 0 ? (
                   <p className={`text-center py-6 text-xs ${subText}`}>
-                    Nenhuma regra de compartilhamento concedida encontrada.
+                    Nenhuma regra registrada.
                   </p>
                 ) : (
                   filteredByMe.map((perm) => (
@@ -754,8 +754,8 @@ export default function PermissionsApp({
                         <button
                           type="button"
                           onClick={() => setConfirmDeleteId(perm.id)}
-                          aria-label={`Revogar acesso de ${perm.collaboratorEmail}`}
-                          title="Revogar acesso"
+                          aria-label={`Remover regra de ${perm.collaboratorEmail}`}
+                          title="Remover regra"
                           className={`rounded-lg p-2 transition-colors hover:bg-[#EA4335]/15 hover:text-[#EA4335] ${
                             isDarkMode ? 'text-white/50' : 'text-gray-400'
                           }`}
@@ -772,7 +772,7 @@ export default function PermissionsApp({
                         >
                           <div className="flex items-center gap-1.5 text-xs min-w-0 flex-1">
                             <ShieldAlert size={14} className="text-[#EA4335] shrink-0" />
-                            <span className="truncate">Revogar {perm.collaboratorEmail}?</span>
+                            <span className="truncate">Remover regra de {perm.collaboratorEmail}?</span>
                           </div>
                           <div className="flex gap-1.5 shrink-0">
                             <button
@@ -780,7 +780,7 @@ export default function PermissionsApp({
                               onClick={() => handleRevoke(perm)}
                               className="bg-[#EA4335] hover:bg-[#d93025] rounded-lg px-2.5 py-1 text-xs font-medium text-white"
                             >
-                              Revogar
+                              Remover
                             </button>
                             <button
                               type="button"
@@ -811,14 +811,14 @@ export default function PermissionsApp({
               >
                 <Users className="text-emerald-500" size={17} />
                 <h3 className={`font-medium text-sm ${textColor}`}>
-                  Recebidos de colegas ({filteredWithMe.length})
+                  Registros em seu nome ({filteredWithMe.length})
                 </h3>
               </div>
 
               <div className="space-y-2 max-h-[200px] overflow-y-auto custom-scrollbar pr-1">
                 {filteredWithMe.length === 0 ? (
                   <p className={`text-center py-5 text-xs ${subText}`}>
-                    Nenhum recurso compartilhado com seu e-mail no momento.
+                    Nenhum registro local com seu e-mail.
                   </p>
                 ) : (
                   filteredWithMe.map((perm) => (
@@ -838,7 +838,7 @@ export default function PermissionsApp({
                         </div>
                       </div>
                       <span className="rounded-md bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20 text-[10px] px-2.5 py-0.5 font-semibold shrink-0">
-                        ATIVO
+                        LOCAL
                       </span>
                     </div>
                   ))

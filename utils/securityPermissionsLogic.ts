@@ -349,7 +349,6 @@ export function auditLogsToCsv(logs: AuditLog[]): string {
 }
 
 export function evaluateSecurityChecklist(params: {
-  mfaEnabled: boolean;
   activeSessionsCount: number;
   oauthAppsCount: number;
   blockedAttacksCount: number;
@@ -372,27 +371,18 @@ export function evaluateSecurityChecklist(params: {
 
   return [
     {
-      id: 'chk_mfa',
-      title: 'Verificação em duas etapas (TOTP)',
-      description: params.mfaEnabled
-        ? 'Proteção multifator ativa para ações críticas desta central na sessão atual.'
-        : 'Ative o 2FA para exigir código temporário nesta central durante a sessão.',
-      passed: params.mfaEnabled,
-      actionLabel: params.mfaEnabled ? undefined : 'Configurar 2FA',
-    },
-    {
       id: 'chk_sessions',
-      title: 'Sessões e dispositivos monitorados',
+      title: 'Navegadores registrados',
       description:
         params.activeSessionsCount <= 2
           ? `${
               params.activeSessionsCount === 1
                 ? '1 sessão ativa'
                 : `${params.activeSessionsCount} sessões ativas`
-            } sob controle.`
-          : `${params.activeSessionsCount} dispositivos autenticados: revise sessões antigas.`,
+            } na lista.`
+          : `${params.activeSessionsCount} navegadores na lista: revise os antigos.`,
       passed: params.activeSessionsCount <= 2,
-      actionLabel: params.activeSessionsCount <= 2 ? undefined : 'Encerrar antigas',
+      actionLabel: params.activeSessionsCount <= 2 ? undefined : 'Limpar lista',
     },
     {
       id: 'chk_oauth',
@@ -402,7 +392,7 @@ export function evaluateSecurityChecklist(params: {
     },
     {
       id: 'chk_audit',
-      title: 'Auditoria e bloqueio de anomalias',
+      title: 'Registro de auditoria local',
       description:
         params.blockedAttacksCount > 0
           ? `${
