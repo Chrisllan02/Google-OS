@@ -586,17 +586,30 @@ export function sanitizeSidebarLabels(rawLabels: MailLabel[]): MailLabel[] {
   for (const label of rawLabels || []) {
     if (!isCleanUserLabel(label)) continue;
     const normName = label.name.trim().toLowerCase();
-    if (seenIds.has(label.id) || seenNames.has(normName)) continue;
-    seenIds.add(label.id);
-    seenNames.add(normName);
+    const account = (label.accountId || '').trim().toLowerCase();
+    const idKey = `${account}|${label.id}`;
+    const nameKey = `${account}|${normName}`;
+    if (seenIds.has(idKey) || seenNames.has(nameKey)) continue;
+    seenIds.add(idKey);
+    seenNames.add(nameKey);
     result.push({ ...label, name: label.name.trim() });
   }
   return result;
 }
 
-export function filterVisibleEmailLabels(labelIds: string[] | undefined, userLabels: MailLabel[]): MailLabel[] {
+export function labelsForAccount(labels: MailLabel[], accountId?: string): MailLabel[] {
+  const wanted = (accountId || '').trim().toLowerCase();
+  if (!wanted || wanted === 'all') return labels;
+  return labels.filter((l) => !l.accountId || l.accountId.trim().toLowerCase() === wanted);
+}
+
+export function filterVisibleEmailLabels(
+  labelIds: string[] | undefined,
+  userLabels: MailLabel[],
+  accountId?: string,
+): MailLabel[] {
   if (!labelIds || labelIds.length === 0) return [];
-  const byId = new Map(userLabels.map((l) => [l.id, l]));
+  const byId = new Map(labelsForAccount(userLabels, accountId).map((l) => [l.id, l]));
   const seen = new Set<string>();
   const visible: MailLabel[] = [];
   for (const id of labelIds) {
@@ -629,20 +642,6 @@ function resolveFolderFromLabels(
   return 'archive';
 }
 
-function normalizeConversationSubject(subject?: string): string {
-  return (subject || '')
-    .replace(/^(?:(?:re|res|fw|fwd|enc)\s*:\s*)+/i, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .toLowerCase();
-}
-
-function normalizeSenderIdentity(email: Pick<EmailItem, 'senderEmail' | 'sender'>): string {
-  const addr = (email.senderEmail || '').trim().toLowerCase();
-  if (addr) return addr;
-  return (email.sender || '').trim().toLowerCase();
-}
-
 function toThreadMessageFromItem(item: EmailItem, referenceNowMs = Date.now()): EmailThreadMessage {
   const ts = resolveEmailTimestampMs(item, referenceNowMs);
   return {
@@ -670,6 +669,15 @@ function toThreadMessageFromItem(item: EmailItem, referenceNowMs = Date.now()): 
  * into a single conversation row, preserves all folder/label/thread memberships, formats
  * date + time consistently, and sorts threads in strictly descending date/time order.
  */
+/** Scheduled and unsynced draft items are never folded into a conversation. */
+function isPendingLocalItem(item: EmailItem): boolean {
+  return (
+    item.folder === 'scheduled' ||
+    String(item.id).startsWith('em_sched_') ||
+    (item.folder === 'drafts' && Boolean(item.localPendingSync))
+  );
+}
+
 export function deduplicateAndGroupEmailsByThread(
   rawEmails: EmailItem[],
   referenceNowMs = Date.now(),
@@ -720,53 +728,34 @@ export function deduplicateAndGroupEmailsByThread(
   const threadsMap = new Map<string, EmailItem[]>();
   for (const item of byMessageId.values()) {
     const accScope = (item.accountId || item.accountEmail || '').trim().toLowerCase();
-    const rawThreadKey = String(item.threadId || item.id);
+    const rawThreadKey = isPendingLocalItem(item) ? `solo::${item.id}` : String(item.threadId || item.id);
     const threadKey = accScope ? `${accScope}::${rawThreadKey}` : rawThreadKey;
     const bucket = threadsMap.get(threadKey);
     if (bucket) bucket.push(item);
     else threadsMap.set(threadKey, [item]);
   }
 
-  // Step 2b: Merge duplicate threads within the SAME account sharing identical subject + sender within 24h
-  const MERGE_WINDOW_MS = 24 * 60 * 60 * 1000;
+  // Step 2b: threads of one account merge only when they carry the same RFC Message-ID, never by subject
   const mergedBuckets: Array<{ key: string; items: EmailItem[] }> = [];
-  const subjectGroupIndex = new Map<string, number[]>();
+  const messageIdIndex = new Map<string, number>();
 
   for (const [threadKey, items] of threadsMap.entries()) {
     const rep = items[items.length - 1];
     const accScope = (rep.accountId || rep.accountEmail || '').trim().toLowerCase();
-    const normSubj = normalizeConversationSubject(rep.subject);
-    const normSender = normalizeSenderIdentity(rep);
     const repFolderScope =
       rep.folder === 'trash' ? 'trash' : rep.folder === 'spam' ? 'spam' : rep.folder === 'drafts' ? 'drafts' : 'active';
-    const repTs = Math.max(...items.map((it) => resolveEmailTimestampMs(it, referenceNowMs)));
-    const canMergeBySubject = normSubj.length >= 8 && normSender.length > 0 && repFolderScope !== 'drafts';
-    const sig = `${accScope}|${repFolderScope}|${normSender}|${normSubj}`;
+    const canMerge = repFolderScope !== 'drafts' && !items.some(isPendingLocalItem);
+    const sigs = canMerge
+      ? items.flatMap((it) => (it.messageIdHeader ? [`${accScope}|${repFolderScope}|${it.messageIdHeader}`] : []))
+      : [];
 
-    let targetBucketIdx = -1;
-    if (canMergeBySubject) {
-      const candidates = subjectGroupIndex.get(sig) || [];
-      for (const idx of candidates) {
-        const existingItems = mergedBuckets[idx].items;
-        const existingTs = Math.max(...existingItems.map((it) => resolveEmailTimestampMs(it, referenceNowMs)));
-        if (repTs === 0 || existingTs === 0 || Math.abs(repTs - existingTs) <= MERGE_WINDOW_MS) {
-          targetBucketIdx = idx;
-          break;
-        }
-      }
-    }
-
-    if (targetBucketIdx >= 0) {
-      mergedBuckets[targetBucketIdx].items.push(...items);
+    let target = sigs.map((sig) => messageIdIndex.get(sig)).find((idx) => idx !== undefined);
+    if (target === undefined) {
+      target = mergedBuckets.push({ key: threadKey, items: [...items] }) - 1;
     } else {
-      const newIdx = mergedBuckets.length;
-      mergedBuckets.push({ key: threadKey, items: [...items] });
-      if (canMergeBySubject) {
-        const list = subjectGroupIndex.get(sig) || [];
-        list.push(newIdx);
-        subjectGroupIndex.set(sig, list);
-      }
+      mergedBuckets[target].items.push(...items);
     }
+    for (const sig of sigs) messageIdIndex.set(sig, target);
   }
 
   // Step 3: Build one canonical EmailItem per conversation bucket
@@ -851,7 +840,7 @@ export function deduplicateAndGroupEmailsByThread(
     );
 
     const hasExplicitSnooze = items.find((it) => it.folder === 'snoozed' || Boolean(it.snoozedUntil));
-    const hasExplicitScheduled = items.find((it) => it.folder === 'scheduled' || Boolean(it.scheduledFor));
+    const hasExplicitScheduled = items.find((it) => it.folder === 'scheduled');
     const msgsWithLabels = threadMessages.filter((m) => Array.isArray(m.labelIds) && m.labelIds.length > 0);
     const allMsgsTrashed =
       msgsWithLabels.length > 0 ? msgsWithLabels.every((m) => (m.labelIds || []).includes('TRASH')) : undefined;
@@ -919,7 +908,10 @@ export function deduplicateAndGroupEmailsByThread(
       rawLabelIds: mergedRawLabels.length > 0 ? mergedRawLabels : latest.rawLabelIds,
       snoozedUntil: hasExplicitSnooze?.snoozedUntil,
       snoozedUntilMs: hasExplicitSnooze?.snoozedUntilMs,
-      scheduledFor: hasExplicitScheduled?.scheduledFor,
+      scheduledFor: hasExplicitScheduled?.scheduledFor || latest.scheduledFor,
+      queuedForSend: items.some((it) => it.queuedForSend),
+      localPendingSync: items.some((it) => it.localPendingSync),
+      clientQueueId: items.find((it) => it.clientQueueId)?.clientQueueId,
       draftId: items.find((it) => it.draftId)?.draftId,
       messages: threadMessages.length > 0 ? threadMessages : latest.messages,
     });
@@ -1066,9 +1058,11 @@ export function compactEmailsForLocalStorage(
 ): EmailItem[] {
   const keepRecentBodies = Math.max(0, options?.keepRecentBodies ?? 15);
   const maxEmails = Math.max(25, options?.maxEmails ?? 200);
-  const sorted = sortEmailsDescending(emails).slice(0, maxEmails);
+  const isPending = (e: EmailItem) => Boolean(e.folder === 'scheduled' || e.localPendingSync || e.queuedForSend);
+  // Pending sends are never evicted, however old.
+  const sorted = sortEmailsDescending(emails).filter((e, i) => i < maxEmails || isPending(e));
   return sorted.map((email, index) => {
-    const keepBody = index < keepRecentBodies || Boolean(email.localPendingSync || email.queuedForSend);
+    const keepBody = index < keepRecentBodies || isPending(email);
     const stripAttachmentData = (atts?: EmailAttachmentItem[]): EmailAttachmentItem[] | undefined => {
       if (!atts || atts.length === 0) return atts;
       return atts.map((att) => {
@@ -1444,7 +1438,7 @@ export function filterEmails(
 
     if (parsed.label) {
       const labelNames = (email.labels || []).map((id) => {
-        const found = labels.find((l) => l.id === id);
+        const found = labelsForAccount(labels, email.accountId).find((l) => l.id === id);
         return (found ? found.name : id).toLowerCase();
       });
       if (!labelNames.some((n) => n.includes(parsed.label!))) return false;
@@ -1679,6 +1673,31 @@ export function buildReplyAllRecipients(params: {
     to: primaryTo,
     cc: ccList.join(', '),
   };
+}
+
+export function resolveReplyRecipients(params: {
+  senderEmail?: string;
+  sender?: string;
+  to?: string;
+  cc?: string;
+  selfEmails: (string | undefined)[];
+  replyAll?: boolean;
+}): { to: string; cc: string } {
+  const extractEmail = (raw: string): string => (raw.match(/<([^>]+)>/)?.[1] || raw).trim().toLowerCase();
+  const self = new Set(params.selfEmails.map((e) => extractEmail(e || '')).filter(Boolean));
+  const withoutSelf = (list: string) =>
+    list
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => s && !self.has(extractEmail(s)))
+      .join(', ');
+  const from = (params.senderEmail || params.sender || '').trim();
+  if (self.has(extractEmail(from)) && params.to?.trim()) {
+    return { to: params.to.trim(), cc: params.replyAll ? withoutSelf(params.cc || '') : '' };
+  }
+  if (!params.replyAll) return { to: from, cc: '' };
+  const all = buildReplyAllRecipients(params);
+  return { to: all.to, cc: withoutSelf(all.cc) };
 }
 
 export function detectLikelyPortuguese(text: string): boolean {

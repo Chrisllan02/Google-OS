@@ -1,10 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { auth } from './firebase';
+import {
+  applyAuthOwner,
+  auth,
+  getConnectedAccountIds,
+  hydratePersistentGoogleTokens,
+  resetTabSessionTokensForTests,
+  setAccountTokenForTests,
+} from './firebase';
+import { confirmAccountRemoval, loadStoredAccounts, markAccountRemoved } from './accountsStore';
 import {
   fetchPersistentGoogleTokens,
   isServerOAuthAvailable,
   resetServerOAuthAvailabilityForTests,
+  startServerGoogleOAuthPopup,
 } from './serverOAuth';
 
 test('isServerOAuthAvailable defaults to false so multi-account popup opens synchronously without waiting on network', () => {
@@ -87,4 +96,182 @@ test('fetchPersistentGoogleTokens keeps server OAuth unavailable on 503/404 and 
       delete (auth as unknown as Record<string, unknown>).currentUser;
     }
   }
+});
+
+async function withBrowserStubs(
+  windowStub: Record<string, unknown>,
+  fetchStub: typeof fetch,
+  getIdToken: () => Promise<string>,
+  run: () => Promise<void>,
+): Promise<void> {
+  const originalWindow = globalThis.window;
+  const originalFetch = globalThis.fetch;
+  try {
+    resetServerOAuthAvailabilityForTests();
+    (globalThis as Record<string, unknown>).window = windowStub;
+    globalThis.fetch = fetchStub;
+    Object.defineProperty(auth, 'currentUser', {
+      configurable: true,
+      get: () => ({ uid: 'uid_test_2', email: 'chris@gmail.com', getIdToken }),
+    });
+    await run();
+  } finally {
+    resetTabSessionTokensForTests();
+    resetServerOAuthAvailabilityForTests();
+    globalThis.fetch = originalFetch;
+    if (originalWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+    else globalThis.window = originalWindow;
+    delete (auth as unknown as Record<string, unknown>).currentUser;
+  }
+}
+
+test('the OAuth popup is opened before any await and navigated once the server returns the URL', async () => {
+  const events: string[] = [];
+  const popup = {
+    closed: false,
+    close: () => void (popup.closed = true),
+    location: {
+      set href(url: string) {
+        events.push(`navigate ${url}`);
+        popup.closed = true;
+      },
+    },
+  };
+  await withBrowserStubs(
+    {
+      open: (url: string) => (events.push(`open ${url}`), popup),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      location: { origin: 'http://localhost' },
+    },
+    (async () => {
+      events.push('fetch');
+      return new Response(JSON.stringify({ configured: true, authUrl: 'https://accounts.google.com/x' }));
+    }) as typeof fetch,
+    async () => (events.push('token'), 'id-token'),
+    async () => {
+      const pending = startServerGoogleOAuthPopup();
+      assert.equal(events[0], 'open ');
+      const result = await pending;
+      assert.equal(result.cancelled, true);
+      assert.deepEqual(events, ['open ', 'token', 'fetch', 'navigate https://accounts.google.com/x']);
+    },
+  );
+});
+
+test('a transient 500 keeps server OAuth available', async () => {
+  let status = 200;
+  await withBrowserStubs(
+    {},
+    (async () => new Response(JSON.stringify({ configured: true, accounts: [] }), { status })) as typeof fetch,
+    async () => 'id-token',
+    async () => {
+      await fetchPersistentGoogleTokens();
+      status = 500;
+      await fetchPersistentGoogleTokens();
+      assert.equal(isServerOAuthAvailable(), true);
+    },
+  );
+});
+
+test('an account removed on this device is not resurrected by the server vault', async () => {
+  const data = new Map<string, string>();
+  const localStorage = {
+    getItem: (key: string) => data.get(key) ?? null,
+    setItem: (key: string, value: string) => void data.set(key, value),
+    removeItem: (key: string) => void data.delete(key),
+  };
+  const revoked: string[] = [];
+  const account = (email: string) => ({
+    accountId: email,
+    email,
+    name: email,
+    status: 'connected',
+    accessToken: `tok-${email}`,
+    expiresIn: 3300,
+  });
+  await withBrowserStubs(
+    { localStorage },
+    (async (_url: string | URL | Request, init?: RequestInit) => {
+      if (init?.method === 'DELETE') {
+        revoked.push(JSON.parse(String(init.body)).accountId);
+        return new Response('{}');
+      }
+      return new Response(
+        JSON.stringify({ configured: true, accounts: [account('fica@gmail.com'), account('saiu@gmail.com')] }),
+      );
+    }) as typeof fetch,
+    async () => 'id-token',
+    async () => {
+      markAccountRemoved('saiu@gmail.com');
+      assert.equal(await hydratePersistentGoogleTokens(), 1);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      assert.deepEqual(revoked, ['saiu@gmail.com']);
+      // Confirmed by the server: a later hydration only skips it, even if it was reconnected elsewhere.
+      assert.equal(await hydratePersistentGoogleTokens(), 1);
+      assert.deepEqual(loadStoredAccounts().map((a) => a.id), ['fica@gmail.com']);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      assert.deepEqual(revoked, ['saiu@gmail.com']);
+    },
+  );
+});
+
+test('an unconfirmed removal retries the disconnect and a confirmed one never does', async () => {
+  const data = new Map<string, string>([['workspace_removed_accounts_v1', JSON.stringify(['antiga@gmail.com'])]]);
+  const localStorage = {
+    getItem: (key: string) => data.get(key) ?? null,
+    setItem: (key: string, value: string) => void data.set(key, value),
+  };
+  const revoked: string[] = [];
+  await withBrowserStubs(
+    { localStorage },
+    (async (_url: string | URL | Request, init?: RequestInit) => {
+      if (init?.method === 'DELETE') {
+        revoked.push(JSON.parse(String(init.body)).accountId);
+        return new Response('{}', { status: 500 });
+      }
+      const accounts = ['antiga@gmail.com', 'confirmada@gmail.com'].map((email) => ({ accountId: email, email }));
+      return new Response(JSON.stringify({ configured: true, accounts }));
+    }) as typeof fetch,
+    async () => 'id-token',
+    async () => {
+      markAccountRemoved('confirmada@gmail.com');
+      confirmAccountRemoval('confirmada@gmail.com');
+      for (let i = 0; i < 2; i++) {
+        await hydratePersistentGoogleTokens();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+      assert.deepEqual(revoked, ['antiga@gmail.com', 'antiga@gmail.com']);
+    },
+  );
+});
+
+test('tokens of a Firebase user are discarded when the user changes, pure BYOK tokens are kept', async () => {
+  const memory = () => {
+    const data = new Map<string, string>();
+    return {
+      getItem: (key: string) => data.get(key) ?? null,
+      setItem: (key: string, value: string) => void data.set(key, value),
+      removeItem: (key: string) => void data.delete(key),
+    };
+  };
+  await withBrowserStubs(
+    { localStorage: memory(), sessionStorage: memory() },
+    (async () => new Response('{}')) as typeof fetch,
+    async () => 'id-token',
+    async () => {
+      setAccountTokenForTests('byok@gmail.com', 'tok');
+      applyAuthOwner(null);
+      assert.deepEqual(getConnectedAccountIds(), ['byok@gmail.com']);
+
+      applyAuthOwner('uid-a');
+      applyAuthOwner(null);
+      assert.deepEqual(getConnectedAccountIds(), []);
+
+      applyAuthOwner('uid-a');
+      setAccountTokenForTests('a@gmail.com', 'tok-a');
+      applyAuthOwner('uid-b');
+      assert.deepEqual(getConnectedAccountIds(), []);
+    },
+  );
 });

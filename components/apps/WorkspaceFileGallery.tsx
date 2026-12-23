@@ -653,3 +653,50 @@ export default function WorkspaceFileGallery({
     </div>
   );
 }
+
+export interface SyncNoticeState {
+  id: string;
+  offline?: boolean;
+  truncated?: boolean;
+  unsaved?: boolean;
+  conflict?: string;
+}
+
+export const isStaleSyncError = (err: unknown) => err instanceof Error && /antes de salvar/i.test(err.message);
+
+export function SyncNotice({
+  notice,
+  onDiscard,
+  onSaveAsNew,
+}: {
+  notice: SyncNoticeState;
+  onDiscard: () => void;
+  onSaveAsNew: () => void;
+}) {
+  const lines = [
+    notice.conflict,
+    notice.offline && 'Cópia offline. Recarregue antes de salvar no Google.',
+    notice.truncated &&
+      'Planilha grande: só as primeiras 2000 linhas x 52 colunas (até 12 abas) foram carregadas. O resto fica intacto no Google.',
+    notice.unsaved && !notice.conflict && 'Há edições só neste dispositivo. Salvar substitui a versão do Google.',
+  ].filter(Boolean);
+  if (lines.length === 0) return null;
+  return (
+    <div
+      role="status"
+      className="shrink-0 px-3 py-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs bg-amber-500/15 border-b border-amber-500/30"
+    >
+      <span>{lines.join(' ')}</span>
+      {notice.conflict && (
+        <button type="button" onClick={onSaveAsNew} className="underline font-semibold">
+          Salvar como novo arquivo
+        </button>
+      )}
+      {(notice.conflict || notice.unsaved) && (
+        <button type="button" onClick={onDiscard} className="underline font-semibold">
+          Descartar edições e recarregar
+        </button>
+      )}
+    </div>
+  );
+}

@@ -8,6 +8,7 @@ import {
   handleGoogleOAuthTokens,
   type OAuthRepositoryAdapter,
 } from './googleOAuthApi.ts';
+import { encryptSecret } from './tokenCrypto.ts';
 import type { StoredOAuthConnectionRecord, UpsertOAuthConnectionInput } from '../../db/repositories/oauthRepository.ts';
 
 const TEST_ENC_KEY = randomBytes(32).toString('base64');
@@ -209,7 +210,8 @@ test('full OAuth flow (start -> callback -> multi-account refresh -> disconnect)
   const discRes = await handleGoogleOAuthDisconnect(
     {
       method: 'DELETE',
-      url: '/api/auth/google/disconnect?accountId=conta2@empresa-b.com',
+      url: '/api/auth/google/disconnect',
+      body: { accountId: 'conta2@empresa-b.com' },
       headers: VALID_HEADERS,
       ip: '10.1.0.4',
     },
@@ -259,7 +261,8 @@ test('handleGoogleOAuthDisconnect enforces auth and per-user rate limit', async 
   const unauthRes = await handleGoogleOAuthDisconnect(
     {
       method: 'DELETE',
-      url: '/api/auth/google/disconnect?accountId=conta@empresa.com',
+      url: '/api/auth/google/disconnect',
+      body: { accountId: 'conta@empresa.com' },
       headers: {
         host: 'localhost:5173',
         origin: 'http://localhost:5173',
@@ -282,7 +285,8 @@ test('handleGoogleOAuthDisconnect enforces auth and per-user rate limit', async 
     const res = await handleGoogleOAuthDisconnect(
       {
         method: 'DELETE',
-        url: '/api/auth/google/disconnect?accountId=naoexiste@empresa.com',
+        url: '/api/auth/google/disconnect',
+        body: { accountId: 'naoexiste@empresa.com' },
         headers: VALID_HEADERS,
         ip: `10.99.0.${(i % 20) + 1}`,
       },
@@ -294,4 +298,47 @@ test('handleGoogleOAuthDisconnect enforces auth and per-user rate limit', async 
     }
   }
   assert.equal(sawRateLimit, true);
+});
+
+test('each request consumes a single per-user rate-limit slot (30 per minute)', async () => {
+  const { repo } = createInMemoryOAuthRepo();
+  const verify = async () => ({ uid: 'uid-single-slot', email: 'slot@empresa.com', emailVerified: true });
+  const statuses: number[] = [];
+  for (let i = 0; i < 31; i++) {
+    const res = await handleGoogleOAuthStart(
+      { method: 'POST', headers: VALID_HEADERS, ip: '10.2.0.1' },
+      { verifyToken: verify, env: TEST_ENV, repo },
+    );
+    statuses.push(res.status);
+  }
+  assert.deepEqual([...new Set(statuses.slice(0, 30))], [200]);
+  assert.equal(statuses[30], 429);
+});
+
+test('invalid_client on refresh is a server problem and does not mark the account needs_reconnect', async () => {
+  const { repo, statusUpdates } = createInMemoryOAuthRepo();
+  const encrypted = encryptSecret('1//rt', TEST_ENC_KEY, 'uid-cfg::google::a@empresa.com', 1);
+  await repo.upsertConnection({
+    ownerUid: 'uid-cfg',
+    ownerEmail: 'a@empresa.com',
+    email: 'a@empresa.com',
+    scopes: [],
+    refreshTokenCiphertext: encrypted.ciphertext,
+    iv: encrypted.iv,
+    authTag: encrypted.authTag,
+    keyVersion: 1,
+  });
+  const res = await handleGoogleOAuthTokens(
+    { method: 'POST', headers: VALID_HEADERS, body: {}, ip: '10.2.0.2' },
+    {
+      verifyToken: async () => ({ uid: 'uid-cfg', email: 'a@empresa.com', emailVerified: true }),
+      env: TEST_ENV,
+      repo,
+      fetchImpl: (async () =>
+        new Response(JSON.stringify({ error: 'invalid_client' }), { status: 401 })) as typeof fetch,
+    },
+  );
+  const accounts = res.body?.accounts as Array<{ status: string }>;
+  assert.equal(accounts[0].status, 'error');
+  assert.deepEqual(statusUpdates.map((u) => u.status), ['connected']);
 });

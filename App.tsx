@@ -33,6 +33,10 @@ import {
   type ConnectedAccountRecord,
 } from './utils/accountsStore';
 import {
+  filterAccountsByOrganization,
+  filterChatSpacesByOrganization,
+  filterEmailsByOrganization,
+  filterEventsByOrganization,
   filterLauncherAppsByOrganization,
   groupAccountsByOrganization,
 } from './utils/multiAccountLogic';
@@ -56,6 +60,7 @@ import {
   signOutGoogle,
   subscribeAuth,
   subscribeTokenExpiry,
+  waitForPendingAccountRemovals,
 } from './utils/firebase';
 import {
   extractFirebaseUserPhotoUrl,
@@ -67,8 +72,10 @@ import { GoogleSignInButton } from './components/GoogleSignInButton';
 import LoginScreen from './components/LoginScreen';
 import OrganizationSelectorDropdown from './components/OrganizationSelectorDropdown';
 import { hasActiveByokGoogleClientId } from './utils/byokConfig';
+import { clearOfflineCache } from './utils/offlineCache';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAStatusBar';
 import { WorkspaceConfirmDialog } from './components/WorkspaceConfirmDialog';
+import { confirmWorkspaceAction } from './utils/workspaceConfirm';
 
 type HomeModuleId = 'agenda' | 'tasks' | 'inbox' | 'postits';
 type ModuleSpan = 3 | 4 | 5 | 6 | 7 | 8 | 9 | 12;
@@ -334,6 +341,12 @@ export default function App() {
     const unsubscribe = subscribeAuth(async (firebaseUser, accessToken) => {
       try {
         if (firebaseUser) {
+          const switchedFrom = cloudUserRef.current?.uid;
+          if (switchedFrom && !switchedFrom.startsWith('byok:') && switchedFrom !== firebaseUser.uid) {
+            bridge.clearWorkspaceSessionData();
+            setConnectedAccounts([]);
+            setData(await bridge.getInitialData());
+          }
           const displayName = firebaseUser.displayName || firebaseUser.email?.split('@')[0] || 'Usuário';
           const storedAccounts = bridge.getConnectedAccounts({ provider: 'google' });
           const matchedStored = firebaseUser.email
@@ -357,14 +370,39 @@ export default function App() {
           const hydrated = await bridge.hydrateFromCloud(profile);
           setData(hydrated);
         } else {
-          if (hasActiveByokGoogleClientId() && cloudUserRef.current?.uid?.startsWith('byok:')) {
+          const previousUser = cloudUserRef.current;
+          const byokActive = hasActiveByokGoogleClientId();
+          if (byokActive && previousUser?.uid?.startsWith('byok:')) {
             return;
+          }
+          if (byokActive && !previousUser && accessToken) {
+            const accounts = bridge.getConnectedAccounts({ provider: 'google' });
+            const defaultId = bridge.getDefaultAccountId();
+            const account =
+              accounts.find((a) => a.id === defaultId) ?? accounts.find((a) => a.status === 'connected');
+            if (account) {
+              const profile: CloudUserProfile = {
+                uid: `byok:${account.id}`,
+                name: account.name,
+                email: account.email,
+                avatar: resolvePreferredAvatar([account.avatar], account.name),
+              };
+              setCloudUser(profile);
+              setHasWorkspaceToken(true);
+              setData(await bridge.hydrateFromCloud(profile));
+              return;
+            }
           }
           setCloudUser(null);
           setProfileAvatarFailed(false);
           setHasWorkspaceToken(false);
           setWorkspaceTokenExpired(false);
           bridge.setCloudUser(null);
+          if (previousUser && !previousUser.uid.startsWith('byok:')) {
+            bridge.clearWorkspaceSessionData();
+            setConnectedAccounts([]);
+            setData(await bridge.getInitialData());
+          }
         }
       } finally {
         setAuthResolved(true);
@@ -490,25 +528,56 @@ export default function App() {
     }
   };
 
-  const handleGoogleSignOut = async () => {
+  const confirmLocalDataLoss = async (options: {
+    title: string;
+    intro: string;
+    confirmLabel: string;
+    onlyIfAtRisk?: boolean;
+  }): Promise<boolean> => {
+    const pending = bridge.countPendingSends();
+    if (options.onlyIfAtRisk && pending === 0) {
+      const local = await bridge.getInitialData();
+      const hasLocalWork =
+        Boolean(local.notes?.length) || local.emails.some((e) => e.folder === 'drafts' && e.localPendingSync);
+      if (!hasLocalWork) return true;
+    }
+    const warning =
+      pending === 0
+        ? ''
+        : pending === 1
+          ? ' 1 e-mail agendado ou na caixa de saída não será enviado.'
+          : ` ${pending} e-mails agendados ou na caixa de saída não serão enviados.`;
+    return confirmWorkspaceAction({
+      title: options.title,
+      description: `${options.intro} Serão apagados deste dispositivo as notas, os rascunhos não sincronizados, os e-mails agendados e a caixa de saída.${warning}`,
+      confirmLabel: options.confirmLabel,
+      danger: true,
+    });
+  };
+
+  const handleGoogleSignOut = async (options?: { alwaysAsk?: boolean }) => {
+    const confirmed = await confirmLocalDataLoss({
+      title: 'Sair de todas as contas?',
+      intro: 'A sessão será encerrada.',
+      confirmLabel: 'Sair',
+      onlyIfAtRisk: !options?.alwaysAsk,
+    });
+    if (confirmed) await signOutNow();
+  };
+
+  const signOutNow = async () => {
     setAuthBusy(true);
     try {
       await signOutGoogle();
-      setCloudUser(null);
-      setGuestBypass(false);
-      setActiveApp(null);
       try {
         window.sessionStorage.removeItem('google_os_guest_session_v1');
       } catch {
         // ignore storage errors
       }
-      setHasWorkspaceToken(false);
       bridge.clearWorkspaceSessionData();
-      setConnectedAccounts([]);
-      const localData = await bridge.getInitialData();
-      setData(localData);
-      addToast('Você saiu da conta Google.');
-      setShowProfileMenu(false);
+      await clearOfflineCache().catch(() => {});
+      // A full reload stops in-flight syncs from writing the previous user's data back.
+      window.location.reload();
     } catch {
       addToast('Não foi possível encerrar a sessão agora.');
     } finally {
@@ -599,30 +668,40 @@ export default function App() {
           } catch {
               // ignore storage errors
           }
+          let fresh: DashboardData;
           if (!cloudUser && res.account?.email) {
               const displayName = res.account.name || res.account.email.split('@')[0] || 'Usuário';
-              setCloudUser({
+              const profile: CloudUserProfile = {
                   uid: res.account.externalId || `byok:${res.account.id}`,
                   name: displayName,
                   email: res.account.email,
                   avatar: resolvePreferredAvatar([res.account.avatar], displayName),
-              });
+              };
+              setCloudUser(profile);
               setProfileAvatarFailed(false);
+              fresh = await bridge.hydrateFromCloud(profile);
+          } else {
+              fresh = await bridge.getInitialData();
           }
-          const fresh = await bridge.getInitialData();
           setData(fresh);
           setConnectedAccounts(bridge.getConnectedAccounts({ provider: 'google' }));
           const tokenNow = hasWorkspaceAccessToken();
           setHasWorkspaceToken(tokenNow);
           if (tokenNow) setWorkspaceTokenExpired(false);
-          addToast(
-              res.account?.email
-                  ? `Conta ${res.account.email} adicionada e sincronizada.`
-                  : 'Conta Google adicionada com sucesso.',
-          );
+          const email = res.account?.email;
+          if (loginHint && email && normalizeAccountId(email) !== normalizeAccountId(loginHint)) {
+              addToast(`Você entrou com ${email}. A conta ${loginHint} continua desconectada.`);
+          } else {
+              addToast(
+                  email
+                      ? `Conta ${email} adicionada e sincronizada.`
+                      : 'Conta Google adicionada com sucesso.',
+              );
+          }
       } catch (err) {
           const msg = err instanceof Error ? err.message : '';
-          if (msg && !msg.toLowerCase().includes('popup-closed')) {
+          const code = (err as { code?: string })?.code;
+          if (code !== 'auth/popup-closed-by-user' && msg && !msg.toLowerCase().includes('popup-closed')) {
               addToast(msg);
           }
       } finally {
@@ -631,36 +710,34 @@ export default function App() {
   };
 
   const handleRemoveGoogleAccount = async (accountId: string) => {
-      await bridge.disconnectAccount(accountId);
-      await refreshDashboardData();
-      addToast('Conta Google removida da visão unificada.');
+      try {
+          const isLast = bridge
+              .getConnectedAccounts({ provider: 'google' })
+              .every((a) => a.id === normalizeAccountId(accountId));
+          if (isLast) {
+              const confirmed = await confirmLocalDataLoss({
+                  title: 'Remover a última conta?',
+                  intro: 'Esta é a única conta conectada, então removê-la encerra a sessão.',
+                  confirmLabel: 'Remover e sair',
+              });
+              if (!confirmed) return;
+          }
+          await bridge.disconnectAccount(accountId);
+          if (isLast) {
+              await waitForPendingAccountRemovals();
+              await signOutNow();
+              return;
+          }
+          await refreshDashboardData();
+          addToast('Conta Google removida da visão unificada.');
+      } catch {
+          addToast('Não foi possível remover a conta agora.');
+      }
   };
 
-  const handleSyncTaskToCalendar = (task: TaskItem) => {
-      if (!data || !task.date) return;
-      const startDate = new Date(task.date);
-      if (task.time) {
-          const [hh, mm] = task.time.split(':').map(Number);
-          startDate.setHours(Number.isFinite(hh) ? hh : 9, Number.isFinite(mm) ? mm : 0, 0, 0);
-      }
-      const endDate = new Date(startDate.getTime() + 45 * 60000);
-      const eventId = `ev_task_${task.id}`;
-      const existingEvents = data.events || [];
-      const exists = existingEvents.some((e: CalendarEvent) => e.id === eventId);
-      const syncedEvent: CalendarEvent = {
-          id: eventId,
-          title: `✓ ${task.title}`,
-          start: startDate.toISOString(),
-          end: endDate.toISOString(),
-          calendarId: 'primary',
-          color: '#3B82F6',
-          description: task.details || 'Bloco de foco sincronizado do Google Tarefas'
-      };
-      const nextEvents = exists
-          ? existingEvents.map((e: CalendarEvent) => e.id === eventId ? syncedEvent : e)
-          : [syncedEvent, ...existingEvents];
-      updateEvents(nextEvents);
-      setSelectedEventId(eventId);
+  const reloadEvents = async () => {
+      const events = await bridge.getAllEvents();
+      setData(prev => prev ? { ...prev, events } : null);
   };
 
   const updateNotes = (newNotes: NoteItem[]) => {
@@ -859,7 +936,7 @@ export default function App() {
       });
   };
 
-  const handleQuickAddAgendaEvent = () => {
+  const handleQuickAddAgendaEvent = async () => {
       const title = newQuickEventTitle.trim();
       if (!title || !data) return;
       playAgendaSound('action');
@@ -867,21 +944,26 @@ export default function App() {
       const targetHour = selectedAgendaHour !== null ? selectedAgendaHour : 15;
       start.setHours(targetHour, 0, 0, 0);
       const end = new Date(start.getTime() + 45 * 60000);
-      const newEv: CalendarEvent = {
-          id: `ev_${Date.now()}`,
-          title,
-          start: start.toISOString(),
-          end: end.toISOString(),
-          calendarId: 'primary',
-          location: 'Google Meet · Sincronizado',
-          description: 'Compromisso adicionado pelo Calendário estendido da Home.',
-          meetLink: 'https://meet.google.com/new',
-          color: '#3B82F6'
-      };
-      updateEvents([...(data.events || []), newEv]);
-      setSelectedEventId(newEv.id);
-      setNewQuickEventTitle('');
-      addToast(`Compromisso agendado às ${String(targetHour).padStart(2, '0')}:00.`);
+      try {
+          const res = await bridge.createCalendarEvent({
+              title,
+              start: start.toISOString(),
+              end: end.toISOString(),
+              description: 'Compromisso adicionado pelo Calendário estendido da Home.',
+              color: '#3B82F6',
+              accountId:
+                  selectedOrgId === 'all'
+                      ? undefined
+                      : filterAccountsByOrganization(connectedAccounts, selectedOrgId)[0]?.id,
+          });
+          if (!res.success) return;
+          await reloadEvents();
+          setSelectedEventId(res.id || null);
+          setNewQuickEventTitle('');
+          addToast(`Compromisso agendado às ${String(targetHour).padStart(2, '0')}:00.`);
+      } catch (err) {
+          addToast(err instanceof Error ? err.message : 'Não foi possível criar o evento.');
+      }
   };
 
   const handleResetHomeModules = () => {
@@ -1140,6 +1222,25 @@ export default function App() {
     }, 520);
   };
 
+  useEffect(() => {
+    if (!cloudUser && !hasWorkspaceToken) return;
+    const flush = async () => {
+      try {
+        const sent = await bridge.flushScheduledEmails();
+        const emails = await bridge.getEmails();
+        setData((prev) => (prev ? { ...prev, emails } : prev));
+        if (sent > 0) {
+          addToast(sent === 1 ? '1 e-mail agendado foi enviado.' : `${sent} e-mails agendados foram enviados.`);
+        }
+      } catch {
+        // Failures are recorded on each scheduled item.
+      }
+    };
+    void flush();
+    const timer = window.setInterval(() => void flush(), 60_000);
+    return () => window.clearInterval(timer);
+  }, [cloudUser, hasWorkspaceToken]);
+
   if (loading || !data) {
     return <GoogleLoader darkMode={darkMode} />;
   }
@@ -1319,6 +1420,7 @@ export default function App() {
               authBusy={authBusy}
               onSignInGoogle={handleGoogleSignIn}
               onSignOutGoogle={handleGoogleSignOut}
+              onRemoteSignOut={signOutNow}
               onSyncGoogleWorkspace={handleSyncGoogleWorkspace}
               connectedAccounts={connectedAccounts}
               onAddGoogleAccount={handleAddGoogleAccount}
@@ -1842,7 +1944,7 @@ export default function App() {
                                         <button
                                             type="button"
                                             disabled={authBusy}
-                                            onClick={handleGoogleSignOut}
+                                            onClick={() => void handleGoogleSignOut()}
                                             className="min-h-[34px] px-4 py-1.5 rounded-full glass-item text-sm font-medium text-red-500 hover:opacity-90 transition-all disabled:opacity-50"
                                         >
                                             {authBusy ? 'Saindo...' : 'Sair de todas as contas'}
@@ -1984,9 +2086,21 @@ export default function App() {
         <div className="flex-1 md:min-h-0 relative w-full md:h-full md:overflow-y-auto overflow-x-hidden md:pr-1 custom-scrollbar flex flex-col">
             {(() => {
                 const nowMs = Date.now();
-                const allTasks = data.tasks || [];
+                const orgAccountRefs = new Set(
+                    filterAccountsByOrganization(connectedAccounts, selectedOrgId).flatMap((acc) => [
+                        normalizeAccountId(acc.id),
+                        normalizeAccountId(acc.email),
+                    ]),
+                );
+                const allTasks = (data.tasks || []).filter(
+                    (t: TaskItem) =>
+                        selectedOrgId === 'all' || orgAccountRefs.has(normalizeAccountId(t.accountId || t.accountEmail || '')),
+                );
 
-                const scopedHomeEvents = deduplicateUnifiedCalendarEvents(data.events || []);
+                const scopedHomeEvents = filterEventsByOrganization(
+                    deduplicateUnifiedCalendarEvents(data.events || []),
+                    selectedOrgId,
+                );
                 const sortedEvents = [...scopedHomeEvents]
                     .sort((a: CalendarEvent, b: CalendarEvent) => new Date(a.start).getTime() - new Date(b.start).getTime());
 
@@ -2038,7 +2152,10 @@ export default function App() {
                     ? 'Sem eventos hoje'
                     : new Intl.DateTimeFormat('pt-BR', { day: 'numeric', month: 'short', year: 'numeric' }).format(selectedAgendaDate);
 
-                const allEmails = deduplicateAndGroupEmailsByThread(data.emails || []).filter(
+                const allEmails = filterEmailsByOrganization(
+                    deduplicateAndGroupEmailsByThread(data.emails || []),
+                    selectedOrgId,
+                ).filter(
                     (e: EmailItem) => emailBelongsToFolder(e, 'inbox') && !e.isMuted,
                 );
                 const unreadInboxCount = allEmails.filter((e: EmailItem) => !e.read).length;
@@ -2051,7 +2168,7 @@ export default function App() {
                 const overdueTasksCount = allTasks.filter((t: TaskItem) => isTaskOverdue(t.date, t.completed)).length;
                 const dueTodayTasksCount = pendingTasks.filter((t: TaskItem) => isTaskDueToday(t.date)).length;
 
-                const allChatSpaces: ChatSpace[] = data.chatSpaces || [];
+                const allChatSpaces: ChatSpace[] = filterChatSpacesByOrganization(data.chatSpaces || [], selectedOrgId);
                 const unreadChatsCount = allChatSpaces.reduce((acc, s) => acc + Math.max(0, s.unreadCount || 0), 0);
                 const latestChatSpace =
                     allChatSpaces.find((s) => (s.unreadCount || 0) > 0) || allChatSpaces[0] || null;

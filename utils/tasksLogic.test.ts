@@ -12,6 +12,9 @@ import {
   deleteSubtaskFromTask,
   updateSubtaskTitle,
   moveTaskToTopOfList,
+  toTaskDay,
+  toRemoteTaskPatch,
+  patchTaskById,
 } from './tasksLogic';
 import { TaskItem, TaskList } from './GASBridge';
 
@@ -199,3 +202,17 @@ test('computeNextRecurrenceDate clamps month-end dates and indentTaskIntoPreviou
   assert.deepEqual(sub.linkedSource, { type: 'doc', id: 'doc_1', label: 'Contrato.gdoc' });
 });
 
+test('Google task patches send local days and reach nested subtasks', () => {
+  assert.equal(toTaskDay('2026-04-10'), '2026-04-10');
+  assert.equal(toTaskDay(new Date(2026, 3, 10, 12).toISOString()), '2026-04-10');
+  assert.equal(isTaskDueToday('2026-04-10', new Date(2026, 3, 10, 9)), true);
+  assert.deepEqual(toRemoteTaskPatch({ date: undefined, time: undefined }), { date: '' });
+  assert.deepEqual(toRemoteTaskPatch({ starred: true }), {});
+  const patched = patchTaskById(
+    [{ id: 'p', title: 'P', completed: false, subtasks: [{ id: 's', title: 'S', completed: false }] }],
+    's',
+    { completed: true },
+  );
+  assert.equal(patched[0].subtasks?.[0].completed, true);
+  assert.equal(patched[0].completed, false);
+});

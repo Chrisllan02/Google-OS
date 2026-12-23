@@ -176,7 +176,13 @@ test('enforces strict tenant isolation: always uses verified JWT uid and ignores
   assert.equal(delMissing.status, 400);
 
   const delOk = await handleNeonMailApiRequest(
-    { method: 'DELETE', url: '/api/db/mail?accountId=real@example.com', headers: VALID_HEADERS, ip: '10.0.0.11' },
+    {
+      method: 'DELETE',
+      url: '/api/db/mail',
+      body: { accountId: 'real@example.com' },
+      headers: VALID_HEADERS,
+      ip: '10.0.0.11',
+    },
     { verifyToken: mockVerifyOk, repo },
   );
   assert.equal(delOk.status, 200);

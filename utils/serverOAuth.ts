@@ -14,6 +14,11 @@ export function isServerOAuthAvailable(): boolean {
   return serverOAuthAvailability === 'available' && Date.now() >= unconfiguredUntilMs;
 }
 
+export function getServerOAuthAvailability(): 'unknown' | 'available' | 'unavailable' {
+  if (serverOAuthAvailability === 'unavailable' && Date.now() >= unconfiguredUntilMs) return 'unknown';
+  return serverOAuthAvailability;
+}
+
 export interface ServerOAuthAccountToken {
   accountId: string;
   email: string;
@@ -72,11 +77,9 @@ async function fetchWithGuard(input: string, init: RequestInit): Promise<Respons
     if (res.status === 503 || res.status === 404) {
       serverOAuthAvailability = 'unavailable';
       unconfiguredUntilMs = Date.now() + UNCONFIGURED_COOLDOWN_MS;
-      return null;
     }
     return res;
   } catch {
-    serverOAuthAvailability = 'unavailable';
     return null;
   } finally {
     clearTimeout(timer);
@@ -102,12 +105,10 @@ export async function fetchPersistentGoogleTokens(accountId?: string): Promise<{
     headers,
     body: JSON.stringify(accountId ? { accountId } : {}),
   });
-  if (!res) {
-    serverOAuthAvailability = 'unavailable';
+  if (res && (res.status === 503 || res.status === 404)) {
     return { configured: false, accounts: [] };
   }
-  if (!res.ok) {
-    serverOAuthAvailability = 'unavailable';
+  if (!res?.ok) {
     return { configured: true, accounts: [] };
   }
   try {
@@ -126,7 +127,6 @@ export async function fetchPersistentGoogleTokens(accountId?: string): Promise<{
       accounts: Array.isArray(data.accounts) ? data.accounts : [],
     };
   } catch {
-    serverOAuthAvailability = 'unavailable';
     return { configured: true, accounts: [] };
   }
 }
@@ -140,41 +140,14 @@ export async function startServerGoogleOAuthPopup(loginHint?: string): Promise<S
   if (!canAttemptServerOAuth()) {
     return { configured: false, ok: false };
   }
-  const headers = await buildAuthHeaders();
-  if (!headers) return { configured: false, ok: false };
-
-  const res = await fetchWithGuard(OAUTH_START_ENDPOINT, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({
-      loginHint,
-      ownerEmail: auth.currentUser?.email || undefined,
-    }),
-  });
-  if (!res) {
-    return { configured: false, ok: false };
-  }
-  if (!res.ok) {
-    return { configured: false, ok: false };
-  }
-
-  let authUrl = '';
-  try {
-    const data = (await res.json()) as { configured?: boolean; authUrl?: string };
-    if (!data?.configured || !data.authUrl) {
-      return { configured: false, ok: false };
-    }
-    authUrl = data.authUrl;
-  } catch {
-    return { configured: false, ok: false };
-  }
 
   const width = 520;
   const height = 680;
   const left = Math.max(0, Math.round(window.screenX + (window.outerWidth - width) / 2));
   const top = Math.max(0, Math.round(window.screenY + (window.outerHeight - height) / 2));
+  // Opened before any await, otherwise popup blockers no longer see a user gesture.
   const popup = window.open(
-    authUrl,
+    '',
     'google_os_oauth_connect',
     `popup=yes,width=${width},height=${height},left=${left},top=${top},noopener=no`,
   );
@@ -185,6 +158,52 @@ export async function startServerGoogleOAuthPopup(loginHint?: string): Promise<S
       error: 'O navegador bloqueou o popup de login do Google. Libere popups para este endereço e tente novamente.',
     };
   }
+  const abort = (result: ServerOAuthPopupResult): ServerOAuthPopupResult => {
+    const closedByUser = popup.closed;
+    try {
+      popup.close();
+    } catch {
+      // ignore
+    }
+    return closedByUser ? { configured: true, ok: false, cancelled: true } : result;
+  };
+
+  const headers = await buildAuthHeaders();
+  if (!headers) return abort({ configured: false, ok: false });
+
+  const res = await fetchWithGuard(OAUTH_START_ENDPOINT, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      loginHint,
+      ownerEmail: auth.currentUser?.email || undefined,
+    }),
+  });
+  if (!res || res.status === 503 || res.status === 404) {
+    return abort({ configured: false, ok: false });
+  }
+  if (!res.ok) {
+    let error = 'Não foi possível iniciar a conexão da conta Google.';
+    try {
+      const data = (await res.json()) as { error?: unknown };
+      if (typeof data?.error === 'string' && data.error) error = data.error;
+    } catch {
+      // keep generic message
+    }
+    return abort({ configured: true, ok: false, error });
+  }
+
+  let authUrl = '';
+  try {
+    const data = (await res.json()) as { configured?: boolean; authUrl?: string };
+    if (data?.configured && data.authUrl) authUrl = data.authUrl;
+  } catch {
+    // handled below
+  }
+  if (!authUrl || popup.closed) {
+    return abort({ configured: false, ok: false });
+  }
+  popup.location.href = authUrl;
 
   return await new Promise<ServerOAuthPopupResult>((resolve) => {
     let settled = false;
@@ -234,7 +253,9 @@ export async function startServerGoogleOAuthPopup(loginHint?: string): Promise<S
     const closePoll = setInterval(() => {
       try {
         if (popup.closed) {
-          finish({ configured: true, ok: false, cancelled: true });
+          clearInterval(closePoll);
+          // The result message can arrive after the window is already reported as closed.
+          setTimeout(() => finish({ configured: true, ok: false, cancelled: true }), 700);
         }
       } catch {
         // ignore COOP cross-origin checks while Google page is loaded
@@ -256,13 +277,12 @@ export async function disconnectServerGoogleOAuth(accountId: string): Promise<bo
   if (!accountId || !canAttemptServerOAuth()) return false;
   const headers = await buildAuthHeaders();
   if (!headers) return false;
-  const res = await fetchWithGuard(
-    `${OAUTH_DISCONNECT_ENDPOINT}?accountId=${encodeURIComponent(accountId)}`,
-    {
-      method: 'DELETE',
-      headers,
-    },
-  );
+  const res = await fetchWithGuard(OAUTH_DISCONNECT_ENDPOINT, {
+    method: 'DELETE',
+    headers,
+    body: JSON.stringify({ accountId }),
+    keepalive: true,
+  });
   return Boolean(res?.ok);
 }
 

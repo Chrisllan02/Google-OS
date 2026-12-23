@@ -351,3 +351,48 @@ export function buildExportHtmlDocument(title: string, safeBodyHtml: string): st
   return `<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><title>${safeTitle}</title></head><body style="font-family:sans-serif;max-width:800px;margin:40px auto;line-height:1.6;">${safeBodyHtml}</body></html>`;
 }
 
+
+const APP_CREATED_PREFIX = 'workspace_app_created_';
+const OUR_VERSION_PREFIX = 'workspace_app_synced_';
+
+/** Remembers the remote version produced by our own last write. */
+export function markOurRemoteVersion(id: string, modifiedTime: string | undefined): void {
+  if (!modifiedTime) return;
+  try {
+    localStorage.setItem(`${OUR_VERSION_PREFIX}${id}`, modifiedTime);
+  } catch {
+    // ignore
+  }
+}
+
+export function isOurRemoteVersion(id: string, modifiedTime: string | undefined): boolean {
+  if (!modifiedTime) return false;
+  try {
+    return localStorage.getItem(`${OUR_VERSION_PREFIX}${id}`) === modifiedTime;
+  } catch {
+    return false;
+  }
+}
+
+/** Files created inside this app hold nothing our editors cannot write back. */
+export function markCreatedInApp(id: string): void {
+  try {
+    localStorage.setItem(`${APP_CREATED_PREFIX}${id}`, '1');
+  } catch {
+    // ignore
+  }
+}
+
+export function wasCreatedInApp(id: string): boolean {
+  try {
+    return localStorage.getItem(`${APP_CREATED_PREFIX}${id}`) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export const MAIN_DOC_TAB_ID = 'tab-main';
+
+export function findMainDocTab(tabs: DocTabSection[]): DocTabSection | undefined {
+  return tabs.find((t) => t.id === MAIN_DOC_TAB_ID);
+}

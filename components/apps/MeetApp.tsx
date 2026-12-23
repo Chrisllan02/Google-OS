@@ -62,6 +62,8 @@ import {
   formatLocalDateInput,
   normalizeMeetingCode,
   buildMeetHostPeerId,
+  getRealEventMeetUrl,
+  isOfficialMeetUrl,
   buildOfficialMeetUrl,
   formatCallDuration,
   computeGridColumns,
@@ -350,6 +352,8 @@ export default function MeetApp({
   const [remoteParticipants, setRemoteParticipants] = useState<RemoteParticipant[]>([]);
   const [callSeconds, setCallSeconds] = useState(0);
   const [lastCallDuration, setLastCallDuration] = useState(0);
+  const [meetUri, setMeetUri] = useState<string | null>(null);
+  const [laterLinkUri, setLaterLinkUri] = useState<string | null>(null);
   const [savedSummaryDoc, setSavedSummaryDoc] = useState<EnrichedDriveItem | null>(null);
   const [allowScreenShare, setAllowScreenShare] = useState(true);
 
@@ -440,6 +444,7 @@ export default function MeetApp({
   const moreMenuRef = useRef<HTMLDivElement>(null);
   const reactionMenuRef = useRef<HTMLDivElement>(null);
   const handledDeepLinkRef = useRef<string | null>(null);
+  const hostPeerIdRef = useRef<string | null>(null);
   const micOnRef = useRef(micOn);
   const camOnRef = useRef(camOn);
   const sidePanelRef = useRef(sidePanel);
@@ -571,13 +576,9 @@ export default function MeetApp({
       // Security: un-admitted peers may only knock with a display name until approved by host.
       pendingConnsRef.current.set(conn.peer, conn);
       conn.on('data', (incoming: unknown) => {
+        if (admittedPeersRef.current.has(conn.peer)) return;
         const parsed = sanitizeMeetPeerMessage(incoming);
-        if (!parsed) return;
-        if (admittedPeersRef.current.has(conn.peer)) {
-          handleIncomingData(conn.peer, parsed);
-          return;
-        }
-        if (parsed.type === 'knock') {
+        if (parsed?.type === 'knock') {
           enqueueWaitingPeer(conn.peer, parsed.name);
         }
       });
@@ -607,6 +608,7 @@ export default function MeetApp({
       return;
     }
     if (claimHost) {
+      hostPeerIdRef.current = null;
       if (peerRef.current && !peerRef.current.destroyed) {
         peerRef.current.destroy();
       }
@@ -828,6 +830,16 @@ export default function MeetApp({
     switch (incoming.type) {
       case 'knock':
         break;
+      case 'mute':
+        if (peerId !== hostPeerIdRef.current) break;
+        localStream.current?.getAudioTracks().forEach((track) => {
+          track.enabled = false;
+        });
+        setMicOn(false);
+        setVolumeLevel(0);
+        broadcastData({ type: 'status', mic: false });
+        toast('O organizador desativou seu microfone');
+        break;
       case 'chat':
         setMessages((prev) => [
           ...prev,
@@ -885,6 +897,7 @@ export default function MeetApp({
   const connectToPeer = (remoteId: string) => {
     if (!peerRef.current || peerRef.current.destroyed) return;
     admittedPeersRef.current.add(remoteId);
+    hostPeerIdRef.current = remoteId;
     if (localStream.current) {
       const call = peerRef.current.call(remoteId, localStream.current);
       if (call) handleMediaCall(call);
@@ -1113,11 +1126,12 @@ export default function MeetApp({
         reader.onerror = () => reject(new Error('Falha ao ler gravação.'));
         reader.readAsDataURL(lastRecording.blob);
       });
-      await bridge.uploadFileToDrive(dataUrl, lastRecording.fileName, mimeType, null);
+      const uploaded = await bridge.uploadFileToDrive(dataUrl, lastRecording.fileName, mimeType, null);
+      if (!uploaded) return;
       setRecordingSavedToDrive(true);
       toast(`Gravação "${lastRecording.fileName}" enviada ao Google Drive.`);
-    } catch {
-      toast('Não foi possível enviar a gravação ao Google Drive.');
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Não foi possível enviar a gravação ao Google Drive.');
     } finally {
       setUploadingRecording(false);
     }
@@ -1350,7 +1364,7 @@ export default function MeetApp({
     const matchedEvent =
       data?.event ||
       (data?.events || []).find((ev) => ev.meetLink && normalizeMeetingCode(ev.meetLink) === normalized);
-    void joinMeetingByCode(normalized, matchedEvent?.title, matchedEvent);
+    void joinMeetingByCode(rawCode, matchedEvent?.title, matchedEvent);
   }, [data?.roomCode, data?.event, data?.events]);
 
   useEffect(() => {
@@ -1524,6 +1538,7 @@ export default function MeetApp({
 
   const createInstantMeeting = async () => {
     let code = generateMeetingCode();
+    let uri: string | null = null;
     let createdSpaceMeta: { spaceName: string; accountId?: string; accountEmail?: string } | null = null;
     try {
       const realSpace = await bridge.createRealMeetSpace({
@@ -1532,6 +1547,7 @@ export default function MeetApp({
       });
       if (realSpace?.meetingCode) {
         code = realSpace.meetingCode;
+        uri = realSpace.meetingUri || null;
         if (realSpace.spaceName) {
           createdSpaceMeta = {
             spaceName: realSpace.spaceName,
@@ -1545,11 +1561,12 @@ export default function MeetApp({
             : 'Sala real criada na sua conta Google Meet',
         );
       }
-    } catch {
-      /* offline or unauthenticated: continue with local room code */
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Não foi possível criar a sala no Google Meet');
     }
     setActiveMeetSpace(createdSpaceMeta);
     setMeetingId(code);
+    setMeetUri(uri);
     setMeetingTitle('Reunião instantânea');
     setActiveCalendarEvent(null);
     setIsHost(true);
@@ -1561,6 +1578,7 @@ export default function MeetApp({
 
   const createLaterMeeting = async () => {
     let code = generateMeetingCode();
+    let uri: string | null = null;
     try {
       const realSpace = await bridge.createRealMeetSpace({
         accountId: hostAccountId || undefined,
@@ -1568,6 +1586,7 @@ export default function MeetApp({
       });
       if (realSpace?.meetingCode) {
         code = realSpace.meetingCode;
+        uri = realSpace.meetingUri || null;
         if (realSpace.spaceName) {
           setActiveMeetSpace({
             spaceName: realSpace.spaceName,
@@ -1581,10 +1600,11 @@ export default function MeetApp({
             : 'Link real gerado via Google Meet',
         );
       }
-    } catch {
-      /* offline or unauthenticated: continue with local room code */
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Não foi possível criar a sala no Google Meet');
     }
     setLaterLinkModalCode(code);
+    setLaterLinkUri(uri);
     setShowNewMeetingMenu(false);
     await bridge.registerMeeting(code, buildMeetHostPeerId(code) || myPeerId || code);
   };
@@ -1594,6 +1614,9 @@ export default function MeetApp({
     if (!normalized) return;
     setActiveMeetSpace(null);
     setMeetingId(normalized);
+    setMeetUri(
+      calEvent ? getRealEventMeetUrl(calEvent) : isOfficialMeetUrl(rawInput.trim()) ? rawInput.trim() : null,
+    );
     setMeetingTitle(titleOverride || `Sala ${normalized}`);
     setActiveCalendarEvent(calEvent || null);
     setIsHost(Boolean(calEvent));
@@ -1606,8 +1629,6 @@ export default function MeetApp({
   const handleSaveScheduledMeeting = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!scheduleTitle.trim()) return;
-    const code = generateMeetingCode();
-    const meetLink = `https://meet.google.com/${code}`;
     const startDt = new Date(`${scheduleDate}T${scheduleStart}:00`);
     const endDt = new Date(startDt.getTime() + scheduleDuration * 60000);
     const guests = scheduleGuests
@@ -1623,27 +1644,32 @@ export default function MeetApp({
       (a) => normalizeAccountId(a.id || a.email) === normalizeAccountId(hostAccountId),
     );
 
-    const res = await bridge.createCalendarEvent({
-      title: scheduleTitle.trim(),
-      start: startDt.toISOString(),
-      end: endDt.toISOString(),
-      calendarId: 'primary',
-      location: 'Google Meet',
-      meetLink,
-      accountId: selectedHostAcc?.id || hostAccountId || undefined,
-      accountEmail: selectedHostAcc?.email || undefined,
-      description: `Videoconferência agendada via Google Meet (${code})`,
-      guests,
-    });
+    let res: Awaited<ReturnType<typeof bridge.createCalendarEvent>>;
+    try {
+      res = await bridge.createCalendarEvent({
+        title: scheduleTitle.trim(),
+        start: startDt.toISOString(),
+        end: endDt.toISOString(),
+        calendarId: 'primary',
+        location: 'Google Meet',
+        accountId: selectedHostAcc?.id || hostAccountId || undefined,
+        accountEmail: selectedHostAcc?.email || undefined,
+        description: 'Videoconferência agendada pelo app Meet',
+        guests,
+      });
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Não foi possível agendar a reunião');
+      return;
+    }
 
     if (res.success) {
       const all = await bridge.getAllEvents();
       onUpdateEvents?.(all);
       setShowScheduleModal(false);
       toast(
-        selectedHostAcc?.email
-          ? `Reunião "${scheduleTitle.trim()}" agendada em ${selectedHostAcc.email}`
-          : `Reunião "${scheduleTitle.trim()}" agendada no Google Agenda`,
+        res.meetLink
+          ? `Reunião "${scheduleTitle.trim()}" agendada com link do Google Meet`
+          : `Reunião "${scheduleTitle.trim()}" salva sem link do Google Meet`,
       );
     }
   };
@@ -1683,6 +1709,7 @@ export default function MeetApp({
     pendingCallsRef.current.clear();
     pendingConnsRef.current.clear();
     admittedPeersRef.current.clear();
+    hostPeerIdRef.current = null;
     setScreenStream(null);
     setIsScreenSharing(false);
     setPinnedId(null);
@@ -1722,10 +1749,20 @@ export default function MeetApp({
       questions,
     });
     const docName = `Ata · ${meetingTitle} (${meetingId || 'meet'})`;
-    const created = await bridge.createDriveDocument('doc', docName);
-    await bridge.saveFileContent(created.id, html);
-    setSavedSummaryDoc(created);
-    toast(`Ata "${docName}" salva no Google Docs`);
+    try {
+      const created = await bridge.createDriveDocument('doc', docName);
+      if (!created) return;
+      await bridge.saveFileContent(created.id, html);
+      setSavedSummaryDoc(created);
+      const synced = await bridge.syncDocToGoogle(created.id, html, docName);
+      toast(
+        synced
+          ? `Ata "${docName}" salva no Google Docs`
+          : 'Ata salva neste app. O conteúdo não foi enviado ao Google Docs',
+      );
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Não foi possível salvar a ata');
+    }
   };
 
   const handleSendMessage = () => {
@@ -1766,14 +1803,20 @@ export default function MeetApp({
     setPinnedId((prev) => (prev === id ? null : id));
   };
 
+  const sendMute = (id: string) => {
+    const conn = connectionsRef.current.get(id)?.conn;
+    if (!isHost || !admittedPeersRef.current.has(id) || !conn?.open) return false;
+    conn.send({ type: 'mute' });
+    return true;
+  };
+
   const handleMuteRemote = (id: string) => {
-    setRemoteParticipants((prev) => prev.map((p) => (p.id === id ? { ...p, mic: false } : p)));
-    toast('Microfone do participante desativado');
+    toast(sendMute(id) ? 'Pedido para desativar o microfone enviado' : 'Sem conexão com o participante');
   };
 
   const handleMuteAll = () => {
-    setRemoteParticipants((prev) => prev.map((p) => ({ ...p, mic: false })));
-    toast('Todos os participantes foram silenciados');
+    const sent = remoteParticipants.filter((p) => sendMute(p.id)).length;
+    toast(sent > 0 ? 'Pedido para silenciar enviado aos participantes' : 'Nenhum participante conectado');
   };
 
   const handleRemoveParticipant = (id: string) => {
@@ -1800,10 +1843,12 @@ export default function MeetApp({
     }
     const cleanName = inviteName.trim().replace(/[<>&"']/g, '');
     const cleanTitle = (meetingTitle || `Sala ${meetingId}`).replace(/[<>&"']/g, '');
-    const meetUrl = `https://meet.google.com/${meetingId}`;
+    const roomInfo = meetUri
+      ? `<p>Link da sala: <a href="${meetUri}">${meetUri}</a></p>`
+      : `<p>Abra o app Meet do GoogleOS e entre com o código <code>${meetingId}</code>.</p>`;
     const greeting = cleanName ? `Olá ${cleanName},` : 'Olá,';
     const subject = `Convite para reunião: ${cleanTitle}`;
-    const htmlBody = `<p>${greeting}</p><p>Você foi convidado para entrar na reunião <strong>${cleanTitle}</strong>.</p><p>Link da sala: <a href="${meetUrl}">${meetUrl}</a> (código: <code>${meetingId}</code>)</p>`;
+    const htmlBody = `<p>${greeting}</p><p>Você foi convidado para entrar na reunião <strong>${cleanTitle}</strong>.</p>${roomInfo}`;
 
     setIsSendingInvite(true);
     try {
@@ -1909,8 +1954,11 @@ export default function MeetApp({
   };
 
   const copyMeetingDetails = () => {
-    const url = `https://meet.google.com/${meetingId}`;
-    navigator.clipboard?.writeText(`${meetingTitle}\nLink da videochamada: ${url}\nCódigo: ${meetingId}`);
+    navigator.clipboard?.writeText(
+      meetUri
+        ? `${meetingTitle}\nLink da videochamada: ${meetUri}`
+        : `${meetingTitle}\nCódigo da sala no app Meet do GoogleOS: ${meetingId}`,
+    );
     toast('Informações de participação copiadas');
   };
 
@@ -2407,7 +2455,7 @@ export default function MeetApp({
                     const startDate = new Date(ev.start);
                     const timeLabel = startDate.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
                     const dayLabel = startDate.toLocaleDateString('pt-BR', { day: '2-digit', month: 'short' });
-                    const officialUrl = buildOfficialMeetUrl(ev.meetLink || ev.meetCode);
+                    const officialUrl = getRealEventMeetUrl(ev);
                     const guestsCount = ev.guests?.length || 0;
                     const accColor =
                       meetAccounts.find(
@@ -2510,7 +2558,7 @@ export default function MeetApp({
               }`}
             >
               <div className="flex items-center justify-between mb-3">
-                <h3 className="text-base font-semibold">Link da reunião pronta</h3>
+                <h3 className="text-base font-semibold">{laterLinkUri ? 'Link da reunião pronta' : 'Sala interna criada'}</h3>
                 <button
                   type="button"
                   onClick={() => setLaterLinkModalCode(null)}
@@ -2521,35 +2569,36 @@ export default function MeetApp({
                 </button>
               </div>
               <p className="text-xs opacity-75 mb-4">
-                Envie este link para as pessoas com quem você quer se reunir ou salve para mais tarde.
+                {laterLinkUri
+                  ? 'Envie este link para as pessoas com quem você quer se reunir ou salve para mais tarde.'
+                  : 'Sem link do Google Meet. Quem for entrar precisa digitar este código no app Meet do GoogleOS.'}
               </p>
               <div
                 className={`flex items-center justify-between gap-2 px-3 py-2.5 rounded-lg border ${
                   isDarkMode ? 'bg-black/25 border-white/15' : 'bg-gray-100 border-gray-200'
                 }`}
               >
-                <span className="text-xs font-mono truncate">https://meet.google.com/{laterLinkModalCode}</span>
+                <span className="text-xs font-mono truncate">{laterLinkUri || laterLinkModalCode}</span>
                 <button
                   type="button"
                   onClick={() => {
-                    navigator.clipboard?.writeText(`https://meet.google.com/${laterLinkModalCode}`);
-                    toast('Link copiado para a área de transferência');
+                    navigator.clipboard?.writeText(laterLinkUri || laterLinkModalCode);
+                    toast(laterLinkUri ? 'Link copiado' : 'Código copiado');
                   }}
-                  aria-label="Copiar link"
+                  aria-label={laterLinkUri ? 'Copiar link' : 'Copiar código'}
                   className="p-1.5 rounded-md hover:bg-black/10 text-[#1A73E8] shrink-0"
                 >
                   <Copy size={16} />
                 </button>
               </div>
               <div className="flex flex-wrap justify-end gap-2 mt-5">
-                {buildOfficialMeetUrl(laterLinkModalCode) &&
+                {laterLinkUri &&
                   (isDesktopApp ? (
                     <button
                       type="button"
                       onClick={() => {
-                        const code = laterLinkModalCode;
                         setLaterLinkModalCode(null);
-                        openOfficialMeet(code);
+                        openOfficialMeet(laterLinkUri);
                       }}
                       className={`px-4 py-2 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 border ${
                         isDarkMode ? 'border-white/15 hover:bg-white/10' : 'border-gray-300 hover:bg-gray-100'
@@ -2559,7 +2608,7 @@ export default function MeetApp({
                     </button>
                   ) : (
                     <a
-                      href={buildOfficialMeetUrl(laterLinkModalCode) || '#'}
+                      href={laterLinkUri}
                       target="_blank"
                       rel="noopener noreferrer"
                       className={`px-4 py-2 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 border ${
@@ -2572,7 +2621,7 @@ export default function MeetApp({
                 <button
                   type="button"
                   onClick={() => {
-                    const code = laterLinkModalCode;
+                    const code = laterLinkUri || laterLinkModalCode;
                     setLaterLinkModalCode(null);
                     joinMeetingByCode(code, 'Reunião agendada');
                   }}
@@ -2845,12 +2894,12 @@ export default function MeetApp({
                 Participar agora (sala interna)
               </button>
 
-              {buildOfficialMeetUrl(meetingId) &&
+              {meetUri &&
                 (isDesktopApp ? (
                   <button
                     type="button"
                     data-testid="meet-open-official-btn"
-                    onClick={() => openOfficialMeet(meetingId)}
+                    onClick={() => openOfficialMeet(meetUri)}
                     className={`px-6 py-2.5 rounded-full font-medium text-xs w-full border inline-flex items-center justify-center gap-2 transition-colors ${
                       isDarkMode
                         ? 'border-white/20 hover:bg-white/10 text-white'
@@ -2861,7 +2910,7 @@ export default function MeetApp({
                   </button>
                 ) : (
                   <a
-                    href={buildOfficialMeetUrl(meetingId) || '#'}
+                    href={meetUri}
                     target="_blank"
                     rel="noopener noreferrer"
                     data-testid="meet-open-official-btn"
@@ -2961,7 +3010,7 @@ export default function MeetApp({
                     onClick={() => onOpenApp('doc', savedSummaryDoc)}
                     className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
                   >
-                    <Check size={14} /> Abrir ata no Google Docs
+                    <Check size={14} /> Abrir ata
                   </button>
                 ) : (
                   <button
@@ -3114,7 +3163,7 @@ export default function MeetApp({
                   blurEnabled={blurEnabled}
                   isPinned={pinnedId === spotlight.id}
                   onTogglePin={handleTogglePin}
-                  onMuteRemote={handleMuteRemote}
+                  onMuteRemote={isHost ? handleMuteRemote : undefined}
                 />
               </div>
               {others.length > 0 && (
@@ -3129,7 +3178,7 @@ export default function MeetApp({
                         blurEnabled={blurEnabled}
                         isPinned={pinnedId === p.id}
                         onTogglePin={handleTogglePin}
-                        onMuteRemote={handleMuteRemote}
+                        onMuteRemote={isHost ? handleMuteRemote : undefined}
                         compact
                       />
                     </div>
@@ -3149,7 +3198,7 @@ export default function MeetApp({
                     blurEnabled={blurEnabled}
                     isPinned={pinnedId === p.id}
                     onTogglePin={handleTogglePin}
-                    onMuteRemote={handleMuteRemote}
+                    onMuteRemote={isHost ? handleMuteRemote : undefined}
                   />
                 </div>
               ))}
@@ -3210,7 +3259,7 @@ export default function MeetApp({
                   <div className="p-3 rounded-xl bg-gray-50 border border-gray-200 space-y-2">
                     <div className="font-semibold text-gray-900">{meetingTitle}</div>
                     <div className="text-xs font-mono text-[#1A73E8] break-all">
-                      https://meet.google.com/{meetingId}
+                      {meetUri || `Código da sala: ${meetingId}`}
                     </div>
                     <div className="flex flex-wrap items-center gap-3 pt-1">
                       <button
@@ -3220,18 +3269,18 @@ export default function MeetApp({
                       >
                         <Copy size={13} /> Copiar informações
                       </button>
-                      {buildOfficialMeetUrl(meetingId) &&
+                      {meetUri &&
                         (isDesktopApp ? (
                           <button
                             type="button"
-                            onClick={() => openOfficialMeet(meetingId)}
+                            onClick={() => openOfficialMeet(meetUri)}
                             className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 hover:underline"
                           >
                             <Video size={13} /> Abrir no Meet oficial
                           </button>
                         ) : (
                           <a
-                            href={buildOfficialMeetUrl(meetingId) || '#'}
+                            href={meetUri}
                             target="_blank"
                             rel="noopener noreferrer"
                             className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 hover:underline"
@@ -3288,13 +3337,18 @@ export default function MeetApp({
                             key={`live_lvl_${lvl}`}
                             type="button"
                             onClick={async () => {
-                              setMeetAccessType(lvl);
-                              await bridge.updateRealMeetSpaceConfig(
-                                activeMeetSpace.spaceName,
-                                { accessType: lvl },
-                                activeMeetSpace.accountId,
-                              );
-                              toast('Política de acesso atualizada no Google Meet');
+                              try {
+                                const ok = await bridge.updateRealMeetSpaceConfig(
+                                  activeMeetSpace.spaceName,
+                                  { accessType: lvl },
+                                  activeMeetSpace.accountId,
+                                );
+                                if (!ok) return;
+                                setMeetAccessType(lvl);
+                                toast('Política de acesso atualizada no Google Meet');
+                              } catch (err) {
+                                toast(err instanceof Error ? err.message : 'Não foi possível atualizar o acesso');
+                              }
                             }}
                             className={`px-2 py-0.5 rounded-full text-[10px] font-medium ${
                               meetAccessType === lvl
@@ -3344,11 +3398,16 @@ export default function MeetApp({
                       type="button"
                       onClick={async () => {
                         if (activeMeetSpace?.spaceName) {
-                          const ended = await bridge.endRealMeetConference(
-                            activeMeetSpace.spaceName,
-                            activeMeetSpace.accountId,
-                          );
-                          if (!ended) return;
+                          try {
+                            const ended = await bridge.endRealMeetConference(
+                              activeMeetSpace.spaceName,
+                              activeMeetSpace.accountId,
+                            );
+                            if (!ended) return;
+                          } catch (err) {
+                            toast(err instanceof Error ? err.message : 'Não foi possível encerrar a reunião');
+                            return;
+                          }
                         }
                         leaveCall(true);
                       }}
@@ -3373,13 +3432,15 @@ export default function MeetApp({
                     >
                       <UserPlus size={14} /> Adicionar pessoas
                     </button>
-                    <button
-                      type="button"
-                      onClick={handleMuteAll}
-                      className="py-2 px-3 rounded-lg border border-gray-200 hover:bg-gray-100 text-xs font-medium text-gray-700"
-                    >
-                      Silenciar todos
-                    </button>
+                    {isHost && (
+                      <button
+                        type="button"
+                        onClick={handleMuteAll}
+                        className="py-2 px-3 rounded-lg border border-gray-200 hover:bg-gray-100 text-xs font-medium text-gray-700"
+                      >
+                        Silenciar todos
+                      </button>
+                    )}
                   </div>
 
                   <div className="flex items-center gap-2 px-3 py-1.5 rounded-lg border border-gray-200 bg-gray-50">
@@ -3467,6 +3528,7 @@ export default function MeetApp({
                             onClick={() =>
                               p.isLocal ? toggleMic() : handleMuteRemote(p.id)
                             }
+                            disabled={!p.isLocal && (!isHost || !p.mic)}
                             aria-label={p.mic ? `Silenciar ${p.name}` : `Microfone de ${p.name} desligado`}
                             className={`p-1.5 rounded-full ${
                               p.mic ? 'text-gray-600 hover:bg-gray-100' : 'text-red-500 bg-red-50'

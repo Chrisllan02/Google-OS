@@ -65,10 +65,14 @@ export interface AccountUpsertInput {
 export interface StorageLike {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
+  removeItem?(key: string): void;
 }
 
 export const CONNECTED_ACCOUNTS_STORAGE_KEY = 'workspace_connected_accounts_v1';
 export const LEGACY_GOOGLE_ACCOUNTS_STORAGE_KEY = 'workspace_google_accounts_v1';
+export const REMOVED_ACCOUNTS_STORAGE_KEY = 'workspace_removed_accounts_v1';
+export const PENDING_REMOVALS_STORAGE_KEY = 'workspace_pending_removals_v1';
+export const ACCOUNTS_OWNER_STORAGE_KEY = 'workspace_accounts_owner_v1';
 
 // Backwards-compatible aliases
 export type GoogleAccountStatus = AccountConnectionStatus;
@@ -315,6 +319,162 @@ export function saveStoredAccounts(
     store.setItem(CONNECTED_ACCOUNTS_STORAGE_KEY, JSON.stringify(safe));
   } catch {
     // ignore storage errors
+  }
+}
+
+interface RemovedAccount {
+  id: string;
+  confirmed: boolean;
+}
+
+function loadRemovedAccounts(storage?: StorageLike | null): RemovedAccount[] {
+  try {
+    const parsed: unknown = JSON.parse(resolveStorage(storage)?.getItem(REMOVED_ACCOUNTS_STORAGE_KEY) || '[]');
+    if (!Array.isArray(parsed)) return [];
+    return parsed.flatMap((item): RemovedAccount[] => {
+      if (typeof item === 'string') return [{ id: item, confirmed: false }];
+      return typeof item?.id === 'string' ? [{ id: item.id, confirmed: item.confirmed === true }] : [];
+    });
+  } catch {
+    return [];
+  }
+}
+
+function saveRemovedAccounts(entries: RemovedAccount[], storage?: StorageLike | null): void {
+  try {
+    resolveStorage(storage)?.setItem(REMOVED_ACCOUNTS_STORAGE_KEY, JSON.stringify(entries));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function getAccountsOwner(storage?: StorageLike | null): string | null {
+  try {
+    return resolveStorage(storage)?.getItem(ACCOUNTS_OWNER_STORAGE_KEY) || null;
+  } catch {
+    return null;
+  }
+}
+
+export function setAccountsOwner(ownerUid: string, storage?: StorageLike | null): void {
+  try {
+    resolveStorage(storage)?.setItem(ACCOUNTS_OWNER_STORAGE_KEY, ownerUid);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+// Removals that outlive sign-out are stored only as hashes, so the next user cannot read them (FNV-1a 64).
+function fingerprint(value: string): string {
+  let hash = 0xcbf29ce484222325n;
+  for (let i = 0; i < value.length; i++) {
+    hash = BigInt.asUintN(64, (hash ^ BigInt(value.charCodeAt(i))) * 0x100000001b3n);
+  }
+  return hash.toString(16);
+}
+
+function loadPendingRemovals(storage?: StorageLike | null): Record<string, string[]> {
+  try {
+    const parsed: unknown = JSON.parse(resolveStorage(storage)?.getItem(PENDING_REMOVALS_STORAGE_KEY) || '{}');
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, string[]>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function savePendingRemovals(map: Record<string, string[]>, storage?: StorageLike | null): void {
+  try {
+    resolveStorage(storage)?.setItem(PENDING_REMOVALS_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function hasPendingRemoval(norm: string, storage?: StorageLike | null): boolean {
+  const owner = getAccountsOwner(storage);
+  if (!owner) return false;
+  return Boolean(loadPendingRemovals(storage)[fingerprint(owner)]?.includes(fingerprint(`${owner}:${norm}`)));
+}
+
+function dropPendingRemoval(norm: string, ownerUid: string | null, storage?: StorageLike | null): boolean {
+  if (!ownerUid) return false;
+  const map = loadPendingRemovals(storage);
+  const key = fingerprint(ownerUid);
+  const id = fingerprint(`${ownerUid}:${norm}`);
+  if (!map[key]?.includes(id)) return false;
+  map[key] = map[key].filter((x) => x !== id);
+  if (map[key].length === 0) delete map[key];
+  savePendingRemovals(map, storage);
+  return true;
+}
+
+export function isAccountRemoved(accountId: string, storage?: StorageLike | null): boolean {
+  const norm = normalizeAccountId(accountId);
+  return loadRemovedAccounts(storage).some((e) => e.id === norm) || hasPendingRemoval(norm, storage);
+}
+
+export function isAccountRemovalConfirmed(accountId: string, storage?: StorageLike | null): boolean {
+  const norm = normalizeAccountId(accountId);
+  return loadRemovedAccounts(storage).some((e) => e.id === norm && e.confirmed);
+}
+
+export function markAccountRemoved(accountId: string, storage?: StorageLike | null): void {
+  const norm = normalizeAccountId(accountId);
+  if (!norm) return;
+  const others = loadRemovedAccounts(storage).filter((e) => e.id !== norm);
+  saveRemovedAccounts([...others, { id: norm, confirmed: false }], storage);
+}
+
+export function confirmAccountRemoval(
+  accountId: string,
+  storage?: StorageLike | null,
+  ownerUid: string | null = getAccountsOwner(storage),
+): void {
+  const norm = normalizeAccountId(accountId);
+  const wasPending = dropPendingRemoval(norm, ownerUid, storage) && getAccountsOwner(storage) === ownerUid;
+  const entries = loadRemovedAccounts(storage);
+  if (!wasPending && !entries.some((e) => e.id === norm)) return;
+  // Keep a local tombstone: the cloud account list may still carry the removed account.
+  saveRemovedAccounts([...entries.filter((e) => e.id !== norm), { id: norm, confirmed: true }], storage);
+}
+
+export function unmarkAccountRemoved(accountId: string, storage?: StorageLike | null): void {
+  const norm = normalizeAccountId(accountId);
+  dropPendingRemoval(norm, getAccountsOwner(storage), storage);
+  const entries = loadRemovedAccounts(storage);
+  if (entries.some((e) => e.id === norm)) saveRemovedAccounts(entries.filter((e) => e.id !== norm), storage);
+}
+
+export function withoutRemovedAccounts(
+  accounts: ConnectedAccountRecord[],
+  storage?: StorageLike | null,
+): ConnectedAccountRecord[] {
+  return accounts.filter((a) => !isAccountRemoved(a.id || a.email || a.identifier, storage));
+}
+
+export function clearStoredAccounts(storage?: StorageLike | null): void {
+  const store = resolveStorage(storage);
+  if (!store) return;
+  const owner = getAccountsOwner(store);
+  const unconfirmed = owner ? loadRemovedAccounts(store).filter((e) => !e.confirmed) : [];
+  if (owner && unconfirmed.length > 0) {
+    const map = loadPendingRemovals(store);
+    const key = fingerprint(owner);
+    map[key] = Array.from(new Set([...(map[key] ?? []), ...unconfirmed.map((e) => fingerprint(`${owner}:${e.id}`))]));
+    savePendingRemovals(map, store);
+  }
+  for (const key of [
+    ACCOUNTS_OWNER_STORAGE_KEY,
+    CONNECTED_ACCOUNTS_STORAGE_KEY,
+    LEGACY_GOOGLE_ACCOUNTS_STORAGE_KEY,
+    REMOVED_ACCOUNTS_STORAGE_KEY,
+  ]) {
+    try {
+      if (store.removeItem) store.removeItem(key);
+      else store.setItem(key, '');
+    } catch {
+      // ignore storage errors
+    }
   }
 }
 

@@ -18,6 +18,7 @@ import {
   unmergeCellsInSelection,
   autoFillRange,
   splitTextToColumns,
+  pickSpreadsheetOnLoad,
   transposeRangeInCells,
   shiftFormulaReferences,
   evaluateSafeArithmetic,
@@ -358,3 +359,25 @@ test('formula parser handles compound expressions, quoted comparison operators, 
 
 
 
+
+test('pickSpreadsheetOnLoad keeps unsynced local edits and otherwise takes remote values', () => {
+  const make = (raw: string) => ({
+    id: 'remote-sheet',
+    title: 'T',
+    updatedAt: '',
+    sheets: [{ id: 't1', name: 'Página1', cells: { A1: { raw } } }],
+  });
+  assert.equal(pickSpreadsheetOnLoad(make('remoto'), { ...make('local'), dirtyLocal: true }).sheets[0].cells.A1.raw, 'local');
+  const stored = make('velho');
+  stored.sheets[0].cells.A1 = { raw: 'velho', note: 'nota' } as never;
+  const merged = pickSpreadsheetOnLoad(make('remoto'), stored).sheets[0].cells.A1;
+  assert.equal(merged.raw, 'remoto');
+  assert.equal(merged.note, 'nota');
+});
+
+test('formulas the grid cannot compute report an error instead of a wrong number', () => {
+  const cells = { A1: { raw: '15/03/2026' }, A2: { raw: '=QUERY(B1:B2;"select *")' } };
+  const run = (raw: string) => evaluateCell('Z1', { ...cells, Z1: { raw } });
+  assert.ok(run('=A1+1').error);
+  assert.ok(run('=SUM(A2:A2)').error);
+});

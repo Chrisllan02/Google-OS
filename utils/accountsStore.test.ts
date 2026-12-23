@@ -2,6 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DEFAULT_GOOGLE_CAPABILITIES,
+  clearStoredAccounts,
+  isAccountRemoved,
+  isAccountRemovalConfirmed,
+  loadStoredAccounts,
+  markAccountRemoved,
+  saveStoredAccounts,
+  setAccountsOwner,
+  confirmAccountRemoval,
   ensureDistinctAccountColors,
   mergeConnectedAccounts,
   serializeAccountsForStorage,
@@ -116,4 +124,49 @@ test('ensureDistinctAccountColors reassigns colliding colors across accounts/pro
   const distinct = ensureDistinctAccountColors(colliding);
   const colors = distinct.map((a) => a.color.toLowerCase());
   assert.equal(new Set(colors).size, 3);
+});
+
+test('clearStoredAccounts wipes accounts, legacy data and removal tombstones for the next user', () => {
+  const data = new Map<string, string>([
+    ['workspace_google_accounts_v1', JSON.stringify([{ email: 'antigo@gmail.com' }])],
+  ]);
+  const storage = {
+    getItem: (key: string) => data.get(key) ?? null,
+    setItem: (key: string, value: string) => void data.set(key, value),
+    removeItem: (key: string) => void data.delete(key),
+  };
+  saveStoredAccounts(upsertAccountRecord([], { email: 'a@gmail.com' }), storage);
+  markAccountRemoved(' B@gmail.com ', storage);
+  assert.equal(isAccountRemoved('b@gmail.com', storage), true);
+
+  clearStoredAccounts(storage);
+
+  assert.deepEqual(loadStoredAccounts(undefined, storage), []);
+  assert.equal(isAccountRemoved('b@gmail.com', storage), false);
+});
+
+test('an unconfirmed removal survives sign-out for its owner only, without readable account data', () => {
+  const data = new Map<string, string>();
+  const storage = {
+    getItem: (key: string) => data.get(key) ?? null,
+    setItem: (key: string, value: string) => void data.set(key, value),
+    removeItem: (key: string) => void data.delete(key),
+  };
+  setAccountsOwner('uid-a', storage);
+  markAccountRemoved('pendente@gmail.com', storage);
+  markAccountRemoved('confirmada@gmail.com', storage);
+  confirmAccountRemoval('confirmada@gmail.com', storage);
+
+  clearStoredAccounts(storage);
+  assert.equal(JSON.stringify([...data]).includes('@'), false);
+  assert.equal(JSON.stringify([...data]).includes('uid-a'), false);
+
+  setAccountsOwner('uid-b', storage);
+  assert.equal(isAccountRemoved('pendente@gmail.com', storage), false);
+
+  setAccountsOwner('uid-a', storage);
+  assert.equal(isAccountRemoved('pendente@gmail.com', storage), true);
+  assert.equal(isAccountRemoved('confirmada@gmail.com', storage), false);
+  confirmAccountRemoval('pendente@gmail.com', storage);
+  assert.equal(isAccountRemovalConfirmed('pendente@gmail.com', storage), true);
 });

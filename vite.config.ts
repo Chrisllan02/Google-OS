@@ -194,7 +194,7 @@ function googleOAuthDevApi(envVars: Record<string, string>): Plugin {
         try {
           const ip = extractTrustedClientIp(req.headers, req.socket.remoteAddress);
           let body: unknown;
-          if (subPath === '/start' || subPath === '/token') {
+          if (subPath === '/start' || subPath === '/token' || subPath === '/disconnect') {
             const parsed = await readJsonBody(req, 16 * 1024);
             if ('error' in parsed) {
               setApiSecurityHeaders(res);
@@ -248,14 +248,12 @@ export default defineConfig(({ mode }) => {
     return {
       server: {
         port: 3000,
-        host: '0.0.0.0',
-        allowedHosts: true,
+        host: process.env.DEV_HOST || 'localhost',
         hmr: process.env.DISABLE_HMR !== 'true',
       },
       preview: {
         port: 3000,
-        host: '0.0.0.0',
-        allowedHosts: true,
+        host: process.env.DEV_HOST || 'localhost',
       },
       plugins: [
         tailwindcss(),
@@ -298,6 +296,7 @@ export default defineConfig(({ mode }) => {
             ],
           },
           workbox: {
+            navigateFallbackDenylist: [/^\/api\//],
             globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
             maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
             runtimeCaching: [

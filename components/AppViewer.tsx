@@ -53,7 +53,8 @@ interface AppViewerProps {
   hasWorkspaceToken?: boolean;
   authBusy?: boolean;
   onSignInGoogle?: () => void;
-  onSignOutGoogle?: () => void;
+  onSignOutGoogle?: (options?: { alwaysAsk?: boolean }) => void;
+  onRemoteSignOut?: () => void;
   onSyncGoogleWorkspace?: () => void;
   connectedAccounts?: ConnectedAccountRecord[];
   onAddGoogleAccount?: (loginHint?: string) => void | Promise<void>;
@@ -86,6 +87,7 @@ export default function AppViewer({
   authBusy,
   onSignInGoogle,
   onSignOutGoogle,
+  onRemoteSignOut,
   onSyncGoogleWorkspace,
   connectedAccounts,
   onAddGoogleAccount,
@@ -277,6 +279,7 @@ export default function AppViewer({
             isDarkMode={isDarkMode}
             showToast={showToast}
             onOpenApp={onOpenApp}
+            onRemoteSignOut={onRemoteSignOut}
           />
         );
       case 'permissions':

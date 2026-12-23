@@ -17,6 +17,8 @@ Rodando o Google OS como aplicativo de computador (via Electron), o app abre a c
    npm start
    ```
 
+O app serve a pasta `dist` em `http://localhost:41783` (mude com `GOOGLE_OS_PORT`). Com chave própria do Google (OAuth), adicione essa origem às origens JavaScript autorizadas. As rotas `/api` não existem nesse modo; para usá-las, aponte `GOOGLE_OS_URL` para o site publicado.
+
 ## Modo desenvolvimento (conectado ao servidor local)
 
 Com o servidor web rodando na porta `3000` (`npm run dev` na raiz):

@@ -228,6 +228,17 @@ export default function DriveApp({
 
   const toast = (msg: string) => showToast?.(msg);
 
+  const guard =
+    <A extends unknown[]>(action: (...args: A) => Promise<void>) =>
+    async (...args: A) => {
+      try {
+        await action(...args);
+      } catch (err) {
+        toast(err instanceof Error ? err.message : 'Não foi possível concluir a ação.');
+        await loadDriveItems();
+      }
+    };
+
   const loadDriveItems = async () => {
     setLoading(true);
     try {
@@ -383,6 +394,9 @@ export default function DriveApp({
           prev && prev.id === versionItem.id ? { ...prev, versions } : prev
         );
       })
+      .catch(() => {
+        if (!cancelled) toast('Não foi possível carregar as versões.');
+      })
       .finally(() => {
         if (!cancelled) setLoadingVersions(false);
       });
@@ -397,8 +411,15 @@ export default function DriveApp({
       setContactSuggestions([]);
       return;
     }
-    bridge.searchContacts(shareEmailInput).then(setContactSuggestions);
+    bridge
+      .searchContacts(shareEmailInput)
+      .then(setContactSuggestions)
+      .catch(() => setContactSuggestions([]));
   }, [shareEmailInput]);
+
+  const canChangeVersions =
+    Boolean(versionItem && bridge.isRemoteDriveFile(versionItem.id)) &&
+    !versionItem?.mimeType?.startsWith('application/vnd.google-apps');
 
   const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds]);
   const selectedItemId = selectedIds.length > 0 ? selectedIds[selectedIds.length - 1] : null;
@@ -634,9 +655,12 @@ export default function DriveApp({
       return;
     }
     const nowIso = new Date().toISOString();
-    bridge.updateDriveItemMeta(item.id, { lastOpenedIso: nowIso }).then(() => {
-      setAllItems((prev) => prev.map((it) => (it.id === item.id ? { ...it, lastOpenedIso: nowIso } : it)));
-    });
+    bridge
+      .updateDriveItemMeta(item.id, { lastOpenedIso: nowIso })
+      .then((ok) => {
+        if (ok) setAllItems((prev) => prev.map((it) => (it.id === item.id ? { ...it, lastOpenedIso: nowIso } : it)));
+      })
+      .catch(() => {});
     if (item.type === 'doc' || item.type === 'sheet' || item.type === 'slide') {
       onOpenApp?.(item.type, item);
     } else {
@@ -644,22 +668,23 @@ export default function DriveApp({
     }
   };
 
-  const handleCreateFolder = async () => {
+  const handleCreateFolder = guard(async () => {
     const name = modalInput.trim();
     if (!name) return;
-    await bridge.createDriveFolder(
+    const folder = await bridge.createDriveFolder(
       name,
       currentFolderId,
       modalFolderColor,
       selectedAccountId !== 'all' ? selectedAccountId : undefined,
     );
+    if (!folder) return;
     setModalMode(null);
     setModalInput('');
     toast(`Pasta "${name}" criada.`);
     await loadDriveItems();
-  };
+  });
 
-  const handleCreateNativeDoc = async () => {
+  const handleCreateNativeDoc = guard(async () => {
     const defaultTitle =
       pendingDocType === 'doc'
         ? 'Documento sem título'
@@ -673,14 +698,15 @@ export default function DriveApp({
       currentFolderId,
       selectedAccountId !== 'all' ? selectedAccountId : undefined,
     );
+    if (!created) return;
     setModalMode(null);
     setModalInput('');
     await loadDriveItems();
     toast(`${TYPE_LABEL_MAP[pendingDocType]} "${name}" criado!`);
     onOpenApp?.(pendingDocType, created);
-  };
+  });
 
-  const handleRename = async () => {
+  const handleRename = guard(async () => {
     const name = modalInput.trim();
     if (!name || !modalTargetId) return;
     const ok = await bridge.renameDriveItem(modalTargetId, name);
@@ -690,9 +716,9 @@ export default function DriveApp({
     setModalTargetId(null);
     toast(`Renomeado para "${name}".`);
     await loadDriveItems();
-  };
+  });
 
-  const handleToggleStar = async (item: EnrichedDriveItem) => {
+  const handleToggleStar = guard(async (item: EnrichedDriveItem) => {
     const nextStarred = !item.isStarred;
     const ok = await bridge.setStarredDriveItem(item.id, nextStarred);
     if (!ok) return;
@@ -701,9 +727,9 @@ export default function DriveApp({
     if (previewItem?.id === item.id) {
       setPreviewItem({ ...previewItem, isStarred: nextStarred });
     }
-  };
+  });
 
-  const handleBatchStar = async (itemsToStar: EnrichedDriveItem[]) => {
+  const handleBatchStar = guard(async (itemsToStar: EnrichedDriveItem[]) => {
     const shouldStar = itemsToStar.some((i) => !i.isStarred);
     let updatedCount = 0;
     for (const it of itemsToStar) {
@@ -717,18 +743,18 @@ export default function DriveApp({
         : `Estrela removida de ${updatedCount === 1 ? '1 item' : `${updatedCount} itens`}.`
     );
     await loadDriveItems();
-  };
+  });
 
-  const handleDuplicate = async (item: EnrichedDriveItem) => {
+  const handleDuplicate = guard(async (item: EnrichedDriveItem) => {
     const copy = await bridge.duplicateDriveItem(item.id);
     if (copy) {
       toast(`Cópia criada: "${copy.name}".`);
       await loadDriveItems();
       setSelectedIds([copy.id]);
     }
-  };
+  });
 
-  const handleTrashItems = async (ids: string[]) => {
+  const handleTrashItems = guard(async (ids: string[]) => {
     if (ids.length === 0) return;
     const trashedIds: string[] = [];
     for (const id of ids) {
@@ -742,85 +768,97 @@ export default function DriveApp({
     setUndoTrashBanner({ ids: trashedIds, label });
     undoTimerRef.current = setTimeout(() => setUndoTrashBanner(null), 6000);
     await loadDriveItems();
-  };
+  });
 
-  const handleUndoTrash = async () => {
+  const handleUndoTrash = guard(async () => {
     if (!undoTrashBanner) return;
     const { ids } = undoTrashBanner;
     setUndoTrashBanner(null);
     if (undoTimerRef.current) clearTimeout(undoTimerRef.current);
+    let count = 0;
     for (const id of ids) {
-      await bridge.restoreDriveItem(id);
+      if (await bridge.restoreDriveItem(id)) count += 1;
     }
-    toast(ids.length === 1 ? 'Item restaurado da lixeira.' : `${ids.length} itens restaurados da lixeira.`);
+    if (count === 0) return;
+    toast(count === 1 ? 'Item restaurado da lixeira.' : `${count} itens restaurados da lixeira.`);
     await loadDriveItems();
-  };
+  });
 
-  const handleBatchRestore = async (ids: string[]) => {
+  const handleBatchRestore = guard(async (ids: string[]) => {
+    const done: string[] = [];
     for (const id of ids) {
-      await bridge.restoreDriveItem(id);
+      if (await bridge.restoreDriveItem(id)) done.push(id);
     }
-    setSelectedIds((prev) => prev.filter((id) => !ids.includes(id)));
-    toast(ids.length === 1 ? 'Item restaurado.' : `${ids.length} itens restaurados.`);
+    if (done.length === 0) return;
+    setSelectedIds((prev) => prev.filter((id) => !done.includes(id)));
+    toast(done.length === 1 ? 'Item restaurado.' : `${done.length} itens restaurados.`);
     await loadDriveItems();
-  };
+  });
 
-  const handleBatchDeleteForever = async (ids: string[]) => {
+  const handleBatchDeleteForever = guard(async (ids: string[]) => {
+    const done: string[] = [];
     for (const id of ids) {
-      await bridge.deleteDriveItemForever(id);
+      if (await bridge.deleteDriveItemForever(id)) done.push(id);
     }
-    setSelectedIds((prev) => prev.filter((id) => !ids.includes(id)));
-    toast(ids.length === 1 ? 'Item excluído definitivamente.' : `${ids.length} itens excluídos definitivamente.`);
+    if (done.length === 0) return;
+    setSelectedIds((prev) => prev.filter((id) => !done.includes(id)));
+    toast(done.length === 1 ? 'Item excluído definitivamente.' : `${done.length} itens excluídos definitivamente.`);
     await loadDriveItems();
-  };
+  });
 
-  const handleReportSpam = async (ids: string[]) => {
+  const handleReportSpam = guard(async (ids: string[]) => {
+    const done: string[] = [];
     for (const id of ids) {
-      await bridge.setSpamDriveItem(id, true);
+      if (await bridge.setSpamDriveItem(id, true)) done.push(id);
     }
-    setSelectedIds((prev) => prev.filter((id) => !ids.includes(id)));
-    toast(ids.length === 1 ? 'Item movido para Spam.' : `${ids.length} itens movidos para Spam.`);
+    if (done.length === 0) return;
+    setSelectedIds((prev) => prev.filter((id) => !done.includes(id)));
+    toast(done.length === 1 ? 'Item movido para Spam.' : `${done.length} itens movidos para Spam.`);
     await loadDriveItems();
-  };
+  });
 
-  const handleNotSpam = async (ids: string[]) => {
+  const handleNotSpam = guard(async (ids: string[]) => {
+    const done: string[] = [];
     for (const id of ids) {
-      await bridge.setSpamDriveItem(id, false);
+      if (await bridge.setSpamDriveItem(id, false)) done.push(id);
     }
-    setSelectedIds((prev) => prev.filter((id) => !ids.includes(id)));
-    toast(ids.length === 1 ? 'Item removido de Spam.' : `${ids.length} itens removidos de Spam.`);
+    if (done.length === 0) return;
+    setSelectedIds((prev) => prev.filter((id) => !done.includes(id)));
+    toast(done.length === 1 ? 'Item removido de Spam.' : `${done.length} itens removidos de Spam.`);
     await loadDriveItems();
-  };
+  });
 
-  const handleEmptyTrash = async () => {
+  const handleEmptyTrash = guard(async () => {
     const ok = await bridge.emptyTrash();
     if (!ok) return;
     toast('Lixeira esvaziada com sucesso.');
     setSelectedIds([]);
     await loadDriveItems();
-  };
+  });
 
-  const handleChangeFolderColor = async (folderId: string, hex: string) => {
+  const handleChangeFolderColor = guard(async (folderId: string, hex: string) => {
     const ok = await bridge.updateDriveItemMeta(folderId, { folderColor: hex });
     if (!ok) return;
     setShowColorPickerForId(null);
     toast('Cor da pasta atualizada.');
     await loadDriveItems();
-  };
+  });
 
-  const handleToggleOffline = async (item: EnrichedDriveItem) => {
+  const handleToggleOffline = guard(async (item: EnrichedDriveItem) => {
     const nextOffline = !item.offlineAvailable;
-    await bridge.updateDriveItemMeta(item.id, { offlineAvailable: nextOffline });
+    const ok = await bridge.updateDriveItemMeta(item.id, { offlineAvailable: nextOffline });
+    if (!ok) return;
     toast(nextOffline ? `"${item.name}" disponível offline.` : `Acesso offline desativado para "${item.name}".`);
     await loadDriveItems();
-  };
+  });
 
-  const handleCommitDescription = async (item: EnrichedDriveItem, desc: string) => {
+  const handleCommitDescription = guard(async (item: EnrichedDriveItem, desc: string) => {
     if ((item.description || '') === desc) return;
-    await bridge.updateDriveItemMeta(item.id, { description: desc });
+    const ok = await bridge.updateDriveItemMeta(item.id, { description: desc });
+    if (!ok) return;
     setAllItems((prev) => prev.map((it) => (it.id === item.id ? { ...it, description: desc } : it)));
     toast('Descrição salva.');
-  };
+  });
 
   const handleCopyShareLink = async (item: EnrichedDriveItem) => {
     const link = await bridge.getDriveShareLink(item.id);
@@ -844,41 +882,29 @@ export default function DriveApp({
 
     try {
       const dl = await bridge.downloadDriveFile(item);
-      if (dl.success && dl.blob) {
-        const url = URL.createObjectURL(dl.blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = dl.filename;
-        a.click();
-        URL.revokeObjectURL(url);
-        const expTarget = getGoogleWorkspaceExportTarget(item.mimeType || item.type);
-        toast(
-          expTarget
-            ? `Exportação (${expTarget.label}) de "${dl.filename}" iniciada.`
-            : `Download de "${dl.filename}" iniciado.`,
-        );
+      if (!dl.success || !dl.blob) {
+        toast(dl.message || `Não foi possível baixar "${item.name}".`);
         return;
       }
-    } catch {
-      // fallback to local metadata snapshot below
+      let filename = dl.filename;
+      if (!filename.includes('.') && dl.blob.type.startsWith('text/plain')) {
+        filename += /<[a-z][\s\S]*>/i.test(await dl.blob.text()) ? '.html' : '.txt';
+      }
+      const url = URL.createObjectURL(dl.blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      a.click();
+      URL.revokeObjectURL(url);
+      const expTarget = getGoogleWorkspaceExportTarget(item.mimeType || item.type);
+      toast(
+        expTarget
+          ? `Exportação (${expTarget.label}) de "${filename}" iniciada.`
+          : `Download de "${filename}" iniciado.`,
+      );
+    } catch (err) {
+      toast(err instanceof Error ? err.message : `Não foi possível baixar "${item.name}".`);
     }
-
-    const stored = await bridge.getFileContent(item.id);
-    const hasRealContent = stored.success && Boolean(stored.data);
-    const content = hasRealContent
-      ? stored.data
-      : `Google Drive: ${item.name}\nTipo: ${TYPE_LABEL_MAP[item.type] || item.type}\nProprietário: ${item.owner}\nDescrição: ${item.description || 'Sem descrição'}\nExportado em: ${new Date().toISOString()}`;
-    const isHtml = hasRealContent && /<[a-z][\s\S]*>/i.test(content);
-    const mime = isHtml ? 'text/html;charset=utf-8' : 'text/plain;charset=utf-8';
-    const ext = isHtml ? '.html' : '.txt';
-    const blob = new Blob([content], { type: mime });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = item.name.includes('.') ? item.name : `${item.name}${ext}`;
-    a.click();
-    URL.revokeObjectURL(url);
-    toast(`Download de "${item.name}" iniciado.`);
   };
 
   const handleLoadCommentsForItem = async (item: EnrichedDriveItem | null) => {
@@ -938,19 +964,23 @@ export default function DriveApp({
         try {
           const resultStr = (ev.target?.result as string) || '';
           const base64 = resultStr.includes(',') ? resultStr.split(',')[1] : '';
-          await bridge.uploadFileToDrive(
+          const uploaded = await bridge.uploadFileToDrive(
             base64,
             safeFileName,
             file.type,
             currentFolderId,
             selectedAccountId !== 'all' ? selectedAccountId : undefined,
           );
+          if (!uploaded) {
+            setUploadStatus(null);
+            return;
+          }
           setUploadStatus({ state: 'success', fileName: safeFileName, progress: 100 });
           toast(`Upload concluído: "${safeFileName}"`);
           await loadDriveItems();
-        } catch {
+        } catch (err) {
           setUploadStatus({ state: 'error', fileName: safeFileName, progress: 0 });
-          toast(`Falha ao enviar "${safeFileName}".`);
+          toast(err instanceof Error ? err.message : `Falha ao enviar "${safeFileName}".`);
         } finally {
           setTimeout(() => setUploadStatus(null), 2500);
         }
@@ -970,64 +1000,33 @@ export default function DriveApp({
     }
   };
 
-  const handleUploadNewVersion = async (file: File) => {
-    if (!versionItem) return;
-    const actor = data?.user?.name || 'Você';
-    const sizeLabel = formatBytes(file.size || 524288);
-    const newVer: FileVersion = {
-      id: `v_${Date.now()}`,
-      date: 'Agora mesmo',
-      author: actor,
-      size: sizeLabel,
-    };
-    const nextVersions = [newVer, ...(versionItem.versions || [])];
-    await bridge.updateDriveItemMeta(versionItem.id, {
-      date: 'Nova versão enviada agora',
-      modifiedIso: new Date().toISOString(),
-      size: sizeLabel,
-      sizeBytes: file.size || 524288,
-      versions: nextVersions,
-    });
+  const refreshVersions = async (id: string) => {
     await loadDriveItems();
-    setVersionItem((prev) => (prev ? { ...prev, versions: nextVersions } : null));
-    toast(`Nova versão de "${versionItem.name}" enviada!`);
+    const versions = await bridge.getFileVersions(id);
+    setVersionItem((prev) => (prev && prev.id === id && versions.length > 0 ? { ...prev, versions } : prev));
   };
 
-  const handleRestoreVersion = async (ver: FileVersion) => {
+  const handleUploadNewVersion = guard(async (file: File) => {
     if (!versionItem) return;
-    const actor = data?.user?.name || 'Você';
-    const existing =
-      versionItem.versions && versionItem.versions.length > 0
-        ? versionItem.versions
-        : [{ id: 'v1', date: versionItem.date, author: actor, size: versionItem.size || '1.2 MB' }];
-    const restoredVersion: FileVersion = {
-      ...ver,
-      id: `v_${Date.now()}`,
-      date: `Restaurada (${ver.date})`,
-    };
-    const nextVersions = [restoredVersion, ...existing.filter((v) => v.id !== ver.id)];
-    const nextActivity = [
-      {
-        id: `act_${Date.now()}`,
-        actor,
-        action: `Restaurou versão de ${ver.date}`,
-        timestamp: 'Agora',
-      },
-      ...(versionItem.activityLog || []),
-    ];
-    await bridge.updateDriveItemMeta(versionItem.id, {
-      date: 'Versão restaurada agora',
-      modifiedIso: new Date().toISOString(),
-      size: ver.size,
-      versions: nextVersions,
-      activityLog: nextActivity,
-    });
-    await loadDriveItems();
-    setVersionItem((prev) => (prev ? { ...prev, versions: nextVersions, activityLog: nextActivity } : null));
+    if (file.size > MAX_DRIVE_UPLOAD_BYTES) {
+      toast(`"${file.name}" excede o limite de 10 MB.`);
+      return;
+    }
+    const ok = await bridge.uploadDriveFileVersion(versionItem.id, file);
+    if (!ok) return;
+    toast(`Nova versão de "${versionItem.name}" enviada.`);
+    await refreshVersions(versionItem.id);
+  });
+
+  const handleRestoreVersion = guard(async (ver: FileVersion) => {
+    if (!versionItem) return;
+    const ok = await bridge.restoreDriveFileVersion(versionItem.id, ver.id);
+    if (!ok) return;
     toast(`Versão de ${ver.date} restaurada.`);
-  };
+    await refreshVersions(versionItem.id);
+  });
 
-  const handleCreateTaskFromFile = async (item: EnrichedDriveItem) => {
+  const handleCreateTaskFromFile = guard(async (item: EnrichedDriveItem) => {
     const sourceType =
       item.type === 'sheet' || item.type === 'slide' || item.type === 'doc'
         ? item.type
@@ -1051,9 +1050,9 @@ export default function DriveApp({
       onUpdateTasks?.(allTasks);
       toast(`Tarefa vinculada a "${item.name}" criada no Google Tarefas!`);
     }
-  };
+  });
 
-  const handleAddCollaborator = async (emailToInvite?: string) => {
+  const handleAddCollaborator = guard(async (emailToInvite?: string) => {
     const email = (emailToInvite || shareEmailInput).trim();
     if (!email || !shareItem) return;
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
@@ -1068,9 +1067,9 @@ export default function DriveApp({
     const updated = (await bridge.getAllDriveItems()).find((i) => i.id === shareItem.id) || null;
     setShareItem(updated);
     toast(`Acesso concedido para ${email}.`);
-  };
+  });
 
-  const handleChangeCollaboratorRole = async (email: string, nextRole: 'editor' | 'viewer') => {
+  const handleChangeCollaboratorRole = guard(async (email: string, nextRole: 'editor' | 'viewer') => {
     if (!shareItem) return;
     const ok = await bridge.addDrivePermission(shareItem.id, email, nextRole);
     if (!ok) return;
@@ -1078,9 +1077,9 @@ export default function DriveApp({
     const updated = (await bridge.getAllDriveItems()).find((i) => i.id === shareItem.id) || null;
     setShareItem(updated);
     toast(`Permissão de ${email} atualizada para ${nextRole === 'editor' ? 'Editor' : 'Leitor'}.`);
-  };
+  });
 
-  const handleRemoveCollaborator = async (email: string) => {
+  const handleRemoveCollaborator = guard(async (email: string) => {
     if (!shareItem) return;
     const ok = await bridge.removeDrivePermission(shareItem.id, email);
     if (!ok) return;
@@ -1088,9 +1087,9 @@ export default function DriveApp({
     const updated = (await bridge.getAllDriveItems()).find((i) => i.id === shareItem.id) || null;
     setShareItem(updated);
     toast(`Acesso removido de ${email}.`);
-  };
+  });
 
-  const handleMoveConfirm = async () => {
+  const handleMoveConfirm = guard(async () => {
     if (moveItems.length === 0) return;
     for (const item of moveItems) {
       if (item.type === 'folder' && isDescendantFolder(allItems, item.id, moveDestFolderId)) {
@@ -1111,7 +1110,7 @@ export default function DriveApp({
     setMoveItems([]);
     await loadDriveItems();
     toast(label);
-  };
+  });
 
   const handleContextMenu = (e: React.MouseEvent, item: EnrichedDriveItem) => {
     e.preventDefault();
@@ -1221,7 +1220,7 @@ export default function DriveApp({
     e.dataTransfer.setData('text/plain', id);
     setDraggingItemId(id);
   };
-  const handleItemDropOnFolder = async (e: React.DragEvent, targetFolderId: string | null) => {
+  const handleItemDropOnFolder = guard(async (e: React.DragEvent, targetFolderId: string | null) => {
     e.preventDefault();
     e.stopPropagation();
     setDragOverFolderId(null);
@@ -1238,7 +1237,7 @@ export default function DriveApp({
       toast('Item movido com sucesso!');
       await loadDriveItems();
     }
-  };
+  });
 
   // Theme tokens (Apple Finder neutral hierarchy)
   const bgMain = isDarkMode ? 'bg-[#121318] text-[#F5F5F7]' : 'bg-[#F5F5F7] text-[#1D1D1F]';
@@ -1700,8 +1699,13 @@ export default function DriveApp({
                       type="button"
                       onClick={async () => {
                         setShowSettingsPopover(false);
-                        await bridge.addGoogleAccount();
-                        await handleRefreshDrive();
+                        try {
+                          await bridge.addGoogleAccount();
+                          await handleRefreshDrive();
+                        } catch (err) {
+                          const msg = err instanceof Error ? err.message : '';
+                          if (!msg.includes('popup-closed')) toast(msg || 'Não foi possível conectar a conta.');
+                        }
                       }}
                       className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-[#1A73E8] text-white hover:bg-[#1557B0] transition-colors"
                     >
@@ -3501,7 +3505,7 @@ export default function DriveApp({
                   data-testid="drive-general-access-select"
                   aria-label="Acesso geral"
                   value={shareItem.generalAccess || 'restricted'}
-                  onChange={async (e) => {
+                  onChange={guard(async (e: React.ChangeEvent<HTMLSelectElement>) => {
                     const val = e.target.value as 'restricted' | 'anyone_with_link';
                     const role = shareItem.generalRole || 'viewer';
                     const ok = await bridge.setDriveGeneralAccess(shareItem.id, val, role);
@@ -3513,7 +3517,7 @@ export default function DriveApp({
                         ? 'Acesso liberado para qualquer pessoa com o link.'
                         : 'Acesso alterado para restrito.'
                     );
-                  }}
+                  })}
                   className={`px-2.5 py-1.5 rounded-xl border ${borderSubtle} ${
                     isDarkMode ? 'bg-[#20232B]' : 'bg-white'
                   }`}
@@ -3527,7 +3531,7 @@ export default function DriveApp({
                     data-testid="drive-general-role-select"
                     aria-label="Papel do acesso geral"
                     value={shareItem.generalRole || 'viewer'}
-                    onChange={async (e) => {
+                    onChange={guard(async (e: React.ChangeEvent<HTMLSelectElement>) => {
                       const role = e.target.value as 'viewer' | 'commenter' | 'editor';
                       const ok = await bridge.setDriveGeneralAccess(
                         shareItem.id,
@@ -3537,7 +3541,7 @@ export default function DriveApp({
                       if (!ok) return;
                       setShareItem({ ...shareItem, generalRole: role });
                       await loadDriveItems();
-                    }}
+                    })}
                     className={`px-2.5 py-1.5 rounded-xl border ${borderSubtle} ${
                       isDarkMode ? 'bg-[#20232B]' : 'bg-white'
                     }`}
@@ -3700,7 +3704,7 @@ export default function DriveApp({
                       </div>
                     </div>
                     <div className="flex items-center gap-2.5 shrink-0">
-                      {idx > 0 && (
+                      {idx > 0 && canChangeVersions && (
                         <button
                           data-testid={`drive-restore-version-${ver.id}`}
                           onClick={() => handleRestoreVersion(ver)}
@@ -3709,12 +3713,14 @@ export default function DriveApp({
                           Restaurar
                         </button>
                       )}
-                      <button
-                        onClick={() => handleDownloadItem(versionItem)}
-                        className="text-[#1A73E8] hover:underline font-medium"
-                      >
-                        Baixar
-                      </button>
+                      {idx === 0 && (
+                        <button
+                          onClick={() => handleDownloadItem(versionItem)}
+                          className="text-[#1A73E8] hover:underline font-medium"
+                        >
+                          Baixar
+                        </button>
+                      )}
                     </div>
                   </div>
                 ));
@@ -3722,12 +3728,20 @@ export default function DriveApp({
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
-              <button
-                onClick={() => versionUploadRef.current?.click()}
-                className="px-4 py-2 rounded-xl bg-[#1A73E8] hover:bg-[#1557B0] text-white font-semibold flex items-center gap-1.5"
-              >
-                <Upload size={14} /> Fazer upload de nova versão
-              </button>
+              {canChangeVersions ? (
+                <button
+                  onClick={() => versionUploadRef.current?.click()}
+                  className="px-4 py-2 rounded-xl bg-[#1A73E8] hover:bg-[#1557B0] text-white font-semibold flex items-center gap-1.5"
+                >
+                  <Upload size={14} /> Fazer upload de nova versão
+                </button>
+              ) : (
+                <span className={textMuted}>
+                  {bridge.isRemoteDriveFile(versionItem.id)
+                    ? 'Restaure versões de arquivos do Google direto no Google.'
+                    : 'Novas versões só para arquivos do Google Drive.'}
+                </span>
+              )}
               <button onClick={() => setVersionItem(null)} className={`px-4 py-2 rounded-xl ${hoverItem}`}>
                 Fechar
               </button>

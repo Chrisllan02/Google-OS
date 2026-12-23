@@ -83,7 +83,9 @@ import {
   suggestAvailableSlots,
   exportEventsToICS,
   parseICSContent,
+  isLocalCalendarId,
 } from '../../utils/calendarLogic';
+import { toTaskDay } from '../../utils/tasksLogic';
 
 import AccountSwitcherBar from '../AccountSwitcherBar';
 import {
@@ -380,20 +382,23 @@ export default function CalendarApp({
 
       const baseId = getBaseEventId(current.event.id);
       const nextEndIso = new Date(current.previewEndMs).toISOString();
-      const updated = await bridge.updateCalendarEvent({
-        ...current.event,
-        id: baseId,
-        end: nextEndIso,
-      });
-      if (!updated.success) return;
-      const nextList = events.map((item) =>
-        getBaseEventKey(item) === current.baseKey
-          ? { ...item, end: nextEndIso, ...(updated.event || {}) }
-          : item,
-      );
-      setEvents(nextList);
-      onUpdateEvents?.(nextList);
-      showToast?.('Duração do evento ajustada na agenda.');
+      try {
+        const updated = await updateEventUnlessLocal({
+          ...current.event,
+          id: baseId,
+          end: nextEndIso,
+        });
+        if (!updated.success) return;
+        const nextList = events.map((item) =>
+          getBaseEventKey(item) === current.baseKey
+            ? { ...item, end: nextEndIso, ...(updated.event || {}) }
+            : item,
+        );
+        await syncEventsEverywhere(nextList);
+        showToast?.('Duração do evento ajustada na agenda.');
+      } catch (err) {
+        showToast?.(errorText(err, 'Não foi possível ajustar o evento.'));
+      }
     };
 
     window.addEventListener('mousemove', handleMouseMove);
@@ -623,7 +628,8 @@ export default function CalendarApp({
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : '';
-      if (msg && !msg.toLowerCase().includes('popup-closed')) {
+      const code = (err as { code?: string })?.code || msg;
+      if (msg && !code.includes('popup-closed-by-user')) {
         showToast?.(msg);
       }
     } finally {
@@ -632,14 +638,18 @@ export default function CalendarApp({
   };
 
   const handleRemoveGoogleAccount = async (accountId: string) => {
-    await bridge.disconnectAccount(accountId);
-    if (selectedAccountId === accountId) setSelectedAccountId('all');
-    const fresh = await bridge.getInitialData();
-    setCalendars(fresh.calendars || []);
-    setEvents(fresh.events || []);
-    onUpdateEvents?.(fresh.events || []);
-    await onRefreshDashboard?.();
-    showToast?.('Conta removida da Google Agenda.');
+    try {
+      await bridge.disconnectAccount(accountId);
+      if (selectedAccountId === accountId) setSelectedAccountId('all');
+      const fresh = await bridge.getInitialData();
+      setCalendars(fresh.calendars || []);
+      setEvents(fresh.events || []);
+      onUpdateEvents?.(fresh.events || []);
+      await onRefreshDashboard?.();
+      showToast?.('Conta removida da Google Agenda.');
+    } catch (err) {
+      showToast?.(errorText(err, 'Não foi possível remover a conta.'));
+    }
   };
 
   const handleSyncCalendar = async () => {
@@ -684,6 +694,19 @@ export default function CalendarApp({
     }
     bridge.searchContacts(guestSearch).then(setGuestResults);
   }, [guestSearch]);
+
+  const errorText = (err: unknown, fallback: string) =>
+    err instanceof Error && err.message ? err.message : fallback;
+
+  const updateEventUnlessLocal = async (
+    patch: Parameters<typeof bridge.updateCalendarEvent>[0],
+  ): ReturnType<typeof bridge.updateCalendarEvent> =>
+    isLocalCalendarId(patch.calendarId) ? { success: true } : bridge.updateCalendarEvent(patch);
+
+  const createEventUnlessLocal = async (
+    event: EnrichedCalendarEvent,
+  ): Promise<{ success: boolean; event?: EnrichedCalendarEvent }> =>
+    isLocalCalendarId(event.calendarId) ? { success: true, event } : bridge.createCalendarEvent(event);
 
   const syncEventsEverywhere = async (nextEvents: EnrichedCalendarEvent[]) => {
     setEvents(nextEvents);
@@ -867,7 +890,7 @@ export default function CalendarApp({
     await bridge.saveCalendars(next);
     setNewCalendarName('');
     setShowNewCalendarInput(false);
-    showToast?.(`Agenda "${name}" criada.`);
+    showToast?.(`Agenda "${name}" criada somente neste dispositivo.`);
   };
 
   const handleDeleteCalendar = async (calId: string) => {
@@ -1026,278 +1049,333 @@ export default function CalendarApp({
   };
 
   const handleSaveEvent = async () => {
-    const title = evTitle.trim() || ENTRY_TYPE_META[entryType].label;
-    const [yyyy, mm, dd] = evDate.split('-').map(Number);
-    const [eyyyy, emm, edd] = (evEndDate || evDate).split('-').map(Number);
-    const [sh, sm] = evStartTime.split(':').map(Number);
-    const [eh, em] = evEndTime.split(':').map(Number);
+    try {
+      const title = evTitle.trim() || ENTRY_TYPE_META[entryType].label;
+      const [yyyy, mm, dd] = evDate.split('-').map(Number);
+      const [eyyyy, emm, edd] = (evEndDate || evDate).split('-').map(Number);
+      const [sh, sm] = evStartTime.split(':').map(Number);
+      const [eh, em] = evEndTime.split(':').map(Number);
 
-    const safeSh = Number.isFinite(sh) ? sh : 9;
-    const safeSm = Number.isFinite(sm) ? sm : 0;
-    const safeEh = Number.isFinite(eh) ? eh : 10;
-    const safeEm = Number.isFinite(em) ? em : 0;
+      const safeSh = Number.isFinite(sh) ? sh : 9;
+      const safeSm = Number.isFinite(sm) ? sm : 0;
+      const safeEh = Number.isFinite(eh) ? eh : 10;
+      const safeEm = Number.isFinite(em) ? em : 0;
 
-    const startDate = new Date(
-      yyyy,
-      (Number.isFinite(mm) ? mm : 1) - 1,
-      Number.isFinite(dd) ? dd : 1,
-      evIsAllDay ? 0 : safeSh,
-      evIsAllDay ? 0 : safeSm,
-      0,
-      0,
-    );
-    const endDate = new Date(
-      Number.isFinite(eyyyy) ? eyyyy : yyyy,
-      (Number.isFinite(emm) ? emm : Number.isFinite(mm) ? mm : 1) - 1,
-      Number.isFinite(edd) ? edd : Number.isFinite(dd) ? dd : 1,
-      evIsAllDay ? 23 : safeEh,
-      evIsAllDay ? 59 : safeEm,
-      evIsAllDay ? 59 : 0,
-      evIsAllDay ? 999 : 0,
-    );
-    if (endDate <= startDate) {
-      if (evIsAllDay) {
-        endDate.setTime(startDate.getTime());
-        endDate.setHours(23, 59, 59, 999);
-      } else {
-        endDate.setTime(startDate.getTime() + 45 * 60000);
+      const startDate = new Date(
+        yyyy,
+        (Number.isFinite(mm) ? mm : 1) - 1,
+        Number.isFinite(dd) ? dd : 1,
+        evIsAllDay ? 0 : safeSh,
+        evIsAllDay ? 0 : safeSm,
+        0,
+        0,
+      );
+      const endDate = new Date(
+        Number.isFinite(eyyyy) ? eyyyy : yyyy,
+        (Number.isFinite(emm) ? emm : Number.isFinite(mm) ? mm : 1) - 1,
+        Number.isFinite(edd) ? edd : Number.isFinite(dd) ? dd : 1,
+        evIsAllDay ? 23 : safeEh,
+        evIsAllDay ? 59 : safeEm,
+        evIsAllDay ? 59 : 0,
+        evIsAllDay ? 999 : 0,
+      );
+      if (endDate <= startDate) {
+        if (evIsAllDay) {
+          endDate.setTime(startDate.getTime());
+          endDate.setHours(23, 59, 59, 999);
+        } else {
+          endDate.setTime(startDate.getTime() + 45 * 60000);
+        }
       }
-    }
 
-    // If user chose entryType === 'task' and is creating a new task, sync real ID via GASBridge!
-    if (entryType === 'task' && !editingId) {
-      const taskRecurrence: TaskRecurrence =
-        evRecurrence === 'weekdays'
-          ? 'daily'
-          : evRecurrence === 'biweekly'
-          ? 'weekly'
-          : (evRecurrence as TaskRecurrence);
-      const taskRes = await bridge.createTask(title, evDesc, 'default', startDate.toISOString(), undefined, {
-        time: evIsAllDay ? undefined : evStartTime,
-        recurrence: taskRecurrence,
-      });
-      if (!taskRes.success) return;
-      const freshTasks = await bridge.getTasks('all');
-      setTasks(freshTasks);
-      onUpdateTasks?.(freshTasks);
-      setShowEventModal(false);
-      showToast?.('Tarefa criada e sincronizada com o Google Tarefas.');
-      return;
-    }
+      // If user chose entryType === 'task' and is creating a new task, sync real ID via GASBridge!
+      if (entryType === 'task' && !editingId) {
+        const taskRecurrence: TaskRecurrence =
+          evRecurrence === 'weekdays'
+            ? 'daily'
+            : evRecurrence === 'biweekly'
+            ? 'weekly'
+            : (evRecurrence as TaskRecurrence);
+        const taskRes = await bridge.createTask(title, evDesc, 'default', toTaskDay(startDate.toISOString()), undefined, {
+          time: evIsAllDay ? undefined : evStartTime,
+          recurrence: taskRecurrence,
+        });
+        if (!taskRes.success) return;
+        const freshTasks = await bridge.getTasks('all');
+        setTasks(freshTasks);
+        onUpdateTasks?.(freshTasks);
+        setShowEventModal(false);
+        showToast?.('Tarefa criada e sincronizada com o Google Tarefas.');
+        return;
+      }
 
-    const rrules = buildRRuleFromRecurrence(evRecurrence, evRecurrenceUntil || undefined);
+      const rrules = buildRRuleFromRecurrence(evRecurrence, evRecurrenceUntil || undefined);
 
-    const chosenCal = calendars.find((c) => c.id === evCalendarId);
-    const parsedCal = parseNamespacedCalendarId(evCalendarId);
+      const chosenCal = calendars.find((c) => c.id === evCalendarId);
+      const parsedCal = parseNamespacedCalendarId(evCalendarId);
 
-    const payload: EnrichedCalendarEvent = {
-      id: editingId || `ev_${Date.now()}`,
-      title,
-      start: startDate.toISOString(),
-      end: endDate.toISOString(),
-      isAllDay: evIsAllDay,
-      calendarId: evCalendarId,
-      rawCalendarId: chosenCal?.rawCalendarId || parsedCal.rawCalendarId,
-      accountId: chosenCal?.accountId || parsedCal.accountId || undefined,
-      accountEmail: chosenCal?.accountEmail,
-      accountColor: chosenCal?.accountColor || chosenCal?.color,
-      color: evColor,
-      location: evLocation,
-      description: evDesc,
-      meetLink: evMeetLink || undefined,
-      guests: evGuests,
-      guestPermissions: evGuests.length > 0 ? evGuestPermissions : undefined,
-      attachments: evAttachments.length > 0 ? evAttachments : undefined,
-      entryType,
-      recurrenceRule: evRecurrence,
-      recurrenceUntil: evRecurrence !== 'none' && evRecurrenceUntil ? evRecurrenceUntil : undefined,
-      recurrence: rrules,
-      autoDeclineMeetings: entryType === 'focusTime' || entryType === 'outOfOffice' ? evAutoDecline : undefined,
-      notificationMinutes: evNotificationMins,
-      visibility: evVisibility,
-      busyStatus: evBusyStatus,
-      sendUpdates: evGuests.length > 0 ? evSendUpdates : undefined,
-    };
+      const payload: EnrichedCalendarEvent = {
+        id: editingId || `ev_${Date.now()}`,
+        title,
+        start: startDate.toISOString(),
+        end: endDate.toISOString(),
+        isAllDay: evIsAllDay,
+        calendarId: evCalendarId,
+        rawCalendarId: chosenCal?.rawCalendarId || parsedCal.rawCalendarId,
+        accountId: chosenCal?.accountId || parsedCal.accountId || undefined,
+        accountEmail: chosenCal?.accountEmail,
+        accountColor: chosenCal?.accountColor || chosenCal?.color,
+        color: evColor,
+        location: evLocation,
+        description: evDesc,
+        meetLink: evMeetLink || undefined,
+        guests: evGuests,
+        guestPermissions: evGuests.length > 0 ? evGuestPermissions : undefined,
+        attachments: evAttachments.length > 0 ? evAttachments : undefined,
+        entryType,
+        recurrenceRule: evRecurrence,
+        recurrenceUntil: evRecurrence !== 'none' && evRecurrenceUntil ? evRecurrenceUntil : undefined,
+        recurrence: rrules,
+        autoDeclineMeetings: entryType === 'focusTime' || entryType === 'outOfOffice' ? evAutoDecline : undefined,
+        notificationMinutes: evNotificationMins,
+        visibility: evVisibility,
+        busyStatus: evBusyStatus,
+        sendUpdates: evGuests.length > 0 ? evSendUpdates : undefined,
+      };
 
-    let nextEvents: EnrichedCalendarEvent[];
-    if (editingId) {
-      const updated = await bridge.updateCalendarEvent(payload);
-      if (!updated.success) return;
-      const persistedEvent = updated.event ? { ...payload, ...updated.event } : payload;
+      let nextEvents: EnrichedCalendarEvent[];
       const matchKey = editingEventKey || getBaseEventKey(payload);
-      nextEvents = events.map((e) => (getBaseEventKey(e) === matchKey ? persistedEvent : e));
-      showToast?.('Evento atualizado na agenda.');
-    } else {
-      const created = await bridge.createCalendarEvent(payload);
-      if (!created.success) return;
-      const persistedEvent = created.event ? { ...payload, ...created.event } : payload;
-      nextEvents = [persistedEvent, ...events];
-      if (evMirrorBusyHold && entryType !== 'task' && effectiveAccounts.length >= 2) {
-        const holdRes = await bridge.mirrorBusyHoldAcrossAccounts(persistedEvent, effectiveAccounts);
-        if (holdRes.created.length > 0) {
-          nextEvents = [...holdRes.created, ...nextEvents];
-          showToast?.(
-            `Evento criado e horário bloqueado em mais ${
-              holdRes.created.length === 1 ? '1 conta' : `${holdRes.created.length} contas`
-            }.`
-          );
+      const original = editingId ? events.find((e) => getBaseEventKey(e) === matchKey) : undefined;
+      const toLocal = isLocalCalendarId(evCalendarId);
+      if (toLocal && original && !isLocalCalendarId(original.calendarId) && !original.id.startsWith('ev_')) {
+        showToast?.('Um evento do Google não pode ser movido para uma agenda só deste dispositivo.');
+        return;
+      }
+      if (toLocal) {
+        nextEvents = original
+          ? events.map((e) => (getBaseEventKey(e) === matchKey ? payload : e))
+          : [payload, ...events];
+        showToast?.('Evento salvo somente neste dispositivo.');
+      } else if (editingId) {
+        const fromLocal = isLocalCalendarId(original?.calendarId);
+        const updated = fromLocal ? await bridge.createCalendarEvent(payload) : await bridge.updateCalendarEvent(payload);
+        if (!updated.success) return;
+        const persistedEvent = updated.event ? { ...payload, ...updated.event } : payload;
+        nextEvents = events.map((e) => (getBaseEventKey(e) === matchKey ? persistedEvent : e));
+        showToast?.('Evento atualizado na agenda.');
+      } else {
+        const created = await bridge.createCalendarEvent(payload);
+        if (!created.success) return;
+        const persistedEvent = created.event ? { ...payload, ...created.event } : payload;
+        nextEvents = [persistedEvent, ...events];
+        if (evMirrorBusyHold && entryType !== 'task' && effectiveAccounts.length >= 2) {
+          const holdRes = await bridge.mirrorBusyHoldAcrossAccounts(persistedEvent, effectiveAccounts);
+          if (holdRes.created.length > 0) {
+            nextEvents = [...holdRes.created, ...nextEvents];
+            showToast?.(
+              `Evento criado e horário bloqueado em mais ${
+                holdRes.created.length === 1 ? '1 conta' : `${holdRes.created.length} contas`
+              }.`
+            );
+          } else {
+            showToast?.('Evento criado e sincronizado com a Google Agenda.');
+          }
         } else {
           showToast?.('Evento criado e sincronizado com a Google Agenda.');
         }
-      } else {
-        showToast?.('Evento criado e sincronizado com a Google Agenda.');
       }
-    }
 
-    await syncEventsEverywhere(nextEvents);
-    setEditingEventKey(null);
-    setShowEventModal(false);
+      await syncEventsEverywhere(nextEvents);
+      setEditingEventKey(null);
+      setShowEventModal(false);
+    } catch (err) {
+      showToast?.(errorText(err, 'Não foi possível salvar o evento.'));
+    }
   };
 
   const handleDeleteEvent = async (ev: EnrichedCalendarEvent) => {
-    if (ev.entryType === 'task' && ev.linkedTaskId) {
-      const deletedTask = await bridge.deleteTask(ev.linkedTaskId);
-      if (!deletedTask) return;
-      const nextTasks = tasks.filter((t) => t.id !== ev.linkedTaskId);
-      setTasks(nextTasks);
-      onUpdateTasks?.(nextTasks);
+    try {
+      if (ev.entryType === 'task' && ev.linkedTaskId) {
+        const deletedTask = await bridge.deleteTask(ev.linkedTaskId);
+        if (!deletedTask) return;
+        const nextTasks = tasks.filter((t) => t.id !== ev.linkedTaskId);
+        setTasks(nextTasks);
+        onUpdateTasks?.(nextTasks);
+        setSelectedEvent(null);
+        showToast?.('Tarefa removida da agenda e do Google Tarefas.');
+        return;
+      }
+
+      const baseId = getBaseEventId(ev.id);
+      const targetKey = getBaseEventKey(ev);
+      const evKey = getCalendarEventKey(ev);
+      const sourceEv = events.find((e) => getBaseEventKey(e) === targetKey) || ev;
+      const deleted = isLocalCalendarId(ev.calendarId) || (await bridge.deleteCalendarEvent(baseId, ev.calendarId));
+      if (!deleted) return;
+      const nextEvents = events.filter(
+        (e) => getCalendarEventKey(e) !== evKey && getBaseEventKey(e) !== targetKey,
+      );
+      await syncEventsEverywhere(nextEvents);
       setSelectedEvent(null);
-      showToast?.('Tarefa removida da agenda e do Google Tarefas.');
-      return;
+
+      if (undoTimerRef.current) window.clearTimeout(undoTimerRef.current);
+      setUndoDeletedEvent(sourceEv);
+      undoTimerRef.current = window.setTimeout(() => {
+        setUndoDeletedEvent(null);
+      }, 6000);
+      showToast?.('Evento excluído.');
+    } catch (err) {
+      showToast?.(errorText(err, 'Não foi possível excluir o evento.'));
     }
-
-    const baseId = getBaseEventId(ev.id);
-    const targetKey = getBaseEventKey(ev);
-    const evKey = getCalendarEventKey(ev);
-    const sourceEv = events.find((e) => getBaseEventKey(e) === targetKey) || ev;
-    const deleted = await bridge.deleteCalendarEvent(baseId, ev.calendarId);
-    if (!deleted) return;
-    const nextEvents = events.filter(
-      (e) => getCalendarEventKey(e) !== evKey && getBaseEventKey(e) !== targetKey,
-    );
-    await syncEventsEverywhere(nextEvents);
-    setSelectedEvent(null);
-
-    if (undoTimerRef.current) window.clearTimeout(undoTimerRef.current);
-    setUndoDeletedEvent(sourceEv);
-    undoTimerRef.current = window.setTimeout(() => {
-      setUndoDeletedEvent(null);
-    }, 6000);
-    showToast?.('Evento excluído.');
   };
 
   const handleUndoDeleteEvent = async () => {
-    if (!undoDeletedEvent) return;
-    const toRestore = undoDeletedEvent;
-    const created = await bridge.createCalendarEvent(toRestore);
-    if (!created.success) return;
-    if (undoTimerRef.current) window.clearTimeout(undoTimerRef.current);
-    setUndoDeletedEvent(null);
-    const restored = created.event ? { ...toRestore, ...created.event } : toRestore;
-    const restoreKey = getBaseEventKey(restored);
-    await syncEventsEverywhere([restored, ...events.filter((e) => getBaseEventKey(e) !== restoreKey)]);
-    showToast?.('Evento restaurado na agenda.');
+    try {
+      if (!undoDeletedEvent) return;
+      const toRestore = undoDeletedEvent;
+      const created = await createEventUnlessLocal(toRestore);
+      if (!created.success) return;
+      if (undoTimerRef.current) window.clearTimeout(undoTimerRef.current);
+      setUndoDeletedEvent(null);
+      const restored = created.event ? { ...toRestore, ...created.event } : toRestore;
+      const restoreKey = getBaseEventKey(restored);
+      await syncEventsEverywhere([restored, ...events.filter((e) => getBaseEventKey(e) !== restoreKey)]);
+      showToast?.('Evento restaurado na agenda.');
+    } catch (err) {
+      showToast?.(errorText(err, 'Não foi possível restaurar o evento.'));
+    }
   };
 
   const handleToggleCalendarTaskComplete = async (ev: EnrichedCalendarEvent) => {
     if (!ev.linkedTaskId) return;
-    const nextTasks = tasks.map((t) =>
-      t.id === ev.linkedTaskId ? { ...t, completed: !t.completed } : t
-    );
-    setTasks(nextTasks);
-    onUpdateTasks?.(nextTasks);
-    await bridge.toggleTask(ev.linkedTaskId);
-    setSelectedEvent(null);
-    showToast?.('Status da tarefa atualizado.');
+    try {
+      const ok = await bridge.toggleTask(ev.linkedTaskId);
+      if (!ok) return;
+      const nextTasks = tasks.map((t) =>
+        t.id === ev.linkedTaskId ? { ...t, completed: !t.completed } : t
+      );
+      setTasks(nextTasks);
+      onUpdateTasks?.(nextTasks);
+      setSelectedEvent(null);
+      showToast?.('Status da tarefa atualizado.');
+    } catch (err) {
+      showToast?.(errorText(err, 'Não foi possível atualizar a tarefa.'));
+    }
   };
 
   const handleDuplicateEvent = async (ev: EnrichedCalendarEvent) => {
-    const targetKey = getBaseEventKey(ev);
-    const sourceEv = events.find((e) => getBaseEventKey(e) === targetKey) || ev;
-    const copy: EnrichedCalendarEvent = {
-      ...sourceEv,
-      id: `ev_${Date.now()}`,
-      title: `${sourceEv.title} (Cópia)`,
-    };
-    const created = await bridge.createCalendarEvent(copy);
-    if (!created.success) return;
-    const persistedCopy = created.event ? { ...copy, ...created.event } : copy;
-    const nextEvents = [persistedCopy, ...events];
-    await syncEventsEverywhere(nextEvents);
-    setSelectedEvent(persistedCopy);
-    showToast?.('Evento duplicado.');
+    try {
+      const targetKey = getBaseEventKey(ev);
+      const sourceEv = events.find((e) => getBaseEventKey(e) === targetKey) || ev;
+      const copy: EnrichedCalendarEvent = {
+        ...sourceEv,
+        id: `ev_${Date.now()}`,
+        title: `${sourceEv.title} (Cópia)`,
+      };
+      const created = await createEventUnlessLocal(copy);
+      if (!created.success) return;
+      const persistedCopy = created.event ? { ...copy, ...created.event } : copy;
+      const nextEvents = [persistedCopy, ...events];
+      await syncEventsEverywhere(nextEvents);
+      setSelectedEvent(persistedCopy);
+      showToast?.('Evento duplicado.');
+    } catch (err) {
+      showToast?.(errorText(err, 'Não foi possível duplicar o evento.'));
+    }
   };
 
   const handleQuickReschedule = async (ev: EnrichedCalendarEvent, mode: 'plus30m' | 'tomorrow') => {
-    const baseId = getBaseEventId(ev.id);
-    const targetKey = getBaseEventKey(ev);
-    const s = new Date(ev.start);
-    const e = new Date(ev.end);
-    const delta = mode === 'plus30m' ? 30 * 60000 : 86400000;
-    const updatedStart = new Date(s.getTime() + delta).toISOString();
-    const updatedEnd = new Date(e.getTime() + delta).toISOString();
+    try {
+      const baseId = getBaseEventId(ev.id);
+      const targetKey = getBaseEventKey(ev);
+      const s = new Date(ev.start);
+      const e = new Date(ev.end);
+      const delta = mode === 'plus30m' ? 30 * 60000 : 86400000;
+      const updatedStart = new Date(s.getTime() + delta).toISOString();
+      const updatedEnd = new Date(e.getTime() + delta).toISOString();
 
-    const updated = await bridge.updateCalendarEvent({
-      id: baseId,
-      calendarId: ev.calendarId,
-      accountId: ev.accountId,
-      start: updatedStart,
-      end: updatedEnd,
-    });
-    if (!updated.success) return;
-    const nextEvents = events.map((item) =>
-      getBaseEventKey(item) === targetKey ? { ...item, start: updatedStart, end: updatedEnd } : item
-    );
-    await syncEventsEverywhere(nextEvents);
-    setSelectedEvent((prev) => (prev ? { ...prev, start: updatedStart, end: updatedEnd } : null));
-    showToast?.(mode === 'plus30m' ? 'Adiado em +30 min.' : 'Reagendado para amanhã.');
+      const updated = await updateEventUnlessLocal({
+        id: baseId,
+        calendarId: ev.calendarId,
+        accountId: ev.accountId,
+        start: updatedStart,
+        end: updatedEnd,
+      });
+      if (!updated.success) return;
+      const nextEvents = events.map((item) =>
+        getBaseEventKey(item) === targetKey ? { ...item, start: updatedStart, end: updatedEnd } : item
+      );
+      await syncEventsEverywhere(nextEvents);
+      setSelectedEvent((prev) => (prev ? { ...prev, start: updatedStart, end: updatedEnd } : null));
+      showToast?.(mode === 'plus30m' ? 'Adiado em +30 min.' : 'Reagendado para amanhã.');
+    } catch (err) {
+      showToast?.(errorText(err, 'Não foi possível reagendar o evento.'));
+    }
   };
 
   const handleRSVP = async (ev: EnrichedCalendarEvent, status: 'accepted' | 'declined' | 'tentative') => {
-    const baseId = getBaseEventId(ev.id);
-    const targetKey = getBaseEventKey(ev);
-    const selfEmail = ev.accountEmail || data?.user?.email || '';
-    const selfName = data?.user?.name || 'Você';
-    const ok = await bridge.rsvpEvent(baseId, status);
-    if (!ok) return;
-    const updatedEvents = events.map((item) => {
-      if (getBaseEventKey(item) !== targetKey) return item;
-      const existingGuests = item.guests || [];
-      const hasSelf = selfEmail
-        ? existingGuests.some((g) => g.email === selfEmail)
-        : existingGuests.some((g) => g.name === selfName);
-      const guests = hasSelf
-        ? existingGuests.map((g) =>
-            (selfEmail ? g.email === selfEmail : g.name === selfName) ? { ...g, responseStatus: status } : g
-          )
-        : [{ name: selfName, email: selfEmail, responseStatus: status }, ...existingGuests];
-      return { ...item, guests };
-    });
-    await syncEventsEverywhere(updatedEvents);
-    const updatedTarget = updatedEvents.find((item) => getBaseEventKey(item) === targetKey);
-    if (updatedTarget) setSelectedEvent(updatedTarget);
-    const statusLabel = status === 'accepted' ? 'Sim' : status === 'declined' ? 'Não' : 'Talvez';
-    showToast?.(`Confirmação de presença atualizada: ${statusLabel}`);
+    try {
+      const baseId = getBaseEventId(ev.id);
+      const targetKey = getBaseEventKey(ev);
+      const selfEmail = ev.accountEmail || data?.user?.email || '';
+      const selfName = data?.user?.name || 'Você';
+      const ok = isLocalCalendarId(ev.calendarId) || (await bridge.rsvpEvent(baseId, status));
+      if (!ok) return;
+      const updatedEvents = events.map((item) => {
+        if (getBaseEventKey(item) !== targetKey) return item;
+        const existingGuests = item.guests || [];
+        const hasSelf = selfEmail
+          ? existingGuests.some((g) => g.email === selfEmail)
+          : existingGuests.some((g) => g.name === selfName);
+        const guests = hasSelf
+          ? existingGuests.map((g) =>
+              (selfEmail ? g.email === selfEmail : g.name === selfName) ? { ...g, responseStatus: status } : g
+            )
+          : [{ name: selfName, email: selfEmail, responseStatus: status }, ...existingGuests];
+        return { ...item, guests };
+      });
+      await syncEventsEverywhere(updatedEvents);
+      const updatedTarget = updatedEvents.find((item) => getBaseEventKey(item) === targetKey);
+      if (updatedTarget) setSelectedEvent(updatedTarget);
+      const statusLabel = status === 'accepted' ? 'Sim' : status === 'declined' ? 'Não' : 'Talvez';
+      showToast?.(`Confirmação de presença atualizada: ${statusLabel}`);
+    } catch (err) {
+      showToast?.(errorText(err, 'Não foi possível responder ao convite.'));
+    }
   };
 
   const handleCreateMeetingNotesDoc = async (ev: EnrichedCalendarEvent) => {
-    const dateStr = escapeHtml(new Date(ev.start).toLocaleDateString('pt-BR'));
-    const selfName = escapeHtml(data?.user?.name || 'Você');
-    const safeTitle = escapeHtml(ev.title || 'Reunião');
-    const safeLocation = escapeHtml(ev.meetLink || ev.location || 'Google Meet');
-    const safeDescription = escapeHtml(ev.description || 'Pontos discutidos na reunião...');
-    const attendees = (ev.guests || [])
-      .map((g) => `<li>${escapeHtml(g.name || g.email)} (${escapeHtml(g.email)})</li>`)
-      .join('');
-    const htmlContent = `<h1>Ata de Reunião: ${safeTitle}</h1><p><strong>Data:</strong> ${dateStr}</p><p><strong>Local / Meet:</strong> ${safeLocation}</p><h2>Participantes</h2><ul>${attendees || `<li>${selfName}</li>`}</ul><h2>Pauta &amp; Discussão</h2><p>${safeDescription}</p><h2>Próximos Passos (Action Items)</h2><ul><li>[ ] Definir próximos passos</li></ul>`;
-    const created = await bridge.createDriveDocument('doc', `Ata - ${ev.title}`);
-    await bridge.saveFileContent(created.id, htmlContent);
-    showToast?.('Ata de reunião criada no Google Docs e salva no Drive!');
-    onOpenApp?.('doc', {
-      id: created.id,
-      name: created.name,
-      content: htmlContent,
-    });
+    try {
+      const dateStr = escapeHtml(new Date(ev.start).toLocaleDateString('pt-BR'));
+      const selfName = escapeHtml(data?.user?.name || 'Você');
+      const safeTitle = escapeHtml(ev.title || 'Reunião');
+      const safeLocation = escapeHtml(ev.meetLink || ev.location || 'Google Meet');
+      const safeDescription = escapeHtml(ev.description || 'Pontos discutidos na reunião...');
+      const attendees = (ev.guests || [])
+        .map((g) => `<li>${escapeHtml(g.name || g.email)} (${escapeHtml(g.email)})</li>`)
+        .join('');
+      const htmlContent = `<h1>Ata de Reunião: ${safeTitle}</h1><p><strong>Data:</strong> ${dateStr}</p><p><strong>Local / Meet:</strong> ${safeLocation}</p><h2>Participantes</h2><ul>${attendees || `<li>${selfName}</li>`}</ul><h2>Pauta &amp; Discussão</h2><p>${safeDescription}</p><h2>Próximos Passos (Action Items)</h2><ul><li>[ ] Definir próximos passos</li></ul>`;
+      const created = await bridge.createDriveDocument('doc', `Ata - ${ev.title}`);
+      if (!created) return;
+      const saved = await bridge.saveFileContent(created.id, htmlContent);
+      if (!saved) {
+        showToast?.('A ata foi criada, mas o conteúdo não foi salvo.');
+        return;
+      }
+      const synced = await bridge.syncDocToGoogle(created.id, htmlContent, created.name).catch(() => false);
+      showToast?.(
+        synced
+          ? 'Ata salva no Google Docs.'
+          : 'Ata salva neste app. O conteúdo não foi enviado ao Google Docs.',
+      );
+      onOpenApp?.('doc', {
+        id: created.id,
+        name: created.name,
+        content: htmlContent,
+      });
+    } catch (err) {
+      showToast?.(errorText(err, 'Não foi possível criar a ata.'));
+    }
   };
 
   const handleExportICS = () => {
@@ -1324,52 +1402,60 @@ export default function CalendarApp({
         return;
       }
       const next = [...imported, ...events];
-      await syncEventsEverywhere(next);
-      showToast?.(
-        `${
-          imported.length === 1 ? '1 evento importado' : `${imported.length} eventos importados`
-        } do arquivo .ics!`
-      );
+      try {
+        await syncEventsEverywhere(next);
+        showToast?.(
+          imported.length === 1
+            ? '1 evento importado somente neste dispositivo.'
+            : `${imported.length} eventos importados somente neste dispositivo.`
+        );
+      } catch (err) {
+        showToast?.(errorText(err, 'Não foi possível importar o arquivo.'));
+      }
     };
     reader.readAsText(file);
     e.target.value = '';
   };
 
   const handleDropEventOnSlot = async (targetDate: Date, targetHour?: number) => {
-    if (!draggedEventKey) return;
-    const targetKey = draggedEventKey;
-    const sourceEv = events.find((ev) => getBaseEventKey(ev) === targetKey);
-    setDraggedEventKey(null);
-    if (!sourceEv) return;
+    try {
+      if (!draggedEventKey) return;
+      const targetKey = draggedEventKey;
+      const sourceEv = events.find((ev) => getBaseEventKey(ev) === targetKey);
+      setDraggedEventKey(null);
+      if (!sourceEv) return;
 
-    const oldStart = new Date(sourceEv.start);
-    const oldEnd = new Date(sourceEv.end);
-    const durationMs = Math.max(30 * 60000, oldEnd.getTime() - oldStart.getTime());
+      const oldStart = new Date(sourceEv.start);
+      const oldEnd = new Date(sourceEv.end);
+      const durationMs = Math.max(30 * 60000, oldEnd.getTime() - oldStart.getTime());
 
-    const newStart = new Date(targetDate);
-    newStart.setHours(
-      typeof targetHour === 'number' ? targetHour : oldStart.getHours(),
-      typeof targetHour === 'number' ? 0 : oldStart.getMinutes(),
-      0,
-      0
-    );
-    const newEnd = new Date(newStart.getTime() + durationMs);
+      const newStart = new Date(targetDate);
+      newStart.setHours(
+        typeof targetHour === 'number' ? targetHour : oldStart.getHours(),
+        typeof targetHour === 'number' ? 0 : oldStart.getMinutes(),
+        0,
+        0
+      );
+      const newEnd = new Date(newStart.getTime() + durationMs);
 
-    const updatedStart = newStart.toISOString();
-    const updatedEnd = newEnd.toISOString();
-    const updated = await bridge.updateCalendarEvent({
-      id: sourceEv.id,
-      calendarId: sourceEv.calendarId,
-      accountId: sourceEv.accountId,
-      start: updatedStart,
-      end: updatedEnd,
-    });
-    if (!updated.success) return;
-    const nextEvents = events.map((ev) =>
-      getBaseEventKey(ev) === targetKey ? { ...ev, start: updatedStart, end: updatedEnd } : ev
-    );
-    await syncEventsEverywhere(nextEvents);
-    showToast?.(`"${sourceEv.title}" reagendado para ${newStart.toLocaleDateString('pt-BR')} às ${String(newStart.getHours()).padStart(2, '0')}:${String(newStart.getMinutes()).padStart(2, '0')}.`);
+      const updatedStart = newStart.toISOString();
+      const updatedEnd = newEnd.toISOString();
+      const updated = await updateEventUnlessLocal({
+        id: sourceEv.id,
+        calendarId: sourceEv.calendarId,
+        accountId: sourceEv.accountId,
+        start: updatedStart,
+        end: updatedEnd,
+      });
+      if (!updated.success) return;
+      const nextEvents = events.map((ev) =>
+        getBaseEventKey(ev) === targetKey ? { ...ev, start: updatedStart, end: updatedEnd } : ev
+      );
+      await syncEventsEverywhere(nextEvents);
+      showToast?.(`"${sourceEv.title}" reagendado para ${newStart.toLocaleDateString('pt-BR')} às ${String(newStart.getHours()).padStart(2, '0')}:${String(newStart.getMinutes()).padStart(2, '0')}.`);
+    } catch (err) {
+      showToast?.(errorText(err, 'Não foi possível mover o evento.'));
+    }
   };
 
   const handleCreateMeetSpace = async () => {
@@ -1928,6 +2014,11 @@ export default function CalendarApp({
                         </span>
                         <span className="min-w-0 flex-1">
                           <span className="block truncate">{cal.name}</span>
+                          {isLocalCalendarId(cal.id) && (
+                            <span className={`block text-[10px] truncate ${textMuted}`}>
+                              somente neste dispositivo
+                            </span>
+                          )}
                           {groupedAccountCalendars.length <= 1 && cal.accountEmail && (
                             <span className={`block text-[10px] truncate ${textMuted}`}>
                               {cal.accountEmail}
@@ -3333,17 +3424,21 @@ export default function CalendarApp({
                             type="button"
                             data-testid="calendar-mirror-busy-btn"
                             onClick={async () => {
-                              const res = await bridge.mirrorBusyHoldAcrossAccounts(selectedEvent, effectiveAccounts);
-                              if (res.created.length > 0) {
-                                const merged = [...res.created, ...events];
-                                await syncEventsEverywhere(merged);
-                                showToast?.(
-                                  `Horário bloqueado em ${
-                                    res.created.length === 1 ? '1 outra conta' : `${res.created.length} outras contas`
-                                  } sem expor detalhes.`
-                                );
-                              } else {
-                                showToast?.('Este horário já está bloqueado nas outras contas.');
+                              try {
+                                const res = await bridge.mirrorBusyHoldAcrossAccounts(selectedEvent, effectiveAccounts);
+                                if (res.created.length > 0) {
+                                  const merged = [...res.created, ...events];
+                                  await syncEventsEverywhere(merged);
+                                  showToast?.(
+                                    `Horário bloqueado em ${
+                                      res.created.length === 1 ? '1 outra conta' : `${res.created.length} outras contas`
+                                    } sem expor detalhes.`
+                                  );
+                                } else {
+                                  showToast?.('Este horário já está bloqueado nas outras contas.');
+                                }
+                              } catch (err) {
+                                showToast?.(errorText(err, 'Não foi possível bloquear o horário.'));
                               }
                             }}
                             className={`px-3 py-1.5 rounded-lg border ${borderSubtle} ${hoverItem} text-xs font-medium inline-flex items-center gap-1.5`}
@@ -3377,10 +3472,14 @@ export default function CalendarApp({
                                 <button
                                   type="button"
                                   onClick={async () => {
-                                    const res = await bridge.copyEventToAccount(selectedEvent, chosenTarget);
-                                    if (res.success && res.event) {
-                                      await syncEventsEverywhere([res.event, ...events]);
-                                      showToast?.(`Compromisso espelhado para ${chosenTarget}.`);
+                                    try {
+                                      const res = await bridge.copyEventToAccount(selectedEvent, chosenTarget);
+                                      if (res.success && res.event) {
+                                        await syncEventsEverywhere([res.event, ...events]);
+                                        showToast?.(`Compromisso espelhado para ${chosenTarget}.`);
+                                      }
+                                    } catch (err) {
+                                      showToast?.(errorText(err, 'Não foi possível copiar o compromisso.'));
                                     }
                                   }}
                                   className={`px-2.5 py-1.5 rounded-lg border ${borderSubtle} ${hoverItem} text-[11px] font-medium inline-flex items-center gap-1`}

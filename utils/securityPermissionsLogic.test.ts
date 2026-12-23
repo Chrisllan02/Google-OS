@@ -58,16 +58,16 @@ test('MFA code validation, RFC 6238 TOTP verification, CSPRNG backup codes, and 
   assert.notDeepEqual(backupA, backupB);
 
   const partialChecklist = evaluateSecurityChecklist({
-    mfaEnabled: false,
     activeSessionsCount: 3,
     oauthAppsCount: 2,
     blockedAttacksCount: 0,
   });
   const score = calculateSecurityScore(partialChecklist);
   assert.equal(score.passed, 2);
-  assert.equal(score.total, 4);
-  assert.equal(score.percentage, 50);
-  assert.equal(partialChecklist.find((c) => c.id === 'chk_sessions')?.actionLabel, 'Encerrar antigas');
+  assert.equal(score.total, 3);
+  assert.equal(score.percentage, 67);
+  assert.equal(partialChecklist.some((c) => c.id === 'chk_mfa'), false);
+  assert.equal(partialChecklist.find((c) => c.id === 'chk_sessions')?.actionLabel, 'Limpar lista');
 });
 
 test('filterAuditLogs filters by status and search query and exports formula-safe CSV', () => {
@@ -172,7 +172,6 @@ test('extractDrivePermissionRows and workspace permission filters accurately ref
   assert.equal(filterWorkspacePermissions(wsPerms, 'pedro', 'ALL').length, 1);
 
   const checklist = evaluateSecurityChecklist({
-    mfaEnabled: true,
     activeSessionsCount: 2,
     oauthAppsCount: 2,
     blockedAttacksCount: 1,
@@ -252,7 +251,6 @@ test('filterWorkspacePermissions includes resourceType "all" on specific tabs, p
   assert.equal(getLocalIsoDate(sampleLocalDate), '2026-11-05');
 
   const checklistWithScopes = evaluateSecurityChecklist({
-    mfaEnabled: true,
     activeSessionsCount: 1,
     oauthAppsCount: 0,
     workspaceScopesCount: 19,

@@ -84,7 +84,7 @@ import {
 import { isPhotoUrl } from '../../utils/avatars';
 import { extractAccountOrganization } from '../../utils/multiAccountLogic';
 import { GOOGLE_CHAT_CONSOLE_CONFIG_URL } from '../../utils/googleWorkspaceApi';
-import { buildOfficialMeetUrl, generateMeetingCode } from '../../utils/meetLogic';
+import { toTaskDay } from '../../utils/tasksLogic';
 
 interface ChatAppProps {
   onClose: () => void;
@@ -996,20 +996,28 @@ export default function ChatApp({
   }, [showToast]);
 
   const handleSelectSpace = async (space: ChatSpace) => {
-    setActiveSpaceId(space.id);
-    setMobileShowThread(true);
-    if (space.unreadCount > 0) {
-      const updated = await bridge.markChatSpaceRead(space.id);
-      setSpaces(updated);
-      onUpdateChatSpaces?.(updated);
+    try {
+      setActiveSpaceId(space.id);
+      setMobileShowThread(true);
+      if (space.unreadCount > 0) {
+        const updated = await bridge.markChatSpaceRead(space.id);
+        setSpaces(updated);
+        onUpdateChatSpaces?.(updated);
+      }
+    } catch (err) {
+      showToast?.(err instanceof Error ? err.message : 'Não foi possível marcar como lida.');
     }
   };
 
   const handleMarkAllRead = async () => {
-    const updated = await bridge.markAllChatSpacesRead(selectedAccountId);
-    setSpaces(updated);
-    onUpdateChatSpaces?.(updated);
-    showToast?.('Todas as conversas visíveis foram marcadas como lidas.');
+    try {
+      const updated = await bridge.markAllChatSpacesRead(selectedAccountId);
+      setSpaces(updated);
+      onUpdateChatSpaces?.(updated);
+      showToast?.('Todas as conversas visíveis foram marcadas como lidas.');
+    } catch (err) {
+      showToast?.(err instanceof Error ? err.message : 'Não foi possível marcar como lidas.');
+    }
   };
 
   const handleSync = async () => {
@@ -1045,7 +1053,8 @@ export default function ChatApp({
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : '';
-      if (msg && !msg.toLowerCase().includes('popup-closed')) {
+      const code = (err as { code?: string })?.code || msg;
+      if (msg && !code.includes('popup-closed-by-user')) {
         showToast?.(msg);
       }
     } finally {
@@ -1054,16 +1063,20 @@ export default function ChatApp({
   };
 
   const handleRemoveAccount = async (accountId: string) => {
-    await bridge.disconnectAccount(accountId);
-    const loaded = await bridge.getChatSpaces();
-    setSpaces(loaded);
-    setSyncMeta(bridge.getChatSyncMeta());
-    onUpdateChatSpaces?.(loaded);
-    if (selectedAccountId === accountId) {
-      setSelectedAccountId('all');
+    try {
+      await bridge.disconnectAccount(accountId);
+      const loaded = await bridge.getChatSpaces();
+      setSpaces(loaded);
+      setSyncMeta(bridge.getChatSyncMeta());
+      onUpdateChatSpaces?.(loaded);
+      if (selectedAccountId === accountId) {
+        setSelectedAccountId('all');
+      }
+      await onRefreshDashboard?.();
+      showToast?.('Conta removida da visão unificada.');
+    } catch (err) {
+      showToast?.(err instanceof Error ? err.message : 'Não foi possível remover a conta.');
     }
-    await onRefreshDashboard?.();
-    showToast?.('Conta removida da visão unificada.');
   };
 
   const submitDirectMessageText = async (rawText: string) => {
@@ -1134,6 +1147,8 @@ export default function ChatApp({
       const res = await bridge.loadOlderChatMessages(activeSpace.id);
       setMessagesBySpace((prev) => ({ ...prev, [activeSpace.id]: res.messages }));
       setHasOlderMessages(res.hasMore);
+    } catch (err) {
+      showToast?.(err instanceof Error ? err.message : 'Não foi possível carregar mensagens antigas.');
     } finally {
       setLoadingOlderMessages(false);
     }
@@ -1244,28 +1259,44 @@ export default function ChatApp({
   };
 
   const handleToggleUnreadSpace = async (spaceId?: string) => {
-    const targetId = spaceId || activeSpace?.id;
-    if (!targetId) return;
-    const updated = await bridge.toggleChatSpaceUnread(targetId);
-    setSpaces(updated);
-    onUpdateChatSpaces?.(updated);
-    const updatedSpace = updated.find((s) => s.id === targetId);
-    showToast?.(updatedSpace && updatedSpace.unreadCount > 0 ? 'Marcada como não lida.' : 'Marcada como lida.');
+    try {
+      const targetId = spaceId || activeSpace?.id;
+      if (!targetId) return;
+      const updated = await bridge.toggleChatSpaceUnread(targetId);
+      setSpaces(updated);
+      onUpdateChatSpaces?.(updated);
+      const updatedSpace = updated.find((s) => s.id === targetId);
+      showToast?.(updatedSpace && updatedSpace.unreadCount > 0 ? 'Marcada como não lida.' : 'Marcada como lida.');
+    } catch (err) {
+      showToast?.(err instanceof Error ? err.message : 'Não foi possível alterar a conversa.');
+    }
   };
 
-  const handleStartMeetCall = () => {
-    if (!activeSpace) return;
-    const code = generateMeetingCode();
-    const meetUrl = buildOfficialMeetUrl(code);
-    if (!meetUrl) return;
-    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(meetUrl).catch(() => {});
+  const creatingMeetRef = useRef(false);
+
+  const handleStartMeetCall = async () => {
+    if (!activeSpace || creatingMeetRef.current) return;
+    creatingMeetRef.current = true;
+    try {
+      const space = await bridge.createRealMeetSpace({ accountId: activeSpace.accountId });
+      if (!space?.meetingUri) {
+        showToast?.('Nenhuma sala criada. Confirme a criação ou reconecte a conta Google.');
+        return;
+      }
+      const meetUrl = space.meetingUri;
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        void navigator.clipboard.writeText(meetUrl).catch(() => {});
+      }
+      const invite = `Reunião Google Meet: <${meetUrl}|Entrar na chamada>`;
+      applyFormatToDraft((text, start, end) =>
+        insertTextAtCursor(text, start, end, text && start > 0 && text[start - 1] !== '\n' ? `\n${invite}` : invite),
+      );
+      showToast?.('Link do Google Meet inserido na conversa.');
+    } catch (err) {
+      showToast?.(err instanceof Error ? err.message : 'Não foi possível criar a sala do Google Meet.');
+    } finally {
+      creatingMeetRef.current = false;
     }
-    const invite = `Reunião Google Meet: <${meetUrl}|Entrar na chamada>`;
-    applyFormatToDraft((text, start, end) =>
-      insertTextAtCursor(text, start, end, text && start > 0 && text[start - 1] !== '\n' ? `\n${invite}` : invite),
-    );
-    showToast?.('Link do Google Meet copiado e inserido na conversa.');
   };
 
   const handleCreateConversation = async (event: React.FormEvent) => {
@@ -1299,9 +1330,13 @@ export default function ChatApp({
   };
 
   const handleToggleReaction = async (messageId: string, emoji: string) => {
-    if (!activeSpace) return;
-    const updatedMessages = await bridge.toggleChatReaction(activeSpace.id, messageId, emoji);
-    setMessagesBySpace((prev) => ({ ...prev, [activeSpace.id]: updatedMessages }));
+    try {
+      if (!activeSpace) return;
+      const updatedMessages = await bridge.toggleChatReaction(activeSpace.id, messageId, emoji);
+      setMessagesBySpace((prev) => ({ ...prev, [activeSpace.id]: updatedMessages }));
+    } catch (err) {
+      showToast?.(err instanceof Error ? err.message : 'Não foi possível reagir à mensagem.');
+    }
   };
 
   const handleSaveEditedMessage = async (messageId: string) => {
@@ -1359,26 +1394,24 @@ export default function ChatApp({
 
   const handleCreateTaskFromMessage = async (msg: GoogleChatMessage) => {
     try {
-      const [tasks, lists] = await Promise.all([bridge.getTasks('all'), bridge.getTaskLists()]);
+      const lists = await bridge.getTaskLists();
       const cleanPreview = stripChatMarkupForPreview(msg.text) || 'Mensagem do Google Chat';
       const targetList =
         lists.find((l) => normalizeAccountId(l.accountId || '') === normalizeAccountId(msg.accountId)) ||
         lists[0];
-      const newTask = {
-        id: `t_chat_${Date.now()}`,
-        listId: targetList?.id || 'default',
-        title: cleanPreview.slice(0, 120),
-        details: `Origem: ${msg.senderName} (${msg.accountEmail})`,
-        completed: false,
-        date: new Date().toISOString().split('T')[0],
-        accountId: msg.accountId,
-        accountEmail: msg.accountEmail,
-      };
-      await bridge.saveAllTasks([newTask, ...tasks]);
+      const res = await bridge.createTask(
+        cleanPreview.slice(0, 120),
+        `Origem: ${msg.senderName} (${msg.accountEmail})`,
+        targetList?.id || 'default',
+        toTaskDay(new Date().toISOString()),
+        undefined,
+        { accountId: msg.accountId, accountEmail: msg.accountEmail },
+      );
+      if (!res.success) return;
       await onRefreshDashboard?.();
       showToast?.('Tarefa criada a partir da mensagem.');
-    } catch {
-      showToast?.('Não foi possível criar a tarefa agora.');
+    } catch (err) {
+      showToast?.(err instanceof Error ? err.message : 'Não foi possível criar a tarefa agora.');
     }
   };
 

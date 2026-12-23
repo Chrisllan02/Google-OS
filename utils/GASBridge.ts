@@ -7,6 +7,7 @@ import {
   getDefaultGoogleAccountId,
   getWorkspaceAccessToken,
   hydratePersistentGoogleTokens,
+  needsPersistentHydration,
   loadUserWorkspaceStores,
   persistWorkspaceStore,
   removeConnectedAccountSession,
@@ -28,9 +29,16 @@ import {
   type AccountProviderId,
   type ConnectedAccountRecord,
   type GoogleAccountRecord,
+  isAccountRemoved,
+  withoutRemovedAccounts,
 } from './accountsStore';
 import { getConnector, listConnectors } from './connectorRegistry';
-import { deleteAccountFromNeon, pullMailSnapshotFromNeon, pushMailSnapshotToNeon } from './neonPersistence';
+import {
+  deleteAccountFromNeon,
+  isDeviceOnlyEmail,
+  pullMailSnapshotFromNeon,
+  pushMailSnapshotToNeon,
+} from './neonPersistence';
 import { confirmWorkspaceAction } from './workspaceConfirm';
 import {
   mapPickedDocToDriveItem,
@@ -49,6 +57,11 @@ import {
   createDrivePermissionRemote,
   createGmailFilterRemote,
   createGmailLabelRemote,
+  downloadDriveRevisionBlobRemote,
+  fetchDriveModifiedTimeRemote,
+  exceedsReadWindow,
+  updateDriveFileContentRemote,
+  type SheetExtent,
   createGoogleMeetSpaceRemote,
   createTaskListRemote,
   createTaskRemote,
@@ -65,6 +78,7 @@ import {
   emptyDriveTrashRemote,
   endActiveMeetConferenceRemote,
   extractMatrixFromSheetCells,
+  extractGridFromGoogleSheet,
   fetchCalendarEventsRemote,
   fetchCalendarListRemote,
   fetchChatMembersRemote,
@@ -305,9 +319,62 @@ interface PendingOutboxEntry {
   references?: string;
   localEmailId: string;
   createdAt: number;
+  claimedAt?: number;
+}
+
+interface ScheduledSendEntry {
+  id: string;
+  emailId: string;
+  accountId: string;
+  sendAtMs: number;
+  to: string;
+  cc?: string;
+  bcc?: string;
+  subject: string;
+  body: string;
+  draftId?: string;
+  status: 'pending' | 'sending' | 'failed';
+  claimedAt?: number;
+}
+
+/** A request cut off by timeout or network may still have reached Gmail, so it must not be resent. */
+function isUnconfirmedSend(err: unknown): boolean {
+  if (err instanceof TypeError || err instanceof SyntaxError) return true;
+  const name = (err as { name?: string } | null)?.name;
+  return name === 'RequestTimeoutError' || name === 'AbortError' || name === 'TimeoutError';
+}
+
+const isWindowedFolder = (folder: string): boolean => folder === 'sent' || folder === 'trash' || folder === 'all';
+
+const UNCONFIRMED_SEND = 'Envio não confirmado. Confira em Enviados.';
+const NOT_SENT = 'Não enviado. Reagende.';
+const OWN_WRITE_LAG_MS = 60_000;
+
+export interface RemoteBase {
+  modifiedTime: string;
+  extents: Record<string, SheetExtent>;
+}
+
+function computeScheduledTime(time: string): number {
+  const at = new Date();
+  if (time === 'tomorrow' || time === 'afternoon') {
+    at.setDate(at.getDate() + 1);
+    at.setHours(time === 'tomorrow' ? 8 : 13, 0, 0, 0);
+    return at.getTime();
+  }
+  if (time === 'monday') {
+    at.setDate(at.getDate() + ((8 - at.getDay()) % 7 || 7));
+    at.setHours(8, 0, 0, 0);
+    return at.getTime();
+  }
+  return Date.parse(time);
 }
 
 const GMAIL_SYNC_STATE_KEY = 'workspace_gmail_sync_state_v1';
+const VACATION_BY_ACCOUNT_KEY = 'workspace_mail_vacation_by_account_v1';
+const RULES_BY_ACCOUNT_KEY = 'workspace_mail_rules_by_account_v1';
+const SCHEDULED_QUEUE_KEY = 'workspace_mail_scheduled_queue_v1';
+const CLAIM_STALE_MS = 5 * 60_000;
 const GMAIL_OUTBOX_KEY = 'workspace_mail_outbox_v1';
 const GMAIL_DEMO_DISMISSED_KEY = 'workspace_mail_demo_dismissed_v1';
 const GMAIL_COUNTS_REFRESH_TTL_MS = 180_000;
@@ -354,6 +421,20 @@ const USER_SESSION_STORE_KEYS = [
   'workspace_storage_quota_v1',
   'workspace_mail_vacation_v1',
   'workspace_user_settings_v1',
+  VACATION_BY_ACCOUNT_KEY,
+  RULES_BY_ACCOUNT_KEY,
+  SCHEDULED_QUEUE_KEY,
+  'workspace_forms_v1',
+  'workspace_mail_sendas_v1',
+  'workspace_shared_drives_v1',
+  'workspace_storage_quota_by_account_v1',
+  'workspace_drive_last_sync_v1',
+  'workspace_drive_demo_dismissed_v1',
+  'workspace_calendar_demo_dismissed_v1',
+  'workspace_chat_space_prefs_v1',
+  'workspace_default_account_id_v1',
+  'workspace_byok_gemini_key_v1',
+  'workspace_ai_provider_config_v1',
 ];
 
 const CLOUD_SYNC_STORE_KEYS = new Set<string>([
@@ -365,10 +446,10 @@ const CLOUD_SYNC_STORE_KEYS = new Set<string>([
   'workspace_nickname',
   'workspace_user_settings_v1',
   'workspace_mail_settings_v1',
-  'workspace_mail_rules_v1',
+  RULES_BY_ACCOUNT_KEY,
   'workspace_mail_templates_v1',
   'workspace_mail_snoozed_v1',
-  'workspace_mail_vacation_v1',
+  VACATION_BY_ACCOUNT_KEY,
   'workspace_working_locations_v1',
   'workspace_active_sessions_v2',
   'workspace_security',
@@ -379,6 +460,7 @@ const CLOUD_SYNC_STORE_KEYS = new Set<string>([
 ]);
 
 const USER_SESSION_KEY_PREFIXES = [
+  'workspace_slides_',
   'workspace_docs_bundle_v2_',
   'workspace_doc_content_',
   'workspace_sheet_',
@@ -661,6 +743,8 @@ export interface FileContentResponse {
   mimeType?: string;
   name?: string;
   error?: string;
+  /** The data is a local copy of a Google file and may be out of date. */
+  fromCache?: boolean;
 }
 
 export interface EmailAttachment {
@@ -789,9 +873,43 @@ interface WindowWithGas extends Window {
   };
 }
 
+function findTaskDeep(tasks: TaskItem[], id: string | number): TaskItem | undefined {
+  for (const task of tasks) {
+    if (task.id === id) return task;
+    const nested = findTaskDeep(task.subtasks || [], id);
+    if (nested) return nested;
+  }
+  return undefined;
+}
+
+function mapTasksDeep(tasks: TaskItem[], fn: (task: TaskItem) => TaskItem): TaskItem[] {
+  return tasks.map((task) => fn(task.subtasks?.length ? { ...task, subtasks: mapTasksDeep(task.subtasks, fn) } : task));
+}
+
+/** Label ids and names repeat between accounts, so clean each account's labels separately. */
+function sanitizeLabelsPerAccount(labels: MailLabel[]): MailLabel[] {
+  const byAccount = new Map<string, MailLabel[]>();
+  for (const label of labels || []) {
+    const key = normalizeAccountId(label.accountId || '');
+    byAccount.set(key, [...(byAccount.get(key) || []), label]);
+  }
+  return Array.from(byAccount.values()).flatMap((group) => sanitizeSidebarLabels(group));
+}
+
+function isSameLabel(label: MailLabel, labelId: string, accountId?: string): boolean {
+  if (label.id !== labelId) return false;
+  if (!accountId || accountId === 'all') return true;
+  return normalizeAccountId(label.accountId || '') === normalizeAccountId(accountId);
+}
+
 class GASBridge {
   private cloudUser: CloudUserProfile | null = null;
   private storeCache = new Map<string, unknown>();
+  private heldLocks = new Set<string>();
+  /** modifiedTime of the Google file as loaded; null when only a cached copy was loaded. */
+  private remoteVersions = new Map<string, string | null>();
+  private sheetExtents = new Map<string, Record<string, SheetExtent>>();
+  private ownWrites = new Map<string, string>();
   // MFA secret stays strictly in volatile memory (never persisted to localStorage).
   private mfaSecretInMemory = '';
   private gmailAccountStates = new Map<string, AccountGmailSyncState>();
@@ -817,7 +935,7 @@ class GASBridge {
   private hydrateInFlight: Promise<DashboardData> | null = null;
   private lastHydratedAt = 0;
   private lastHydratedUid = '';
-  private lastHydratedHadToken = false;
+  private lastHydratedAccountsKey = '';
   private neonMirrorTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
   getDefaultAccountId(): string | null {
@@ -863,33 +981,55 @@ class GASBridge {
     this.neonMirrorTimers.set(key, timer);
   }
 
+  /** Never hands out another account's token: unspecified means the default account. */
+  private strictToken(accountId?: string): { token: string | null; accountId: string; accountEmail: string } {
+    const explicit = accountId && accountId !== 'all' ? normalizeAccountId(accountId) : '';
+    const id =
+      explicit ||
+      getDefaultGoogleAccountId() ||
+      getConnectedAccountIds()[0] ||
+      normalizeAccountId(this.cloudUser?.email || '');
+    return {
+      token: id ? getWorkspaceAccessToken(id) : null,
+      accountId: id,
+      accountEmail: this.resolveAccountEmail(id) || id,
+    };
+  }
+
+  private reconnectError(accountEmail: string): Error {
+    return new Error(`Reconecte a conta ${accountEmail} para concluir esta ação.`);
+  }
+
+  /** Throws when the account is a Google account without a valid token; no account at all is local mode. */
+  private requireToken(accountId?: string): string | null {
+    const resolved = this.strictToken(accountId);
+    if (resolved.token) return resolved.token;
+    const id = resolved.accountId;
+    if (!id || id === 'local') return null;
+    const record = loadStoredAccounts().find((a) => a.id === id);
+    const explicit = Boolean(accountId && accountId !== 'all');
+    if (record ? record.provider !== 'local' : explicit && id.includes('@')) {
+      throw this.reconnectError(resolved.accountEmail);
+    }
+    return null;
+  }
+
+  private requireItemToken(
+    item: Pick<EnrichedDriveItem, 'accountId' | 'accountEmail'> | null | undefined,
+    id: string,
+  ): string | null {
+    return this.isRemoteGoogleId(id) ? this.requireToken(item?.accountId || item?.accountEmail) : null;
+  }
+
+  private matrixExtent(matrix: string[][]): SheetExtent {
+    return { rows: matrix.length, cols: matrix[0]?.length || 0 };
+  }
+
   private resolveDriveTokenForItem(
     item?: Pick<EnrichedDriveItem, 'accountId' | 'accountEmail'> | null,
     explicitAccountId?: string,
-  ): { token: string | null; accountId: string | null; accountEmail: string | null } {
-    const candidate = normalizeAccountId(
-      explicitAccountId || item?.accountId || item?.accountEmail || getDefaultGoogleAccountId() || '',
-    );
-    if (candidate) {
-      const exactToken = getWorkspaceAccessToken(candidate);
-      if (exactToken) {
-        return {
-          token: exactToken,
-          accountId: candidate,
-          accountEmail: item?.accountEmail || candidate,
-        };
-      }
-    }
-    const fallback = getAllConnectedGoogleTokens()[0];
-    if (fallback) {
-      return { token: fallback.token, accountId: fallback.accountId, accountEmail: fallback.email };
-    }
-    const legacy = getWorkspaceAccessToken();
-    return {
-      token: legacy,
-      accountId: candidate || normalizeAccountId(this.cloudUser?.email || '') || null,
-      accountEmail: this.cloudUser?.email || candidate || null,
-    };
+  ): { token: string | null; accountId: string; accountEmail: string } {
+    return this.strictToken(explicitAccountId || item?.accountId || item?.accountEmail);
   }
 
   private parseNamespacedTaskListId(rawListId?: string): { accountId?: string; remoteListId: string } {
@@ -907,37 +1047,9 @@ class GASBridge {
   private resolveTaskToken(
     accountIdHint?: string,
     rawListId?: string,
-  ): { token: string | null; accountId: string | null; accountEmail: string | null; remoteListId: string } {
+  ): { token: string | null; accountId: string; accountEmail: string; remoteListId: string } {
     const parsed = this.parseNamespacedTaskListId(rawListId);
-    const candidate = normalizeAccountId(
-      accountIdHint || parsed.accountId || getDefaultGoogleAccountId() || '',
-    );
-    if (candidate) {
-      const exactToken = getWorkspaceAccessToken(candidate);
-      if (exactToken) {
-        return {
-          token: exactToken,
-          accountId: candidate,
-          accountEmail: candidate,
-          remoteListId: parsed.remoteListId,
-        };
-      }
-    }
-    const fallback = getAllConnectedGoogleTokens()[0];
-    if (fallback) {
-      return {
-        token: fallback.token,
-        accountId: fallback.accountId,
-        accountEmail: fallback.email,
-        remoteListId: parsed.remoteListId,
-      };
-    }
-    return {
-      token: getWorkspaceAccessToken(),
-      accountId: candidate || normalizeAccountId(this.cloudUser?.email || '') || null,
-      accountEmail: this.cloudUser?.email || candidate || null,
-      remoteListId: parsed.remoteListId,
-    };
+    return { ...this.strictToken(accountIdHint || parsed.accountId), remoteListId: parsed.remoteListId };
   }
 
   getGmailDiagnostics(): Record<string, unknown> {
@@ -1178,25 +1290,7 @@ class GASBridge {
   }
 
   private resolveAccountTokenStrict(accountId?: string): { accountId: string; accountEmail: string; token: string | null } {
-    const explicit = normalizeAccountId(accountId || '');
-    if (explicit) {
-      return {
-        accountId: explicit,
-        accountEmail: this.resolveAccountEmail(explicit),
-        token: getWorkspaceAccessToken(explicit),
-      };
-    }
-    const connectedIds = getConnectedAccountIds();
-    const fallbackId =
-      connectedIds[0] ||
-      normalizeAccountId(this.cloudUser?.email || '') ||
-      loadStoredAccounts({ capability: 'mail' })[0]?.id ||
-      '';
-    return {
-      accountId: fallbackId,
-      accountEmail: this.resolveAccountEmail(fallbackId),
-      token: fallbackId ? getWorkspaceAccessToken(fallbackId) : null,
-    };
+    return this.strictToken(accountId);
   }
 
   getAvailableConnectors(capability?: AccountCapability) {
@@ -1336,6 +1430,30 @@ class GASBridge {
     );
     this.writePendingOutbox(remainingOutbox);
 
+    this.writeStoreLocalOnly(
+      SCHEDULED_QUEUE_KEY,
+      this.readFresh<ScheduledSendEntry[]>(SCHEDULED_QUEUE_KEY, []).filter((q) => q.accountId !== norm),
+    );
+    for (const key of [
+      'workspace_mail_sendas_v1',
+      'workspace_storage_quota_by_account_v1',
+      VACATION_BY_ACCOUNT_KEY,
+      RULES_BY_ACCOUNT_KEY,
+    ]) {
+      if (!this.hasStoreKey(key)) continue;
+      const byAccount = { ...this.readStore<Record<string, unknown>>(key, {}) };
+      delete byAccount[norm];
+      this.writeStoreLocalOnly(key, byAccount);
+    }
+    if (this.hasStoreKey('workspace_forms_v1')) {
+      this.writeStoreLocalOnly(
+        'workspace_forms_v1',
+        this.readStore<WorkspaceFormItem[]>('workspace_forms_v1', []).filter(
+          (f) => normalizeAccountId(f.accountId || f.accountEmail || '') !== norm,
+        ),
+      );
+    }
+
     const storedDriveItems = this.readStore<EnrichedDriveItem[]>('workspace_drive_items_v2', []);
     if (storedDriveItems.length > 0) {
       const remainingDriveItems = storedDriveItems.filter(
@@ -1442,11 +1560,16 @@ class GASBridge {
     this.chatAccountDiagnostics.clear();
     this.chatNextPageTokens.clear();
     this.chatContactsPhotoCache.clear();
+    this.remoteVersions.clear();
+    this.sheetExtents.clear();
+    this.ownWrites.clear();
     this.gmailSyncInFlight = null;
     this.hydrateInFlight = null;
     this.lastHydratedAt = 0;
     this.lastHydratedUid = '';
-    this.lastHydratedHadToken = false;
+    this.lastHydratedAccountsKey = '';
+    this.neonMirrorTimers.forEach((timer) => clearTimeout(timer));
+    this.neonMirrorTimers.clear();
     this.storeCache.clear();
     if (typeof window === 'undefined') return;
     try {
@@ -1479,18 +1602,19 @@ class GASBridge {
   }
 
   async hydrateFromCloud(user: CloudUserProfile): Promise<DashboardData> {
-    if (getAllConnectedGoogleTokens().length === 0) {
+    if (needsPersistentHydration()) {
       await hydratePersistentGoogleTokens().catch(() => 0);
     }
     const primaryAccountId = normalizeAccountId(user.email || '');
-    const connectedTokens = getAllConnectedGoogleTokens();
-    const hasToken = connectedTokens.length > 0 || Boolean(getWorkspaceAccessToken(primaryAccountId || undefined));
-    if (this.hydrateInFlight) {
-      return this.hydrateInFlight;
+    const accountsKey = (entries: Array<{ accountId: string }>) =>
+      entries.map((t) => t.accountId).sort().join('|');
+    // A run started before this caller had its token would return empty data, so wait and compare.
+    while (this.hydrateInFlight) {
+      await this.hydrateInFlight.catch(() => undefined);
     }
     if (
       this.lastHydratedUid === user.uid &&
-      this.lastHydratedHadToken === hasToken &&
+      this.lastHydratedAccountsKey === accountsKey(getAllConnectedGoogleTokens()) &&
       Date.now() - this.lastHydratedAt < 6_000
     ) {
       this.cloudUser = user;
@@ -1499,7 +1623,7 @@ class GASBridge {
 
     const run = (async (): Promise<DashboardData> => {
       this.cloudUser = user;
-      if (user.email) {
+      if (user.email && !isAccountRemoved(user.email)) {
         const nextAccounts = upsertAccountRecord(loadStoredAccounts(), {
           provider: 'google',
           identifier: user.email,
@@ -1524,7 +1648,7 @@ class GASBridge {
           if (!CLOUD_SYNC_STORE_KEYS.has(storeKey) || value === undefined) continue;
           if (storeKey === CONNECTED_ACCOUNTS_STORAGE_KEY) {
             const merged = mergeConnectedAccounts(loadStoredAccounts(), value);
-            saveStoredAccounts(merged);
+            saveStoredAccounts(withoutRemovedAccounts(merged));
             continue;
           }
           this.writeStoreLocalOnly(storeKey, value);
@@ -1541,24 +1665,40 @@ class GASBridge {
 
       if (neonRes.status === 'fulfilled' && neonRes.value) {
         const snap = neonRes.value;
+        // A removed account still present in the mirror means its deletion was never confirmed: retry it.
+        const mirrored = [
+          ...snap.accounts.map((acc) => acc.id || acc.email),
+          ...snap.threads.map((t) => this.resolveEmailAccountId(t)),
+          ...snap.labels.map((l) => l.accountId || ''),
+          ...Object.keys(snap.syncStates),
+        ].map((id) => normalizeAccountId(id || ''));
+        for (const accountId of new Set(mirrored)) {
+          if (accountId && isAccountRemoved(accountId)) void deleteAccountFromNeon(accountId);
+        }
+        const kept = (accountId?: string) => !accountId || !isAccountRemoved(accountId);
         if (snap.accounts.length > 0) {
           const mergedAccounts = mergeConnectedAccounts(loadStoredAccounts(), snap.accounts);
-          saveStoredAccounts(mergedAccounts);
+          saveStoredAccounts(withoutRemovedAccounts(mergedAccounts));
         }
         if (snap.labels.length > 0) {
           const localLabels = this.readStore<MailLabel[]>('workspace_labels_v2', []);
           if (localLabels.length === 0) {
-            this.writeStoreLocalOnly('workspace_labels_v2', sanitizeSidebarLabels(snap.labels));
+            this.writeStoreLocalOnly('workspace_labels_v2', sanitizeLabelsPerAccount(snap.labels.filter((l) => kept(l.accountId))));
           }
         }
         if (snap.threads.length > 0) {
           const localEmails = this.readStore<EmailItem[]>('workspace_emails_v2', []).filter((e) => !e.isDemo);
-          const mergedEmails = deduplicateAndGroupEmailsByThread([...localEmails, ...snap.threads]);
+          const cachedAccounts = new Set(localEmails.map((e) => this.resolveEmailAccountId(e)));
+          const restored = snap.threads.filter((t) => {
+            const accountId = this.resolveEmailAccountId(t);
+            return !cachedAccounts.has(accountId) && kept(accountId) && !isDeviceOnlyEmail(t);
+          });
+          const mergedEmails = deduplicateAndGroupEmailsByThread([...localEmails, ...restored]);
           this.writeStoreLocalOnly('workspace_emails_v2', mergedEmails);
         }
         for (const [accId, syncState] of Object.entries(snap.syncStates)) {
           const normAcc = normalizeAccountId(accId);
-          if (!normAcc) continue;
+          if (!normAcc || !kept(normAcc)) continue;
           const st = this.getOrCreateAccountState(normAcc, accId);
           if (!st.historyId && syncState.historyId) st.historyId = syncState.historyId;
           if (!st.lastSyncAt && syncState.lastSyncAt) st.lastSyncAt = syncState.lastSyncAt;
@@ -1609,7 +1749,7 @@ class GASBridge {
 
       this.lastHydratedAt = Date.now();
       this.lastHydratedUid = user.uid;
-      this.lastHydratedHadToken = liveTokens.length > 0;
+      this.lastHydratedAccountsKey = accountsKey(liveTokens);
       return this.getInitialData();
     })();
 
@@ -1634,13 +1774,7 @@ class GASBridge {
     accountId?: string;
     accountEmail?: string;
   } | null> {
-    const requestedAcc = options?.accountId ? normalizeAccountId(options.accountId) : '';
-    const resolved = requestedAcc
-      ? this.resolveDriveTokenForItem(null, requestedAcc)
-      : (() => {
-          const fallbackToken = getWorkspaceAccessToken();
-          return { token: fallbackToken, accountId: getDefaultGoogleAccountId() || '', accountEmail: '' };
-        })();
+    const resolved = this.strictToken(options?.accountId);
     if (!resolved.token) return null;
     const hostLabel = resolved.accountEmail ? ` pela conta ${resolved.accountEmail}` : '';
     const ok = await confirmWorkspaceAction({
@@ -1671,15 +1805,17 @@ class GASBridge {
     config: MeetSpaceConfigInput,
     accountId?: string,
   ): Promise<boolean> {
-    const resolved = this.resolveDriveTokenForItem(null, accountId);
-    if (!resolved.token || !spaceName) return false;
-    await updateGoogleMeetSpaceConfigRemote(resolved.token, spaceName, config);
+    if (!spaceName) return false;
+    const token = this.requireToken(accountId);
+    if (!token) return false;
+    await updateGoogleMeetSpaceConfigRemote(token, spaceName, config);
     return true;
   }
 
   async endRealMeetConference(spaceName: string, accountId?: string): Promise<boolean> {
-    const resolved = this.resolveDriveTokenForItem(null, accountId);
-    if (!resolved.token || !spaceName) return false;
+    if (!spaceName) return false;
+    const token = this.requireToken(accountId);
+    if (!token) return false;
     const ok = await confirmWorkspaceAction({
       title: 'Encerrar videoconferência ativa para todos?',
       description: 'Todos os participantes conectados nesta sala do Google Meet serão desconectados.',
@@ -1687,7 +1823,7 @@ class GASBridge {
       danger: true,
     });
     if (!ok) return false;
-    await endActiveMeetConferenceRemote(resolved.token, spaceName);
+    await endActiveMeetConferenceRemote(token, spaceName);
     return true;
   }
 
@@ -1805,20 +1941,14 @@ class GASBridge {
   } {
     const parsed = parseNamespacedCalendarId(calendarId);
     const accounts = this.getConnectedAccounts({ capability: 'calendar' });
-    const normPreferred = normalizeAccountId(preferredAccountId || parsed.accountId || '');
-    const matched =
-      (normPreferred ? accounts.find((a) => a.id === normPreferred) : undefined) ||
-      accounts.find((a) => a.status === 'connected') ||
-      accounts[0];
-
-    const resolvedId = normPreferred || matched?.id || normalizeAccountId(this.cloudUser?.email || '');
-    const token = resolvedId ? getWorkspaceAccessToken(resolvedId) : getWorkspaceAccessToken();
+    const resolved = this.strictToken(preferredAccountId || parsed.accountId);
+    const matched = accounts.find((a) => a.id === resolved.accountId);
     return {
-      accountId: resolvedId,
-      accountEmail: matched?.email || resolvedId || this.cloudUser?.email || '',
+      accountId: resolved.accountId,
+      accountEmail: matched?.email || resolved.accountEmail,
       accountColor: matched?.color || '#039BE5',
       rawCalendarId: parsed.rawCalendarId || 'primary',
-      token,
+      token: resolved.token,
     };
   }
 
@@ -1844,11 +1974,12 @@ class GASBridge {
     }
 
     const storedAccounts = this.getConnectedAccounts({ capability: 'calendar' });
-    const existingCalendars = this.readStore<CalendarListEntry[]>('workspace_calendars_v2', []);
-    const existingEvents = this.readStore<CalendarEvent[]>('workspace_events_v2', []).filter((e) => !e.isDemo);
-    const checkedByCalId = new Map(existingCalendars.map((c) => [c.id, c.checked]));
+    const checkedByCalId = new Map(
+      this.readStore<CalendarListEntry[]>('workspace_calendars_v2', []).map((c) => [c.id, c.checked]),
+    );
 
-    const syncedAccountSet = new Set(accountsToSync);
+    const syncedAccountSet = new Set<string>();
+    const failedCalendars = new Set<string>();
     const collectedAccountCalendars: Array<{
       accId: string;
       token: string;
@@ -1866,8 +1997,10 @@ class GASBridge {
       const accountColor = rec?.color || pickAccountColor(accId, storedAccounts);
 
       const remoteCalendars = await fetchCalendarListRemote(token).catch(() => null);
+      if (!remoteCalendars) continue;
+      syncedAccountSet.add(accId);
       const rawCals: CalendarListEntry[] =
-        remoteCalendars && remoteCalendars.length > 0
+        remoteCalendars.length > 0
           ? remoteCalendars
           : [
               {
@@ -1894,18 +2027,8 @@ class GASBridge {
       });
     }
 
-    const preservedCalendars = existingCalendars.filter((c) => {
-      const acc = normalizeAccountId(c.accountId || c.accountEmail || parseNamespacedCalendarId(c.id).accountId);
-      return acc && !syncedAccountSet.has(acc);
-    });
-    const preservedEvents = existingEvents.filter((ev) => {
-      const acc = normalizeAccountId(ev.accountId || ev.accountEmail || parseNamespacedCalendarId(ev.calendarId).accountId);
-      return acc && !syncedAccountSet.has(acc);
-    });
-
     const allFetchedTagged = collectedAccountCalendars.flatMap((entry) => entry.taggedCals);
-    const mergedCalendars = deduplicateCrossAccountCalendars([...allFetchedTagged, ...preservedCalendars]);
-    const winningIds = new Set(mergedCalendars.map((c) => c.id));
+    const winningIds = new Set(deduplicateCrossAccountCalendars(allFetchedTagged).map((c) => c.id));
 
     const freshEvents: CalendarEvent[] = [];
     for (const entry of collectedAccountCalendars) {
@@ -1919,7 +2042,11 @@ class GASBridge {
       const remoteEvents = await fetchCalendarEventsRemote(
         entry.token,
         calsToFetch.map((c) => ({ ...c, checked: true })),
-      ).catch(() => []);
+        { onCalendarError: (calId) => failedCalendars.add(`${entry.accId}::${calId}`) },
+      ).catch(() => {
+        syncedAccountSet.delete(entry.accId);
+        return [] as CalendarEvent[];
+      });
       const taggedEvents = remoteEvents.map((ev) =>
         tagEventWithAccount(ev, {
           accountId: entry.accId,
@@ -1930,7 +2057,30 @@ class GASBridge {
       freshEvents.push(...taggedEvents);
     }
 
-    const mergedEvents = deduplicateCalendarEvents([...freshEvents, ...preservedEvents]);
+    // An account may have been removed while its requests were in flight.
+    const stillConnected = (item: { accountId?: string }) => !item.accountId || !isAccountRemoved(item.accountId);
+
+    // Read the cache again: it may have changed while the requests were in flight.
+    const currentCalendars = this.readStore<CalendarListEntry[]>('workspace_calendars_v2', []);
+    const preservedCalendars = currentCalendars.filter((c) => {
+      const parsed = parseNamespacedCalendarId(c.id);
+      if (parsed.rawCalendarId.startsWith('cal_')) return true;
+      const acc = normalizeAccountId(c.accountId || c.accountEmail || parsed.accountId);
+      return Boolean(acc) && !syncedAccountSet.has(acc) && !isAccountRemoved(acc);
+    });
+    const preservedEvents = this.readStore<CalendarEvent[]>('workspace_events_v2', []).filter((ev) => {
+      if (ev.isDemo) return false;
+      const parsed = parseNamespacedCalendarId(ev.calendarId);
+      const acc = normalizeAccountId(ev.accountId || ev.accountEmail || parsed.accountId);
+      if (acc && isAccountRemoved(acc)) return false;
+      if (ev.id.startsWith('ev_') || parsed.rawCalendarId.startsWith('cal_')) return true;
+      return Boolean(acc) && (!syncedAccountSet.has(acc) || failedCalendars.has(`${acc}::${parsed.rawCalendarId}`));
+    });
+    const mergedCalendars = deduplicateCrossAccountCalendars([
+      ...allFetchedTagged.filter(stillConnected),
+      ...preservedCalendars,
+    ]);
+    const mergedEvents = deduplicateCalendarEvents([...freshEvents.filter(stillConnected), ...preservedEvents]);
     const syncedAt = Date.now();
     this.writeStoreLocalOnly('workspace_calendars_v2', mergedCalendars);
     this.writeStoreLocalOnly('workspace_events_v2', mergedEvents);
@@ -2063,7 +2213,9 @@ class GASBridge {
       meetLink: data.meetLink,
       isDemo: false,
     };
-    if (ctx.token) {
+    const isLocalCalendar = ctx.rawCalendarId.startsWith('cal_');
+    if (!isLocalCalendar) this.requireToken(data.accountId || data.accountEmail || parseNamespacedCalendarId(data.calendarId).accountId);
+    if (ctx.token && !isLocalCalendar) {
       const ok = await confirmWorkspaceAction({
         title: 'Criar evento na Google Agenda?',
         description: `O evento "${newEvent.title}" será criado na conta ${ctx.accountEmail || 'Google Calendar'}.`,
@@ -2171,7 +2323,9 @@ class GASBridge {
       updatedEvent?.accountId || updatedEvent?.accountEmail || data.accountId,
       updatedEvent?.calendarId || data.calendarId,
     );
-    const isLocalOnly = !updatedEvent || updatedEvent.id.startsWith('ev_') || updatedEvent.id.startsWith('demo_');
+    const isLocalOnly =
+      !updatedEvent || updatedEvent.isDemo || updatedEvent.id.startsWith('ev_') || updatedEvent.id.startsWith('demo_');
+    if (!isLocalOnly) this.requireToken(ctx.accountId);
     if (ctx.token && updatedEvent && !isLocalOnly) {
       const ok = await confirmWorkspaceAction({
         title: 'Atualizar evento na Google Agenda?',
@@ -2195,7 +2349,8 @@ class GASBridge {
       target?.accountId || target?.accountEmail,
       calendarId || target?.calendarId,
     );
-    const isLocalOnly = !target || target.id.startsWith('ev_') || target.id.startsWith('demo_');
+    const isLocalOnly = !target || target.isDemo || target.id.startsWith('ev_') || target.id.startsWith('demo_');
+    if (!isLocalOnly) this.requireToken(ctx.accountId);
     if (ctx.token && target && !isLocalOnly) {
       const ok = await confirmWorkspaceAction({
         title: 'Excluir evento da Google Agenda?',
@@ -2224,7 +2379,8 @@ class GASBridge {
     const activeEmail = ctx.accountEmail || this.cloudUser?.email || '';
     const activeName = this.cloudUser?.name || 'Você';
 
-    const isLocalOnly = !target || target.id.startsWith('ev_') || target.id.startsWith('demo_');
+    const isLocalOnly = !target || target.isDemo || target.id.startsWith('ev_') || target.id.startsWith('demo_');
+    if (!isLocalOnly) this.requireToken(ctx.accountId);
     if (ctx.token && target && activeEmail && !isLocalOnly) {
       const label = status === 'accepted' ? 'Sim' : status === 'declined' ? 'Não' : 'Talvez';
       const ok = await confirmWorkspaceAction({
@@ -2282,6 +2438,7 @@ class GASBridge {
     }
 
     const createdHolds: CalendarEvent[] = [];
+    let failed = 0;
     for (let i = 0; i < holds.length; i += 1) {
       const hold = holds[i];
       const resolved = this.resolveAccountTokenStrict(hold.accountId);
@@ -2289,12 +2446,10 @@ class GASBridge {
         ...hold,
         id: `ev_hold_${Date.now()}_${i}`,
       };
-      if (resolved.token) {
-        try {
-          const remote = await createCalendarEventRemote(resolved.token, {
-            ...hold,
-            calendarId: 'primary',
-          });
+      try {
+        const token = this.requireToken(hold.accountId);
+        if (token) {
+          const remote = await createCalendarEventRemote(token, { ...hold, calendarId: 'primary' });
           persistedHold = tagEventWithAccount(
             { ...persistedHold, ...remote },
             {
@@ -2303,9 +2458,10 @@ class GASBridge {
               accountColor: hold.accountColor,
             },
           );
-        } catch {
-          // Keep local hold if a single account fails
         }
+      } catch {
+        failed += 1;
+        continue;
       }
       createdHolds.push(persistedHold);
     }
@@ -2316,7 +2472,7 @@ class GASBridge {
     }
     return {
       created: createdHolds,
-      skipped: Math.max(0, totalOtherAccounts - holds.length),
+      skipped: Math.max(0, totalOtherAccounts - holds.length) + failed,
     };
   }
 
@@ -2620,69 +2776,29 @@ class GASBridge {
     recipientEmail?: string;
   }): Promise<{ space: ChatSpace; spaces: ChatSpace[] }> {
     const cleanName = (input.displayName || input.recipientEmail || '').trim();
-    const existingSpaces = await this.getChatSpaces();
-    const accounts = this.getConnectedAccounts();
-    const chosenAcc =
-      (input.accountId && accounts.find((a) => normalizeAccountId(a.id || a.email) === normalizeAccountId(input.accountId))) ||
-      accounts.find((a) => !isConsumerGmailAddress(a.email)) ||
-      accounts[0] || {
-        id: 'consultoria@studio.dev',
-        provider: 'local' as const,
-        email: 'consultoria@studio.dev',
-        color: '#059669',
-      };
-    const accountId = normalizeAccountId(chosenAcc.id || chosenAcc.email);
-    const token =
-      chosenAcc.provider === 'google' && !isConsumerGmailAddress(chosenAcc.email)
-        ? getWorkspaceAccessToken(accountId)
-        : null;
-
-    let createdSpace: ChatSpace;
-    const now = Date.now();
-    const rawSpaceName = `spaces/local_${now}_${Math.random().toString(36).slice(2, 6)}`;
-    if (token && input.spaceType === 'SPACE' && cleanName) {
-      try {
-        const remote = await createChatSpaceRemote(token, {
-          displayName: cleanName,
-          spaceType: 'SPACE',
-        });
-        createdSpace = normalizeGoogleChatSpace(
-          remote,
-          { accountId, accountEmail: chosenAcc.email, accountColor: chosenAcc.color },
-          cleanName,
-        );
-      } catch {
-        createdSpace = {
-          id: buildNamespacedChatSpaceId(accountId, rawSpaceName),
-          spaceName: rawSpaceName,
-          displayName: cleanName || 'Novo espaço',
-          spaceType: input.spaceType,
-          accountId,
-          accountEmail: chosenAcc.email,
-          accountColor: chosenAcc.color,
-          memberCount: 1,
-          lastMessageTimeMs: now,
-          unreadCount: 0,
-          isDemo: false,
-        };
-      }
-    } else {
-      createdSpace = {
-        id: buildNamespacedChatSpaceId(accountId, rawSpaceName),
-        spaceName: rawSpaceName,
-        displayName: cleanName || (input.spaceType === 'DIRECT_MESSAGE' ? 'Mensagem direta' : 'Novo espaço'),
-        spaceType: input.spaceType,
-        accountId,
-        accountEmail: chosenAcc.email,
-        accountColor: chosenAcc.color,
-        memberCount: input.spaceType === 'DIRECT_MESSAGE' ? 2 : 1,
-        lastMessageTimeMs: now,
-        unreadCount: 0,
-        isDemo: false,
-      };
+    if (!cleanName) throw new Error('Informe um nome ou e-mail para a conversa.');
+    if (input.spaceType === 'DIRECT_MESSAGE' && !input.recipientEmail?.trim()) {
+      throw new Error('Informe o e-mail de quem vai receber a mensagem.');
     }
+    const resolved = this.strictToken(input.accountId);
+    if (!resolved.accountId) throw new Error('Conecte uma conta Google Workspace para criar conversas.');
+    if (isConsumerGmailAddress(resolved.accountEmail)) {
+      throw new Error('Contas @gmail.com não têm acesso ao Google Chat.');
+    }
+    if (!resolved.token) throw this.reconnectError(resolved.accountEmail);
+    const account = this.getConnectedAccounts().find((a) => normalizeAccountId(a.id || a.email) === resolved.accountId);
+    const remote = await createChatSpaceRemote(resolved.token, {
+      displayName: cleanName,
+      spaceType: input.spaceType,
+      recipientEmail: input.recipientEmail,
+    });
+    const createdSpace = normalizeGoogleChatSpace(
+      remote,
+      { accountId: resolved.accountId, accountEmail: resolved.accountEmail, accountColor: account?.color || '#059669' },
+      cleanName,
+    );
 
-    const nextSpaces = deduplicateChatSpaces([createdSpace, ...existingSpaces]);
+    const nextSpaces = deduplicateChatSpaces([createdSpace, ...(await this.getChatSpaces())]);
     const messagesMap = this.getStoredChatMessagesMap();
     if (!messagesMap[createdSpace.id]) {
       messagesMap[createdSpace.id] = [];
@@ -2718,7 +2834,7 @@ class GASBridge {
       ...this.readStore<Record<string, GoogleChatMessage[]>>('workspace_chat_messages_v1', {}),
     };
     const freshSpaces: ChatSpace[] = [];
-    const syncedSet = new Set(accountsToSync);
+    const syncedSet = new Set<string>();
 
     for (const accId of accountsToSync) {
       const token = getWorkspaceAccessToken(accId);
@@ -2877,6 +2993,7 @@ class GASBridge {
               },
         );
         freshSpaces.push(...hydratedSpaces);
+        syncedSet.add(accId);
       } catch (err) {
         if (err instanceof GoogleChatSetupError) {
           this.chatAccountDiagnostics.set(accId, {
@@ -2912,8 +3029,22 @@ class GASBridge {
       }
     }
 
-    const preservedSpaces = existingSpaces.filter((s) => !syncedSet.has(normalizeAccountId(s.accountId)));
-    const mergedSpaces = deduplicateChatSpaces([...freshSpaces, ...preservedSpaces]);
+    const currentMessages = this.readStore<Record<string, GoogleChatMessage[]>>('workspace_chat_messages_v1', {});
+    for (const [spaceId, list] of Object.entries(currentMessages)) {
+      messagesMap[spaceId] = mergeChatMessages(messagesMap[spaceId] || [], list);
+    }
+    const preservedSpaces = this.readStore<ChatSpace[]>('workspace_chat_spaces_v1', []).filter((s) => {
+      const acc = normalizeAccountId(s.accountId);
+      return !s.isDemo && !syncedSet.has(acc) && !isAccountRemoved(acc);
+    });
+    const mergedSpaces = deduplicateChatSpaces([
+      ...freshSpaces.filter((s) => !isAccountRemoved(s.accountId)),
+      ...preservedSpaces,
+    ]);
+    for (const spaceId of Object.keys(messagesMap)) {
+      const { accountId } = parseNamespacedChatSpaceId(spaceId);
+      if (accountId && isAccountRemoved(accountId)) delete messagesMap[spaceId];
+    }
     this.writeStoreLocalOnly('workspace_chat_spaces_v1', mergedSpaces);
     this.writeStoreLocalOnly('workspace_chat_messages_v1', messagesMap);
     this.writeStoreLocalOnly('workspace_chat_last_sync_v1', Date.now());
@@ -2937,6 +3068,9 @@ class GASBridge {
     const parsed = parseNamespacedChatSpaceId(spaceId);
     const token =
       !targetSpace.isDemo && parsed.accountId ? getWorkspaceAccessToken(parsed.accountId) : null;
+    if (!targetSpace.isDemo && !token) {
+      throw this.reconnectError(targetSpace.accountEmail || parsed.accountId || '');
+    }
 
     let createdMessage: GoogleChatMessage;
     if (token && !targetSpace.isDemo) {
@@ -2979,10 +3113,11 @@ class GASBridge {
       };
     }
 
-    const nextMessages = mergeChatMessages(existingList, [createdMessage]);
-    messagesMap[spaceId] = nextMessages;
+    const latestMap = this.getStoredChatMessagesMap();
+    const nextMessages = mergeChatMessages(latestMap[spaceId] || [], [createdMessage]);
+    latestMap[spaceId] = nextMessages;
     const nextSpaces = deduplicateChatSpaces(
-      spaces.map((sp) =>
+      (await this.getChatSpaces()).map((sp) =>
         sp.id === spaceId
           ? {
               ...sp,
@@ -2994,9 +3129,21 @@ class GASBridge {
           : sp,
       ),
     );
-    this.writeStoreLocalOnly('workspace_chat_messages_v1', messagesMap);
+    this.writeStoreLocalOnly('workspace_chat_messages_v1', latestMap);
     this.writeStoreLocalOnly('workspace_chat_spaces_v1', nextSpaces);
     return { success: true, message: createdMessage, spaces: nextSpaces, messages: nextMessages };
+  }
+
+  /** Token for a write on a real Google Chat message; null for demo and local-only messages. */
+  private async chatWriteToken(spaceId: string, messageId: string): Promise<string | null> {
+    if (!messageId.startsWith('spaces/')) return null;
+    const space = (await this.getChatSpaces()).find((s) => s.id === spaceId);
+    if (space?.isDemo) return null;
+    const { accountId } = parseNamespacedChatSpaceId(spaceId);
+    if (!accountId) return null;
+    const token = getWorkspaceAccessToken(accountId);
+    if (!token) throw this.reconnectError(space?.accountEmail || accountId);
+    return token;
   }
 
   async toggleChatReaction(
@@ -3004,17 +3151,12 @@ class GASBridge {
     messageId: string,
     emoji: string,
   ): Promise<GoogleChatMessage[]> {
+    const token = await this.chatWriteToken(spaceId, messageId);
+    if (token) await createChatReactionRemote(token, messageId, emoji);
     const messagesMap = this.getStoredChatMessagesMap();
-    const current = messagesMap[spaceId] || [];
-    const next = toggleChatMessageReaction(current, messageId, emoji);
+    const next = toggleChatMessageReaction(messagesMap[spaceId] || [], messageId, emoji);
     messagesMap[spaceId] = next;
     this.writeStoreLocalOnly('workspace_chat_messages_v1', messagesMap);
-
-    const parsed = parseNamespacedChatSpaceId(spaceId);
-    const token = parsed.accountId ? getWorkspaceAccessToken(parsed.accountId) : null;
-    if (token && messageId.startsWith('spaces/')) {
-      void createChatReactionRemote(token, messageId, emoji).catch(() => {});
-    }
     return next;
   }
 
@@ -3029,11 +3171,8 @@ class GASBridge {
     const current = messagesMap[spaceId] || [];
     if (!cleanText) return { success: false, spaces, messages: current };
 
-    const parsed = parseNamespacedChatSpaceId(spaceId);
-    const token = parsed.accountId ? getWorkspaceAccessToken(parsed.accountId) : null;
-    if (token && messageId.startsWith('spaces/')) {
-      await updateChatMessageRemote(token, messageId, cleanText);
-    }
+    const token = await this.chatWriteToken(spaceId, messageId);
+    if (token) await updateChatMessageRemote(token, messageId, cleanText);
 
     const nextMessages = editChatMessageInList(current, messageId, cleanText);
     messagesMap[spaceId] = nextMessages;
@@ -3056,9 +3195,8 @@ class GASBridge {
     const spaces = await this.getChatSpaces();
     const messagesMap = this.getStoredChatMessagesMap();
     const current = messagesMap[spaceId] || [];
-    const parsed = parseNamespacedChatSpaceId(spaceId);
-    const token = parsed.accountId ? getWorkspaceAccessToken(parsed.accountId) : null;
-    if (token && messageId.startsWith('spaces/')) {
+    const token = await this.chatWriteToken(spaceId, messageId);
+    if (token) {
       const ok = await confirmWorkspaceAction({
         title: 'Excluir mensagem no Google Chat?',
         description: 'A mensagem será removida permanentemente da conversa no Google Chat.',
@@ -3104,6 +3242,27 @@ class GASBridge {
 
   private writeSnoozeMap(map: Record<string, SnoozeRecord>): void {
     this.writeStoreLocalOnly('workspace_mail_snoozed_v1', map);
+  }
+
+  private isLocalOnlyEmail(e: EmailItem): boolean {
+    return Boolean(e.queuedForSend || e.localPendingSync) || !this.isRemoteGoogleId(String(e.id));
+  }
+
+  private wasDeletedRemotely(e: EmailItem, deletedMessageIds: Set<string>): boolean {
+    if (deletedMessageIds.size === 0 || this.isLocalOnlyEmail(e)) return false;
+    return (e.messageIds?.length ? e.messageIds : [e.id]).every((id) => deletedMessageIds.has(String(id)));
+  }
+
+  /** Cached items inside the fetched window that Gmail no longer lists were deleted or moved there. */
+  private missingFromWindow(folder: string, fetched: EmailItem[], complete: boolean): (e: EmailItem) => boolean {
+    const listed = new Set(fetched.map((e) => e.threadId || e.id));
+    const times = fetched.map((e) => e.timestampMs || 0).filter(Boolean);
+    const oldest = complete ? -Infinity : times.length ? Math.min(...times) : Infinity;
+    return (e) =>
+      !this.isLocalOnlyEmail(e) &&
+      emailBelongsToFolder(e, folder) &&
+      !listed.has(e.threadId || e.id) &&
+      (e.timestampMs || 0) > oldest;
   }
 
   private applySnoozeMetadata(emails: EmailItem[]): EmailItem[] {
@@ -3349,66 +3508,148 @@ class GASBridge {
     const accountEmail = this.resolveAccountEmail(norm);
     let anySynced = false;
 
-    // 1. Flush queued offline outgoing emails idempotently for this exact account (or unassigned 'local')
-    const outbox = this.readPendingOutbox();
-    const matchingOutbox = outbox.filter((entry) => {
-      const entryAcc = normalizeAccountId(entry.accountId || entry.accountEmail || '');
-      return entryAcc === norm || !entryAcc || entryAcc === 'local';
-    });
+    // Only one flush at a time, across tabs where the browser supports it.
+    return this.withTabLock(`gos-mail-outbox-${norm}`, false, () => this.flushQueuedMail(norm, accountEmail, token));
+  }
 
-    if (matchingOutbox.length > 0) {
-      const completedIds = new Set<string>();
-      const storedEmails = this.readStore<EmailItem[]>('workspace_emails_v2', []);
-      let nextEmails = [...storedEmails];
+  private async withTabLock<T>(name: string, busy: T, run: () => Promise<T>): Promise<T> {
+    const locks = typeof navigator !== 'undefined' ? navigator.locks : undefined;
+    if (locks) return (await locks.request(name, { ifAvailable: true }, async (lock) => (lock ? run() : busy))) as T;
+    if (this.heldLocks.has(name)) return busy;
+    this.heldLocks.add(name);
+    try {
+      return await run();
+    } finally {
+      this.heldLocks.delete(name);
+    }
+  }
 
-      for (const entry of matchingOutbox) {
-        try {
-          const remoteSent = await sendGmailMessageRemote(token, {
-            from: entry.fromAlias,
-            to: entry.to,
-            subject: entry.subject || '(Sem assunto)',
-            body: entry.body,
-            cc: entry.cc,
-            bcc: entry.bcc,
-            threadId: entry.threadId && this.isRemoteGoogleId(entry.threadId) ? entry.threadId : undefined,
-            inReplyTo: entry.inReplyTo,
-            references: entry.references,
-            attachments: entry.attachments || [],
-          });
-          if (entry.draftId && this.isRemoteGoogleId(entry.draftId)) {
-            await deleteGmailDraftRemote(token, entry.draftId).catch(() => undefined);
-          }
-          completedIds.add(entry.clientQueueId);
-          anySynced = true;
-          nextEmails = nextEmails.map((em) => {
-            if (em.clientQueueId === entry.clientQueueId || String(em.id) === String(entry.localEmailId)) {
-              return {
-                ...em,
-                id: remoteSent.id || em.id,
-                threadId: remoteSent.threadId || em.threadId,
-                messageIds: remoteSent.id ? [remoteSent.id] : em.messageIds,
-                accountId: norm,
-                accountEmail,
-                queuedForSend: false,
-                localPendingSync: false,
-                isDemo: false,
-                folder: 'sent',
-                rawLabelIds: Array.from(new Set([...(em.rawLabelIds || []), 'SENT'])),
-              };
-            }
-            return em;
-          });
-        } catch (err) {
-          if (isGoogleApiQuotaError(err)) {
-            this.recordGmailQuotaBackoff(norm, err);
-            break;
-          }
-        }
+  /** Re-reads from localStorage, where another tab may have written. */
+  private readFresh<T>(key: string, fallback: T): T {
+    try {
+      if (localStorage.getItem(key) !== null) this.storeCache.delete(key);
+    } catch {
+      /* keep the cached copy */
+    }
+    return this.readStore<T>(key, fallback);
+  }
+
+  private updateOutboxEntry(clientQueueId: string, patch: Partial<PendingOutboxEntry> | null): void {
+    const next = this.readFresh<PendingOutboxEntry[]>(GMAIL_OUTBOX_KEY, []).flatMap((entry) =>
+      entry.clientQueueId !== clientQueueId ? [entry] : patch ? [{ ...entry, ...patch }] : [],
+    );
+    this.writePendingOutbox(next);
+  }
+
+  private async flushQueuedMail(norm: string, accountEmail: string, token: string): Promise<boolean> {
+    let anySynced = false;
+    // Entries with no account go out only through the default account.
+    const isDefault = this.strictToken().accountId === norm;
+    const belongs = (raw: string): boolean => {
+      const acc = normalizeAccountId(raw);
+      return acc === norm || (isDefault && (!acc || acc === 'local'));
+    };
+    const matching = this.readFresh<PendingOutboxEntry[]>(GMAIL_OUTBOX_KEY, []).filter((entry) =>
+      belongs(entry.accountId || entry.accountEmail || ''),
+    );
+    const isEntryEmail = (em: EmailItem, entry: PendingOutboxEntry): boolean =>
+      em.clientQueueId === entry.clientQueueId || String(em.id) === String(entry.localEmailId);
+    const patchEmail = (entry: PendingOutboxEntry, patch: (em: EmailItem) => EmailItem): void => {
+      const stored = this.readStore<EmailItem[]>('workspace_emails_v2', []);
+      this.writeStoreLocalOnly(
+        'workspace_emails_v2',
+        deduplicateAndGroupEmailsByThread(stored.map((em) => (isEntryEmail(em, entry) ? patch(em) : em))),
+      );
+    };
+
+    // Unconfirmed sends leave the automatic queue as a flagged draft.
+    const flagUnconfirmed = (entry: PendingOutboxEntry): void => {
+      const stored = this.readStore<EmailItem[]>('workspace_emails_v2', []);
+      const target = stored.find((em) => isEntryEmail(em, entry));
+      const isThread = (target?.messageCount || 1) > 1;
+      const draftId = `draft_unconfirmed_${entry.clientQueueId}`;
+      const senderName = target?.sender || entry.accountEmail || 'Você';
+      const draft: EmailItem = {
+        id: draftId,
+        threadId: draftId,
+        messageIds: [draftId],
+        messageCount: 1,
+        accountId: norm,
+        accountEmail,
+        sender: senderName,
+        senderInit: senderName[0]?.toUpperCase() || 'V',
+        senderEmail: entry.fromAlias || entry.accountEmail || accountEmail,
+        to: entry.to,
+        cc: entry.cc,
+        bcc: entry.bcc,
+        subject: `[Confira em Enviados] ${entry.subject || '(Sem assunto)'}`,
+        preview: UNCONFIRMED_SEND,
+        body: entry.body,
+        time: formatEmailDateTime(entry.createdAt),
+        timestampMs: entry.createdAt,
+        folder: 'drafts',
+        category: 'primary',
+        read: true,
+        hasAttachment: Boolean(entry.attachments?.length),
+      };
+      const rest = stored.flatMap((em) => {
+        if (!isEntryEmail(em, entry)) return [em];
+        return isThread ? [{ ...em, queuedForSend: false, localPendingSync: false, clientQueueId: undefined }] : [];
+      });
+      this.writeStoreLocalOnly('workspace_emails_v2', deduplicateAndGroupEmailsByThread([draft, ...rest]));
+      this.updateOutboxEntry(entry.clientQueueId, null);
+    };
+
+    for (const queued of matching) {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) break;
+      const entry = this.readFresh<PendingOutboxEntry[]>(GMAIL_OUTBOX_KEY, []).find(
+        (o) => o.clientQueueId === queued.clientQueueId,
+      );
+      if (!entry) continue;
+      if (entry.claimedAt) {
+        // An earlier attempt never reported back: hand it to the user instead of risking a duplicate.
+        if (Date.now() - entry.claimedAt >= CLAIM_STALE_MS) flagUnconfirmed(entry);
+        continue;
       }
-
-      if (completedIds.size > 0) {
-        this.writePendingOutbox(outbox.filter((o) => !completedIds.has(o.clientQueueId)));
-        this.writeStoreLocalOnly('workspace_emails_v2', deduplicateAndGroupEmailsByThread(nextEmails));
+      this.updateOutboxEntry(entry.clientQueueId, { claimedAt: Date.now() });
+      try {
+        const remoteSent = await sendGmailMessageRemote(token, {
+          from: entry.fromAlias,
+          to: entry.to,
+          subject: entry.subject || '(Sem assunto)',
+          body: entry.body,
+          cc: entry.cc,
+          bcc: entry.bcc,
+          threadId: entry.threadId && this.isRemoteGoogleId(entry.threadId) ? entry.threadId : undefined,
+          inReplyTo: entry.inReplyTo,
+          references: entry.references,
+          attachments: entry.attachments || [],
+        });
+        this.updateOutboxEntry(entry.clientQueueId, null);
+        patchEmail(entry, (em) => ({
+          ...em,
+          id: remoteSent.id || em.id,
+          threadId: remoteSent.threadId || em.threadId,
+          messageIds: remoteSent.id ? [remoteSent.id] : em.messageIds,
+          accountId: norm,
+          accountEmail,
+          queuedForSend: false,
+          localPendingSync: false,
+          isDemo: false,
+          folder: 'sent',
+          rawLabelIds: Array.from(new Set([...(em.rawLabelIds || []), 'SENT'])),
+        }));
+        anySynced = true;
+        if (entry.draftId && this.isRemoteGoogleId(entry.draftId)) {
+          await deleteGmailDraftRemote(token, entry.draftId).catch(() => undefined);
+        }
+      } catch (err) {
+        if (isUnconfirmedSend(err)) flagUnconfirmed(entry);
+        else this.updateOutboxEntry(entry.clientQueueId, { claimedAt: undefined });
+        if (isGoogleApiQuotaError(err)) {
+          this.recordGmailQuotaBackoff(norm, err);
+          break;
+        }
       }
     }
 
@@ -3418,12 +3659,10 @@ class GASBridge {
       const pendingDrafts = storedEmails.filter((e) => {
         if (e.folder !== 'drafts' || !e.localPendingSync) return false;
         const eAcc = normalizeAccountId(e.accountId || e.accountEmail || '');
-        return eAcc === norm || !eAcc || eAcc === 'local';
+        return belongs(eAcc);
       });
 
       if (pendingDrafts.length > 0) {
-        let nextEmails = [...storedEmails];
-        let draftsUpdated = false;
         for (const draft of pendingDrafts) {
           try {
             const remote = await saveGmailDraftRemote(token, {
@@ -3438,7 +3677,7 @@ class GASBridge {
             const newDraftId = remote.id || draft.draftId || draft.id;
             const newMsgId = remote.message?.id || newDraftId;
             const newThreadId = remote.message?.threadId || draft.threadId || newDraftId;
-            nextEmails = nextEmails.map((em) =>
+            const nextEmails = this.readStore<EmailItem[]>('workspace_emails_v2', []).map((em): EmailItem =>
               String(em.id) === String(draft.id)
                 ? {
                     ...em,
@@ -3454,7 +3693,7 @@ class GASBridge {
                   }
                 : em,
             );
-            draftsUpdated = true;
+            this.writeStoreLocalOnly('workspace_emails_v2', deduplicateAndGroupEmailsByThread(nextEmails));
             anySynced = true;
           } catch (err) {
             if (isGoogleApiQuotaError(err)) {
@@ -3462,9 +3701,6 @@ class GASBridge {
               break;
             }
           }
-        }
-        if (draftsUpdated) {
-          this.writeStoreLocalOnly('workspace_emails_v2', deduplicateAndGroupEmailsByThread(nextEmails));
         }
       }
     }
@@ -3533,12 +3769,16 @@ class GASBridge {
       }
       if (snoozeChanged) this.writeSnoozeMap(snoozeMap);
 
-      // Re-read after queue flush in case queued emails were updated
-      const latestStored = this.readStore<EmailItem[]>('workspace_emails_v2', []).filter((e) => !e.isDemo);
-      const latestAccountEmails = latestStored.filter(belongsToThisAccount).map((e) =>
-        this.tagEmailWithAccount(e, norm, st.accountEmail || norm),
-      );
-      const latestOtherEmails = latestStored.filter((e) => !belongsToThisAccount(e));
+      const readSplit = () => {
+        const stored = this.readStore<EmailItem[]>('workspace_emails_v2', []).filter((e) => !e.isDemo);
+        return {
+          mine: stored
+            .filter(belongsToThisAccount)
+            .map((e) => this.tagEmailWithAccount(e, norm, st.accountEmail || norm)),
+          others: stored.filter((e) => !belongsToThisAccount(e)),
+        };
+      };
+      const latestAccountEmails = readSplit().mine;
 
       // CRITICAL GUARD against 1-conversation cache regression:
       // 1. If we haven't completed a full first-page sync in this session yet and have fewer than 15 cached inbox threads,
@@ -3556,11 +3796,16 @@ class GASBridge {
         cachedInboxCount < expectedMinInbox ||
         (cachedInboxCount <= 1 && Date.now() - st.lastFullSyncAt > 30_000);
 
+      let historyOverflow = false;
+      let deletedRemote = new Set<string>();
+
       // 1. Incremental sync via historyId ONLY when inbox cache is complete and not forceFull
       if (!options?.forceFull && st.historyId && !isInboxCacheIncomplete) {
         const history = await fetchGmailHistoryRemote(token, st.historyId);
-        if (!history.expired) {
-          st.historyId = history.historyId || st.historyId;
+        deletedRemote = new Set(history.deletedMessageIds);
+        // Too many changes for one pass: fall through to a full sync without advancing the cursor.
+        historyOverflow = !history.expired && (Boolean(history.truncated) || history.changedThreadIds.length > 30);
+        if (!history.expired && !historyOverflow) {
           this.clearGmailQuotaBackoff(norm);
           const hasDelta =
             history.changedThreadIds.length > 0 ||
@@ -3569,7 +3814,7 @@ class GASBridge {
             queueFlushed;
 
           if (hasDelta) {
-            const affectedEntries = history.changedThreadIds.slice(0, 30).map((id) => ({ id }));
+            const affectedEntries = history.changedThreadIds.map((id) => ({ id }));
             const { items: rawUpdatedThreads, deletedThreadIds } =
               affectedEntries.length > 0
                 ? await batchGetGmailThreadsRemote(token, affectedEntries, {
@@ -3584,7 +3829,10 @@ class GASBridge {
             const deletedThreads = new Set<string>(deletedThreadIds);
             const deletedMsgSet = new Set(history.deletedMessageIds);
             const updatedThreadSet = new Set(updatedThreads.map((t) => t.threadId || t.id));
-            const keptThisAccount = latestAccountEmails.filter((e) => {
+            if (isAccountRemoved(norm)) return { changed: false, paused: false };
+            // Read again: the cache may have changed while the requests were in flight.
+            const current = readSplit();
+            const keptThisAccount = current.mine.filter((e) => {
               if (e.queuedForSend || e.localPendingSync) return true;
               const tid = e.threadId || e.id;
               if (deletedThreads.has(tid) || updatedThreadSet.has(tid)) return false;
@@ -3597,9 +3845,10 @@ class GASBridge {
 
             // MERGE deltas into existing cache — NEVER drop other threads or other accounts!
             const merged = this.applySnoozeMetadata(
-              deduplicateAndGroupEmailsByThread([...updatedThreads, ...keptThisAccount, ...latestOtherEmails]),
+              deduplicateAndGroupEmailsByThread([...updatedThreads, ...keptThisAccount, ...current.others]),
             );
             this.writeStoreLocalOnly('workspace_emails_v2', merged);
+            st.historyId = history.historyId || st.historyId;
 
             if (Date.now() - st.lastCountsSyncAt > GMAIL_COUNTS_REFRESH_TTL_MS || !st.folderCounts) {
               const [counts, fetchedLabels] = await Promise.all([
@@ -3641,6 +3890,7 @@ class GASBridge {
             return { changed: true, paused: false };
           }
 
+          st.historyId = history.historyId || st.historyId;
           st.lastSyncAt = Date.now();
           this.persistGmailSyncState();
           return { changed: false, paused: false };
@@ -3649,7 +3899,6 @@ class GASBridge {
 
       // 2. First-page full metadata sync (initial load, incomplete cache recovery, forceFull, or expired historyId)
       const profile = await fetchGmailProfileRemote(token);
-      if (profile?.historyId) st.historyId = profile.historyId;
       if (profile?.emailAddress) {
         st.accountEmail = profile.emailAddress;
         const nextAccounts = upsertAccountRecord(loadStoredAccounts(), {
@@ -3702,7 +3951,7 @@ class GASBridge {
       let fetchDiag: GmailInboxFetchDiagnostics | undefined;
       const rawBaseEmails = await fetchGmailMessagesRemote(token, 25, {
         cachedByThreadId,
-        forceRefresh: Boolean(options?.forceFull || isInboxCacheIncomplete),
+        forceRefresh: Boolean(options?.forceFull || isInboxCacheIncomplete || historyOverflow),
         expectedInboxTotal: st.folderCounts?.inboxTotal,
         onDiagnostics: (diag) => {
           fetchDiag = diag;
@@ -3712,19 +3961,20 @@ class GASBridge {
         },
       });
 
-      const rawExtraEmails =
+      const extraPage =
         options?.activeFolder &&
         !['inbox', 'all', 'snoozed', 'scheduled'].includes(options.activeFolder)
           ? await fetchGmailFolderMessagesPagedRemote(token, options.activeFolder, 25, { cachedByThreadId })
               .then((res) => {
                 st.folderPageTokens.set(options.activeFolder!, res.nextPageToken);
-                return res.emails;
+                return res;
               })
               .catch((err) => {
                 if (isGoogleApiQuotaError(err)) throw err;
-                return [] as EmailItem[];
+                return null;
               })
-          : ([] as EmailItem[]);
+          : null;
+      const rawExtraEmails = extraPage?.emails || [];
 
       const baseEmails = rawBaseEmails.map((e) => this.tagEmailWithAccount(e, norm, resolvedEmail));
       const extraEmails = rawExtraEmails.map((e) => this.tagEmailWithAccount(e, norm, resolvedEmail));
@@ -3734,11 +3984,21 @@ class GASBridge {
       const suspiciouslyIncompleteFetch =
         baseEmails.length <= 1 && cachedInboxCount > baseEmails.length && remoteSaysInboxHasMore;
 
+      if (isAccountRemoved(norm)) return { changed: false, paused: false };
+      const current = readSplit();
+      const activeFolder = options?.activeFolder;
+      const goneFromActive =
+        activeFolder && extraPage && isWindowedFolder(activeFolder)
+          ? this.missingFromWindow(activeFolder, extraEmails, !extraPage.nextPageToken)
+          : null;
+      const fetchedThreads = new Set(extraEmails.map((e) => e.threadId || e.id));
+      const alive = current.mine.filter((e) => !this.wasDeletedRemotely(e, deletedRemote));
       const preservedAccountEmails = suspiciouslyIncompleteFetch
-        ? latestAccountEmails
-        : latestAccountEmails.filter((e) => {
+        ? alive
+        : alive.filter((e) => {
             if (e.queuedForSend || e.localPendingSync) return true;
             if (emailBelongsToFolder(e, 'inbox')) return false;
+            if (goneFromActive) return !fetchedThreads.has(e.threadId || e.id) && !goneFromActive(e);
             if (
               options?.activeFolder &&
               options.activeFolder !== 'inbox' &&
@@ -3755,7 +4015,7 @@ class GASBridge {
           ...extraEmails,
           ...baseEmails,
           ...preservedAccountEmails,
-          ...latestOtherEmails,
+          ...current.others,
         ]),
       );
 
@@ -3774,6 +4034,7 @@ class GASBridge {
       }
 
       const syncedAt = Date.now();
+      if (profile?.historyId && !suspiciouslyIncompleteFetch) st.historyId = profile.historyId;
       st.lastSyncAt = syncedAt;
       st.lastFullSyncAt = syncedAt;
       st.lastFolderSyncAt.set('inbox', syncedAt);
@@ -3834,11 +4095,12 @@ class GASBridge {
   }
 
   private mergeAccountLabels(accountId: string, fetchedLabels: MailLabel[]): void {
+    if (isAccountRemoved(normalizeAccountId(accountId))) return;
     const norm = normalizeAccountId(accountId);
     const existing = this.readStore<MailLabel[]>('workspace_labels_v2', []);
     const otherLabels = existing.filter((l) => l.accountId && normalizeAccountId(l.accountId) !== norm);
     const tagged = sanitizeSidebarLabels(fetchedLabels).map((l) => this.tagLabelWithAccount(l, norm));
-    this.writeStoreLocalOnly('workspace_labels_v2', sanitizeSidebarLabels([...tagged, ...otherLabels]));
+    this.writeStoreLocalOnly('workspace_labels_v2', [...tagged, ...otherLabels]);
   }
 
   async syncGmailNow(options?: {
@@ -3956,6 +4218,7 @@ class GASBridge {
 
     const realExisting = existing.filter((e) => !e.isDemo);
     const fetchedAll: EmailItem[] = [];
+    const pruned: Array<{ accountId: string; gone: (e: EmailItem) => boolean }> = [];
     for (const accId of accountIds) {
       const token = getWorkspaceAccessToken(accId);
       if (!token || this.isGmailInBackoff(accId)) continue;
@@ -3972,6 +4235,12 @@ class GASBridge {
         for (const item of pageRes.emails) {
           fetchedAll.push(this.tagEmailWithAccount(item, accId, accEmail));
         }
+        if (isWindowedFolder(folder)) {
+          pruned.push({
+            accountId: normalizeAccountId(accId),
+            gone: this.missingFromWindow(folder, pageRes.emails, !pageRes.nextPageToken),
+          });
+        }
         const now = Date.now();
         st.lastFolderSyncAt.set(folder, now);
         st.lastSyncAt = now;
@@ -3983,8 +4252,16 @@ class GASBridge {
       }
     }
 
-    if (fetchedAll.length > 0) {
-      const merged = this.applySnoozeMetadata(deduplicateAndGroupEmailsByThread([...fetchedAll, ...realExisting]));
+    if (fetchedAll.length > 0 || pruned.length > 0) {
+      const fresh = fetchedAll.filter((e) => !isAccountRemoved(this.resolveEmailAccountId(e)));
+      const fetchedKeys = new Set(fresh.map((e) => `${this.resolveEmailAccountId(e)}:${e.threadId || e.id}`));
+      const current = (await this.getEmails()).filter((e) => {
+        if (e.isDemo) return false;
+        const acc = this.resolveEmailAccountId(e);
+        if (fetchedKeys.has(`${acc}:${e.threadId || e.id}`)) return true;
+        return !pruned.some((p) => p.accountId === acc && p.gone(e));
+      });
+      const merged = this.applySnoozeMetadata(deduplicateAndGroupEmailsByThread([...fresh, ...current]));
       this.writeStoreLocalOnly('workspace_emails_v2', merged);
       this.persistGmailSyncState();
       return { emails: merged, meta: this.getGmailSyncMeta(selectedAccountId) };
@@ -4048,7 +4325,9 @@ class GASBridge {
     }
 
     if (fetchedAll.length > 0) {
-      const merged = this.applySnoozeMetadata(deduplicateAndGroupEmailsByThread([...realExisting, ...fetchedAll]));
+      const current = (await this.getEmails()).filter((e) => !e.isDemo);
+      const fresh = fetchedAll.filter((e) => !isAccountRemoved(this.resolveEmailAccountId(e)));
+      const merged = this.applySnoozeMetadata(deduplicateAndGroupEmailsByThread([...current, ...fresh]));
       this.writeStoreLocalOnly('workspace_emails_v2', merged);
       return {
         emails: merged,
@@ -4094,7 +4373,9 @@ class GASBridge {
     }
 
     if (collected.length > 0) {
-      const merged = this.applySnoozeMetadata(deduplicateAndGroupEmailsByThread([...collected, ...existing]));
+      const current = (await this.getEmails()).filter((e) => !e.isDemo);
+      const fresh = collected.filter((e) => !isAccountRemoved(this.resolveEmailAccountId(e)));
+      const merged = this.applySnoozeMetadata(deduplicateAndGroupEmailsByThread([...fresh, ...current]));
       this.writeStoreLocalOnly('workspace_emails_v2', merged);
     }
     return this.applySnoozeMetadata(deduplicateAndGroupEmailsByThread(collected));
@@ -4201,12 +4482,12 @@ class GASBridge {
       if (realOnly.length !== raw.length) {
         this.writeStoreLocalOnly('workspace_labels_v2', realOnly);
       }
-      return Promise.resolve(sanitizeSidebarLabels(realOnly));
+      return Promise.resolve(sanitizeLabelsPerAccount(realOnly));
     }
     return Promise.resolve([]);
   }
   async saveLabels(labels: MailLabel[]): Promise<boolean> {
-    this.writeStore('workspace_labels_v2', sanitizeSidebarLabels(labels));
+    this.writeStore('workspace_labels_v2', sanitizeLabelsPerAccount(labels));
     return Promise.resolve(true);
   }
   async searchAll(
@@ -4371,33 +4652,34 @@ class GASBridge {
     return Promise.resolve(filtered.slice(start, start + limit));
   }
   async createLabel(name: string, colorClass = 'text-blue-400', accountId?: string): Promise<MailLabel> {
-    const labels = await this.getLabels();
-    const resolved = this.resolveAccountTokenStrict(accountId && accountId !== 'all' ? accountId : undefined);
+    const resolved = this.resolveAccountTokenStrict(accountId);
+    const token = this.requireToken(accountId);
     let newLabel: MailLabel = {
       id: `label_${Date.now()}`,
       name: name.trim(),
       colorClass,
       accountId: resolved.accountId || undefined,
     };
-    if (resolved.token) {
+    if (token) {
       const ok = await confirmWorkspaceAction({
         title: 'Criar marcador no Gmail?',
         description: `O marcador "${name.trim()}" será criado na conta ${resolved.accountEmail || 'Google'}.`,
         confirmLabel: 'Criar marcador',
       });
-      if (ok) {
-        const remote = await createGmailLabelRemote(resolved.token, name.trim(), colorClass);
-        newLabel = { ...remote, colorClass, accountId: resolved.accountId || undefined };
-      }
+      if (!ok) throw new Error('Criação do marcador cancelada.');
+      const remote = await createGmailLabelRemote(token, name.trim(), colorClass);
+      newLabel = { ...remote, colorClass, accountId: resolved.accountId || undefined };
     }
-    this.writeStore('workspace_labels_v2', [...labels, newLabel]);
-    return Promise.resolve(newLabel);
+    this.writeStore('workspace_labels_v2', [...(await this.getLabels()), newLabel]);
+    return newLabel;
   }
-  async deleteLabel(labelId: string): Promise<boolean> {
-    const labels = await this.getLabels();
-    const target = labels.find((l) => l.id === labelId);
-    const resolved = this.resolveAccountTokenStrict(target?.accountId);
-    if (resolved.token && !labelId.startsWith('label_')) {
+  async deleteLabel(labelId: string, accountId?: string): Promise<boolean> {
+    const target = this.findLabel(await this.getLabels(), labelId, accountId);
+    const owner = target?.accountId || accountId;
+    const resolved = this.resolveAccountTokenStrict(owner);
+    const isRemote = !labelId.startsWith('label_') && !labelId.startsWith('demo_');
+    const token = isRemote ? this.requireToken(owner) : null;
+    if (token) {
       const ok = await confirmWorkspaceAction({
         title: 'Excluir marcador no Gmail?',
         description: `O marcador "${target?.name || labelId}" será excluído da conta ${resolved.accountEmail || 'Google'}.`,
@@ -4405,29 +4687,41 @@ class GASBridge {
         danger: true,
       });
       if (!ok) return false;
-      await deleteGmailLabelRemote(resolved.token, labelId);
+      await deleteGmailLabelRemote(token, labelId);
     }
     this.writeStore(
       'workspace_labels_v2',
-      labels.filter((l) => l.id !== labelId),
+      (await this.getLabels()).filter((l) => !isSameLabel(l, labelId, target?.accountId || accountId)),
     );
     return true;
   }
-  async updateLabel(labelId: string, name: string, colorClass = 'text-blue-400'): Promise<MailLabel | null> {
+
+  private findLabel(labels: MailLabel[], labelId: string, accountId?: string): MailLabel | undefined {
+    const matches = labels.filter((l) => isSameLabel(l, labelId, accountId));
+    if (matches.length <= 1) return matches[0];
+    const preferred = this.strictToken().accountId;
+    return matches.find((l) => normalizeAccountId(l.accountId || '') === preferred) || matches[0];
+  }
+  async updateLabel(
+    labelId: string,
+    name: string,
+    colorClass = 'text-blue-400',
+    accountId?: string,
+  ): Promise<MailLabel | null> {
     const cleanName = name.trim();
     if (!cleanName) return null;
-    const labels = await this.getLabels();
-    const target = labels.find((l) => l.id === labelId);
+    const target = this.findLabel(await this.getLabels(), labelId, accountId);
     if (!target) return null;
     let nextLabel: MailLabel = { ...target, name: cleanName, colorClass };
-    const resolved = this.resolveAccountTokenStrict(target.accountId);
-    if (resolved.token && !labelId.startsWith('label_') && !labelId.startsWith('demo_')) {
-      const remote = await updateGmailLabelRemote(resolved.token, labelId, cleanName, colorClass);
+    const isRemote = !labelId.startsWith('label_') && !labelId.startsWith('demo_');
+    const token = isRemote ? this.requireToken(target.accountId) : null;
+    if (token) {
+      const remote = await updateGmailLabelRemote(token, labelId, cleanName, colorClass);
       nextLabel = { ...nextLabel, ...remote, colorClass };
     }
     this.writeStore(
       'workspace_labels_v2',
-      labels.map((l) => (l.id === labelId ? nextLabel : l)),
+      (await this.getLabels()).map((l) => (isSameLabel(l, labelId, target.accountId) ? nextLabel : l)),
     );
     return nextLabel;
   }
@@ -4485,6 +4779,7 @@ class GASBridge {
     const resolved = this.resolveAccountTokenStrict(normAcc || undefined);
     const targetEmail = (sendAsEmail || resolved.accountEmail || accountId).trim();
     if (!targetEmail) return false;
+    this.requireToken(normAcc || undefined);
 
     let savedAlias: GmailSendAsAlias = {
       sendAsEmail: targetEmail,
@@ -4517,25 +4812,34 @@ class GASBridge {
     this.writeStore('workspace_mail_sendas_v1', { ...cached, [storeKey]: nextList });
     return true;
   }
+  private readByAccount<T>(key: string, accountId: string, fallback: T): T {
+    return this.readStore<Record<string, T>>(key, {})[accountId || 'local'] ?? fallback;
+  }
+
+  private writeByAccount<T>(key: string, accountId: string, value: T): void {
+    this.writeStore(key, { ...this.readStore<Record<string, T>>(key, {}), [accountId || 'local']: value });
+  }
+
   async getMailVacationSettings(accountId?: string): Promise<GmailVacationSettings> {
-    const resolved = this.resolveAccountTokenStrict(accountId && accountId !== 'all' ? accountId : undefined);
+    const resolved = this.resolveAccountTokenStrict(accountId);
     if (resolved.token) {
       try {
         const remote = await fetchGmailVacationRemote(resolved.token);
-        this.writeStoreLocalOnly('workspace_mail_vacation_v1', remote);
+        this.writeByAccount(VACATION_BY_ACCOUNT_KEY, resolved.accountId, remote);
         return remote;
       } catch {
         // fallback to cached
       }
     }
-    return this.readStore<GmailVacationSettings>('workspace_mail_vacation_v1', {
+    return this.readByAccount<GmailVacationSettings>(VACATION_BY_ACCOUNT_KEY, resolved.accountId, {
       enableAutoReply: false,
       responseSubject: '',
       responseBodyPlainText: '',
     });
   }
   async saveMailVacationSettings(settings: GmailVacationSettings, accountId?: string): Promise<boolean> {
-    const resolved = this.resolveAccountTokenStrict(accountId && accountId !== 'all' ? accountId : undefined);
+    const resolved = this.resolveAccountTokenStrict(accountId);
+    this.requireToken(accountId);
     if (resolved.token) {
       const ok = await confirmWorkspaceAction({
         title: 'Atualizar resposta automática de férias no Gmail?',
@@ -4547,21 +4851,18 @@ class GASBridge {
       if (!ok) return false;
       await updateGmailVacationRemote(resolved.token, settings);
     }
-    this.writeStore('workspace_mail_vacation_v1', settings);
+    this.writeByAccount(VACATION_BY_ACCOUNT_KEY, resolved.accountId, settings);
     return true;
   }
   async getMailAutoFilters(accountId?: string): Promise<MailAutoFilterRule[]> {
-    const cached = this.readStore<MailAutoFilterRule[]>('workspace_mail_rules_v1', []);
-    const resolved = this.resolveAccountTokenStrict(accountId && accountId !== 'all' ? accountId : undefined);
+    const resolved = this.resolveAccountTokenStrict(accountId);
+    const cached = this.readByAccount<MailAutoFilterRule[]>(RULES_BY_ACCOUNT_KEY, resolved.accountId, []);
     if (resolved.token) {
       try {
         const remote = await fetchGmailFiltersRemote(resolved.token);
-        if (remote.length > 0) {
-          const localOnly = cached.filter((r) => r.id.startsWith('rule_'));
-          const merged = [...remote, ...localOnly];
-          this.writeStoreLocalOnly('workspace_mail_rules_v1', merged);
-          return merged;
-        }
+        const merged = [...remote, ...cached.filter((r) => r.id.startsWith('rule_'))];
+        this.writeByAccount(RULES_BY_ACCOUNT_KEY, resolved.accountId, merged);
+        return merged;
       } catch {
         // fallback to cached rules
       }
@@ -4569,8 +4870,8 @@ class GASBridge {
     return cached;
   }
   async createMailAutoFilter(rule: Omit<MailAutoFilterRule, 'id'>, accountId?: string): Promise<MailAutoFilterRule | null> {
-    const existing = this.readStore<MailAutoFilterRule[]>('workspace_mail_rules_v1', []);
-    const resolved = this.resolveAccountTokenStrict(accountId && accountId !== 'all' ? accountId : undefined);
+    const resolved = this.resolveAccountTokenStrict(accountId);
+    this.requireToken(accountId);
     let created: MailAutoFilterRule = { ...rule, id: `rule_${Date.now()}` };
     if (resolved.token) {
       const ok = await confirmWorkspaceAction({
@@ -4581,12 +4882,14 @@ class GASBridge {
       if (!ok) return null;
       created = await createGmailFilterRemote(resolved.token, rule);
     }
-    this.writeStore('workspace_mail_rules_v1', [created, ...existing]);
+    const existing = this.readByAccount<MailAutoFilterRule[]>(RULES_BY_ACCOUNT_KEY, resolved.accountId, []);
+    this.writeByAccount(RULES_BY_ACCOUNT_KEY, resolved.accountId, [created, ...existing]);
     return created;
   }
   async saveAttachmentToDrive(
     attachment: { name: string; mimeType?: string; size?: string; data?: string },
     sourceEmail?: { subject?: string; sender?: string },
+    accountId?: string,
   ): Promise<{ success: boolean; item: EnrichedDriveItem }> {
     const ext = (attachment.name.split('.').pop() || '').toLowerCase();
     const mime = (attachment.mimeType || '').toLowerCase();
@@ -4602,25 +4905,8 @@ class GASBridge {
         : 'doc';
 
     const safeName = (attachment.name || 'anexo-email').trim();
-    if (fileType === 'doc' || fileType === 'sheet' || fileType === 'slide') {
-      const created = await this.createDriveDocument(fileType, safeName);
-      if (attachment.data && fileType === 'doc') {
-        try {
-          const decoded =
-            typeof atob === 'function' ? atob(attachment.data) : Buffer.from(attachment.data, 'base64').toString('utf-8');
-          this.writeStore(
-            `workspace_doc_content_${created.id}`,
-            `<p><strong>Anexo salvo do Gmail</strong>${sourceEmail?.subject ? ` — ${escapeHtml(sourceEmail.subject)}` : ''}</p><pre>${escapeHtml(decoded.slice(0, 20_000))}</pre>`,
-          );
-        } catch {
-          // binary attachment metadata saved
-        }
-      }
-      return { success: true, item: created };
-    }
-
-    const all = await this.getAllDriveItems();
     const actor = this.cloudUser?.name || 'Você';
+    const size = attachment.size || '';
     let item: EnrichedDriveItem = {
       id: `up_${Date.now()}`,
       name: safeName,
@@ -4628,11 +4914,10 @@ class GASBridge {
       owner: 'eu',
       date: 'Salvo agora',
       modifiedIso: new Date().toISOString(),
-      size: attachment.size || '128 KB',
-      sizeBytes: 131072,
+      size,
+      sizeBytes: 0,
       isStarred: false,
-      webViewLink: '#',
-      versions: [{ id: `v_${Date.now()}`, date: 'Agora mesmo', author: actor, size: attachment.size || '128 KB' }],
+      versions: [{ id: `v_${Date.now()}`, date: 'Agora mesmo', author: actor, size }],
       activityLog: [
         {
           id: `act_${Date.now()}`,
@@ -4643,30 +4928,32 @@ class GASBridge {
       ],
     };
 
-    const token = getWorkspaceAccessToken();
-    if (token && attachment.data) {
-      const ok = await confirmWorkspaceAction({
-        title: 'Salvar anexo no Google Drive?',
-        description: `O anexo "${safeName}" será enviado para o seu Google Drive.`,
-        confirmLabel: 'Salvar no Drive',
-      });
-      if (ok) {
-        const remote = await uploadDriveFileMultipartRemote(token, {
-          name: safeName,
-          mimeType: attachment.mimeType || (fileType === 'pdf' ? 'application/pdf' : 'image/png'),
-          base64Data: attachment.data,
-        });
-        item = { ...item, ...remote };
-      }
-    }
-
-    this.writeStore('workspace_drive_items_v2', [item, ...all]);
+    const resolved = this.resolveAccountTokenStrict(accountId);
+    const token = this.requireToken(accountId);
+    if (!token || !attachment.data) return { success: false, item };
+    const ok = await confirmWorkspaceAction({
+      title: 'Salvar anexo no Google Drive?',
+      description: `O anexo "${safeName}" será enviado ao Drive da conta ${resolved.accountEmail}.`,
+      confirmLabel: 'Salvar no Drive',
+    });
+    if (!ok) return { success: false, item };
+    // Gmail hands out base64url; Drive expects standard base64 of the same bytes.
+    const base64Data = attachment.data.startsWith('data:')
+      ? attachment.data
+      : attachment.data.replace(/-/g, '+').replace(/_/g, '/');
+    const remote = await uploadDriveFileMultipartRemote(token, {
+      name: safeName,
+      mimeType: attachment.mimeType || 'application/octet-stream',
+      base64Data,
+    });
+    item = { ...item, ...remote, accountId: resolved.accountId, accountEmail: resolved.accountEmail };
+    this.writeStore('workspace_drive_items_v2', [item, ...(await this.getAllDriveItems())]);
     return { success: true, item };
   }
   async deleteMailAutoFilter(filterId: string, accountId?: string): Promise<boolean> {
-    const existing = this.readStore<MailAutoFilterRule[]>('workspace_mail_rules_v1', []);
-    const resolved = this.resolveAccountTokenStrict(accountId && accountId !== 'all' ? accountId : undefined);
-    if (resolved.token && !filterId.startsWith('rule_')) {
+    const resolved = this.resolveAccountTokenStrict(accountId);
+    const token = filterId.startsWith('rule_') ? null : this.requireToken(accountId);
+    if (token) {
       const ok = await confirmWorkspaceAction({
         title: 'Remover filtro do Gmail?',
         description: `Essa regra automática será removida permanentemente da conta ${resolved.accountEmail || 'Google'}.`,
@@ -4674,10 +4961,12 @@ class GASBridge {
         danger: true,
       });
       if (!ok) return false;
-      await deleteGmailFilterRemote(resolved.token, filterId);
+      await deleteGmailFilterRemote(token, filterId);
     }
-    this.writeStore(
-      'workspace_mail_rules_v1',
+    const existing = this.readByAccount<MailAutoFilterRule[]>(RULES_BY_ACCOUNT_KEY, resolved.accountId, []);
+    this.writeByAccount(
+      RULES_BY_ACCOUNT_KEY,
+      resolved.accountId,
       existing.filter((r) => r.id !== filterId),
     );
     return true;
@@ -4685,7 +4974,7 @@ class GASBridge {
   private isRemoteGoogleId(id: string): boolean {
     const clean = String(id || '').trim();
     if (clean.length < 6) return false;
-    return !/^(fld_|doc_|sheet_|slide_|up_|drv_|f\d|em_|draft_|ev_|tk_|note_|local_|demo_|eml_)/.test(clean);
+    return !/^(t_|msg_|fld_|doc_|sheet_|slide_|up_|drv_|f\d|em_|draft_|ev_|tk_|note_|local_|demo_|eml_)/.test(clean);
   }
   isRemoteDriveFile(id: string): boolean {
     return Boolean(getWorkspaceAccessToken()) && this.isRemoteGoogleId(id);
@@ -4703,6 +4992,14 @@ class GASBridge {
         (e.threadId ? idSet.has(String(e.threadId)) : false),
     );
     const mutation = mapBatchEmailActionToGmailMutation(action, payload);
+
+    // Every owning account needs its own token before anything changes, locally or remotely.
+    if (mutation.kind !== 'noop') {
+      for (const item of matchedItems) {
+        if (item.isDemo || !this.isRemoteGoogleId(String(item.threadId || item.id))) continue;
+        this.requireToken(this.resolveEmailAccountId(item) || undefined);
+      }
+    }
 
     // Group remote mutations STRICTLY by owning account so actions NEVER cross accounts!
     if (mutation.kind !== 'noop') {
@@ -4837,7 +5134,7 @@ class GASBridge {
               );
             } else if (mutation.kind === 'untrash') {
               await untrashGmailThreadRemote(group.token, threadId).catch(() =>
-                untrashGmailMessageRemote(group.token, threadId).catch(() => undefined),
+                untrashGmailMessageRemote(group.token, threadId),
               );
               await modifyGmailThreadLabelsRemote(group.token, threadId, {
                 addLabelIds: mutation.addLabelIds,
@@ -4893,12 +5190,21 @@ class GASBridge {
           : undefined
         : undefined;
 
-    const updated = applyBatchEmailAction(
-      all,
+    let updated = applyBatchEmailAction(
+      await this.getEmails(),
       ids.map(String),
       action as Parameters<typeof applyBatchEmailAction>[2],
       structuredPayload,
     );
+    if (action === 'trash' || action === 'delete_forever') {
+      this.cancelPendingSends(matchedItems);
+      const cancelled = new Set(matchedItems.map((e) => String(e.id)));
+      updated = updated.map((e) =>
+        cancelled.has(String(e.id))
+          ? { ...e, scheduledFor: undefined, queuedForSend: false, localPendingSync: false }
+          : e,
+      );
+    }
     if (updated.length === 0) {
       this.writeStoreLocalOnly(GMAIL_DEMO_DISMISSED_KEY, true);
     }
@@ -4913,6 +5219,7 @@ class GASBridge {
     const emailAcc = this.resolveEmailAccountId(target);
     const resolved = this.resolveAccountTokenStrict(emailAcc || undefined);
     const threadId = target?.threadId || String(id);
+    if (!target?.isDemo && this.isRemoteGoogleId(threadId)) this.requireToken(emailAcc || undefined);
 
     if (resolved.token && !target?.isDemo && this.isRemoteGoogleId(threadId)) {
       const ok = await confirmWorkspaceAction({
@@ -4931,7 +5238,7 @@ class GASBridge {
     snoozeMap[threadId] = schedule;
     this.writeSnoozeMap(snoozeMap);
 
-    const updated = all.map((e) => {
+    const updated = (await this.getEmails()).map((e) => {
       if (String(e.id) !== String(id) && String(e.threadId) !== String(id)) return e;
       return {
         ...e,
@@ -4950,6 +5257,7 @@ class GASBridge {
     const threadId = target?.threadId || String(id);
     const emailAcc = this.resolveEmailAccountId(target);
     const resolved = this.resolveAccountTokenStrict(emailAcc || undefined);
+    if (!target?.isDemo && this.isRemoteGoogleId(threadId)) this.requireToken(emailAcc || undefined);
 
     if (resolved.token && !target?.isDemo && this.isRemoteGoogleId(threadId)) {
       await modifyGmailThreadLabelsRemote(resolved.token, threadId, { addLabelIds: ['INBOX'] }).catch(() =>
@@ -4963,7 +5271,7 @@ class GASBridge {
     if (target?.id) delete snoozeMap[target.id];
     this.writeSnoozeMap(snoozeMap);
 
-    const updated = all.map((e) => {
+    const updated = (await this.getEmails()).map((e) => {
       if (String(e.id) !== String(id) && String(e.threadId) !== String(id)) return e;
       const nextRaw = Array.from(new Set([...(e.rawLabelIds || []), 'INBOX']));
       return {
@@ -4982,6 +5290,7 @@ class GASBridge {
     const resolved = this.resolveAccountTokenStrict(emailAcc || undefined);
     const remoteDraftId = email.draftId && this.isRemoteGoogleId(email.draftId) ? email.draftId : '';
     const threadId = email.threadId || email.id;
+    if (!email.isDemo && (remoteDraftId || this.isRemoteGoogleId(threadId))) this.requireToken(emailAcc || undefined);
 
     if (resolved.token && !email.isDemo && (remoteDraftId || this.isRemoteGoogleId(threadId))) {
       const ok = await confirmWorkspaceAction({
@@ -4993,10 +5302,10 @@ class GASBridge {
       if (!ok) return false;
       if (remoteDraftId) {
         await deleteGmailDraftRemote(resolved.token, remoteDraftId).catch(() =>
-          trashGmailThreadRemote(resolved.token!, threadId).catch(() => undefined),
+          trashGmailThreadRemote(resolved.token!, threadId),
         );
       } else {
-        await trashGmailThreadRemote(resolved.token, threadId).catch(() => undefined);
+        await trashGmailThreadRemote(resolved.token, threadId);
       }
       void this.refreshGmailCountsBackground(resolved.accountId, resolved.token);
     }
@@ -5204,7 +5513,10 @@ class GASBridge {
           messages: [newThreadMsg],
         };
 
-    const merged = deduplicateAndGroupEmailsByThread([sentItem, ...cleaned]);
+    const current = (await this.getEmails()).filter(
+      (e) => !meta?.draftId || (String(e.id) !== String(meta.draftId) && e.draftId !== meta.draftId),
+    );
+    const merged = deduplicateAndGroupEmailsByThread([sentItem, ...current]);
     this.writeStore('workspace_emails_v2', merged);
     this.scheduleNeonMailMirror(targetAccountId !== 'local' ? targetAccountId : undefined);
     return Promise.resolve({ success: true, email: sentItem, queued: queuedForSend });
@@ -5217,34 +5529,28 @@ class GASBridge {
     attachments: EmailAttachment[] = [],
     meta?: { cc?: string; bcc?: string; draftId?: string; accountId?: string },
   ): Promise<{ success: boolean; email: EmailItem }> {
+    if (attachments.length > 0) throw new Error('O envio agendado ainda não aceita anexos.');
+    const sendAtMs = computeScheduledTime(time);
+    if (!Number.isFinite(sendAtMs)) throw new Error('Escolha uma data e hora válidas.');
+    const resolved = this.resolveAccountTokenStrict(meta?.accountId);
+    if (!resolved.accountId) throw new Error('Conecte uma conta Google para agendar envios.');
+    if (!resolved.token) throw this.reconnectError(resolved.accountEmail);
+
     const all = await this.getEmails();
     const cleaned = meta?.draftId ? all.filter((e) => String(e.id) !== String(meta.draftId)) : all;
-    const scheduleLabelMap: Record<string, string> = {
-      tomorrow: 'Amanhã, 08:00',
-      afternoon: 'Amanhã, 13:00',
-      monday: 'Segunda-feira, 08:00',
-    };
     const nowMs = Date.now();
-    let scheduledFor = scheduleLabelMap[time] || time;
-    if (!scheduleLabelMap[time] && /\d{4}-\d{2}-\d{2}/.test(time)) {
-      const parsed = Date.parse(time);
-      if (Number.isFinite(parsed) && parsed > 0) {
-        scheduledFor = formatEmailFullDateTime(parsed);
-      }
-    }
+    const scheduledFor = formatEmailFullDateTime(sendAtMs);
     const plainPreview = cleanEmailSnippet('', body, '');
-    const resolved = this.resolveAccountTokenStrict(
-      meta?.accountId && meta.accountId !== 'all' ? meta.accountId : undefined,
-    );
     const accountRecord = loadStoredAccounts().find((a) => a.id === resolved.accountId);
     const senderName = accountRecord?.name || this.cloudUser?.name || 'Você';
-    const senderEmail = resolved.accountEmail || this.cloudUser?.email || '';
+    const senderEmail = resolved.accountEmail;
+    const suffix = `${nowMs}_${Math.random().toString(36).slice(2, 6)}`;
     const scheduledItem: EmailItem = {
-      id: `em_sched_${nowMs}`,
-      threadId: `t_sched_${nowMs}`,
-      accountId: resolved.accountId || 'local',
+      id: `em_sched_${suffix}`,
+      threadId: `t_sched_${suffix}`,
+      accountId: resolved.accountId,
       accountEmail: senderEmail || undefined,
-      messageIds: [`em_sched_${nowMs}`],
+      messageIds: [`em_sched_${suffix}`],
       messageCount: 1,
       sender: senderName,
       senderInit: senderName[0]?.toUpperCase() || 'V',
@@ -5279,7 +5585,187 @@ class GASBridge {
       ],
     };
     this.writeStore('workspace_emails_v2', deduplicateAndGroupEmailsByThread([scheduledItem, ...cleaned]));
-    return Promise.resolve({ success: true, email: scheduledItem });
+    this.writeStoreLocalOnly<ScheduledSendEntry[]>(SCHEDULED_QUEUE_KEY, [
+      ...this.readFresh<ScheduledSendEntry[]>(SCHEDULED_QUEUE_KEY, []),
+      {
+        id: `sched_${nowMs}_${Math.random().toString(36).slice(2, 6)}`,
+        emailId: String(scheduledItem.id),
+        accountId: resolved.accountId,
+        sendAtMs,
+        to,
+        cc: meta?.cc?.trim() || undefined,
+        bcc: meta?.bcc?.trim() || undefined,
+        subject: scheduledItem.subject,
+        body,
+        draftId: meta?.draftId,
+        status: 'pending',
+      },
+    ]);
+    return { success: true, email: scheduledItem };
+  }
+
+  /** Scheduled and offline sends still waiting on this device; sign-out discards them. */
+  countPendingSends(): number {
+    const scheduled = this.readFresh<ScheduledSendEntry[]>(SCHEDULED_QUEUE_KEY, []).filter((q) => q.status !== 'failed');
+    return scheduled.length + this.readFresh<PendingOutboxEntry[]>(GMAIL_OUTBOX_KEY, []).length;
+  }
+
+  private scheduledEmailFromEntry(entry: ScheduledSendEntry, scheduledFor: string): EmailItem {
+    const accountEmail = this.resolveAccountEmail(entry.accountId);
+    const createdMs = Date.now();
+    return {
+      id: entry.emailId,
+      threadId: entry.emailId,
+      accountId: entry.accountId,
+      accountEmail: accountEmail || undefined,
+      messageIds: [entry.emailId],
+      messageCount: 1,
+      sender: accountEmail || 'Você',
+      senderInit: (accountEmail || 'V')[0].toUpperCase(),
+      senderEmail: accountEmail,
+      to: entry.to,
+      cc: entry.cc,
+      bcc: entry.bcc,
+      subject: entry.subject,
+      preview: cleanEmailSnippet('', entry.body, ''),
+      body: entry.body,
+      time: formatEmailDateTime(createdMs),
+      timestampMs: createdMs,
+      scheduledFor,
+      folder: 'scheduled',
+      category: 'primary',
+      read: true,
+    };
+  }
+
+  /** Moving a pending e-mail to the trash cancels its send. */
+  private cancelPendingSends(items: EmailItem[]): void {
+    const emailIds = new Set(items.map((e) => String(e.id)));
+    const queueIds = new Set(items.map((e) => e.clientQueueId).filter(Boolean));
+    const scheduled = this.readFresh<ScheduledSendEntry[]>(SCHEDULED_QUEUE_KEY, []);
+    const keptScheduled = scheduled.filter((q) => !emailIds.has(q.emailId));
+    if (keptScheduled.length !== scheduled.length) this.writeStoreLocalOnly(SCHEDULED_QUEUE_KEY, keptScheduled);
+    const outbox = this.readFresh<PendingOutboxEntry[]>(GMAIL_OUTBOX_KEY, []);
+    const keptOutbox = outbox.filter((o) => !queueIds.has(o.clientQueueId) && !emailIds.has(String(o.localEmailId)));
+    if (keptOutbox.length !== outbox.length) this.writePendingOutbox(keptOutbox);
+  }
+
+  /** Sends due scheduled e-mails, each at most once. Resolves to the number actually sent. */
+  async flushScheduledEmails(): Promise<number> {
+    return this.withTabLock('gos-mail-scheduled', 0, () => this.sendDueScheduledEmails());
+  }
+
+  private async sendDueScheduledEmails(): Promise<number> {
+    const readQueue = () => this.readFresh<ScheduledSendEntry[]>(SCHEDULED_QUEUE_KEY, []);
+    const update = (id: string, patch: Partial<ScheduledSendEntry> | null) =>
+      this.writeStoreLocalOnly(
+        SCHEDULED_QUEUE_KEY,
+        readQueue().flatMap((q) => (q.id !== id ? [q] : patch ? [{ ...q, ...patch }] : [])),
+      );
+    const readEmails = () => this.readStore<EmailItem[]>('workspace_emails_v2', []);
+    const patchEmail = (emailId: string, patch: Partial<EmailItem>) => {
+      const stored = readEmails();
+      const target = stored.find((e) => String(e.id) === emailId);
+      if (!target || Object.entries(patch).every(([k, v]) => target[k as keyof EmailItem] === v)) return;
+      this.writeStore(
+        'workspace_emails_v2',
+        stored.map((e) => (e === target ? { ...e, ...patch } : e)),
+      );
+    };
+
+    // Items scheduled before the send queue existed were never going to leave: say so.
+    const queuedIds = new Set(readQueue().map((q) => q.emailId));
+    for (const email of readEmails()) {
+      if (email.folder === 'scheduled' && String(email.id).startsWith('em_sched_') && !queuedIds.has(String(email.id))) {
+        patchEmail(String(email.id), { scheduledFor: NOT_SENT });
+      }
+    }
+
+    let sent = 0;
+    for (const { id } of readQueue()) {
+      const entry = readQueue().find((q) => q.id === id);
+      if (!entry || entry.status === 'failed') continue;
+      const email = readEmails().find((e) => String(e.id) === entry.emailId);
+      if (!email) {
+        // The local copy is gone without a cancel: bring it back flagged, never drop it silently.
+        this.writeStore('workspace_emails_v2', [this.scheduledEmailFromEntry(entry, NOT_SENT), ...readEmails()]);
+        update(id, { status: 'failed' });
+        continue;
+      }
+      if (email.folder !== 'scheduled') {
+        // Moved to drafts, trash or spam is the user cancelling; anywhere else gets flagged.
+        if (!['drafts', 'trash', 'spam'].includes(email.folder)) patchEmail(entry.emailId, { scheduledFor: NOT_SENT });
+        update(id, null);
+        continue;
+      }
+      if (entry.status === 'sending') {
+        if (Date.now() - (entry.claimedAt || 0) >= CLAIM_STALE_MS) {
+          update(id, { status: 'failed' });
+          patchEmail(entry.emailId, { scheduledFor: UNCONFIRMED_SEND });
+        }
+        continue;
+      }
+      if (entry.sendAtMs > Date.now()) continue;
+      const token = getWorkspaceAccessToken(entry.accountId);
+      if (!token) {
+        patchEmail(entry.emailId, {
+          scheduledFor: `Aguardando reconectar ${this.resolveAccountEmail(entry.accountId)}`,
+        });
+        continue;
+      }
+      if (this.isGmailInBackoff(entry.accountId)) continue;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) continue;
+
+      update(id, { status: 'sending', claimedAt: Date.now() });
+      // Never send unless the claim really reached storage.
+      let persisted = false;
+      try {
+        const raw = JSON.parse(localStorage.getItem(SCHEDULED_QUEUE_KEY) || '[]') as ScheduledSendEntry[];
+        persisted = raw.some((q) => q.id === id && q.status === 'sending');
+      } catch {
+        persisted = false;
+      }
+      if (!persisted) continue;
+
+      try {
+        const remote = await sendGmailMessageRemote(token, {
+          to: entry.to,
+          subject: entry.subject,
+          body: entry.body,
+          cc: entry.cc,
+          bcc: entry.bcc,
+          attachments: [],
+        });
+        update(id, null);
+        patchEmail(entry.emailId, {
+          id: remote.id || entry.emailId,
+          threadId: remote.threadId || email.threadId,
+          messageIds: [remote.id || entry.emailId],
+          folder: 'sent',
+          scheduledFor: undefined,
+          rawLabelIds: ['SENT'],
+          timestampMs: Date.now(),
+          time: formatEmailDateTime(Date.now()),
+          dateIso: new Date().toISOString(),
+        });
+        sent += 1;
+        if (entry.draftId && this.isRemoteGoogleId(entry.draftId)) {
+          await deleteGmailDraftRemote(token, entry.draftId).catch(() => undefined);
+        }
+      } catch (err) {
+        if (isGoogleApiQuotaError(err)) {
+          this.recordGmailQuotaBackoff(entry.accountId, err);
+          update(id, { status: 'pending', claimedAt: undefined });
+        } else {
+          update(id, { status: 'failed' });
+          patchEmail(entry.emailId, {
+            scheduledFor: isUnconfirmedSend(err) ? UNCONFIRMED_SEND : 'Falha no envio. Reagende.',
+          });
+        }
+      }
+    }
+    if (sent > 0) this.scheduleNeonMailMirror();
+    return sent;
   }
   async saveDraft(
     to: string,
@@ -5385,7 +5871,10 @@ class GASBridge {
       hasAttachment: attachments.length > 0,
       rawLabelIds: ['DRAFT'],
     };
-    this.writeStore('workspace_emails_v2', deduplicateAndGroupEmailsByThread([draftItem, ...cleaned]));
+    const current = (await this.getEmails()).filter(
+      (e) => !meta?.draftId || (String(e.id) !== String(meta.draftId) && e.draftId !== meta.draftId),
+    );
+    this.writeStore('workspace_emails_v2', deduplicateAndGroupEmailsByThread([draftItem, ...current]));
     this.scheduleNeonMailMirror(targetAccountId !== 'local' ? targetAccountId : undefined);
     return Promise.resolve({ success: true, email: draftItem, syncedRemote });
   }
@@ -5550,14 +6039,12 @@ class GASBridge {
       if (!byEmail.has(key)) byEmail.set(key, item);
     };
 
-    const token = getWorkspaceAccessToken();
-    if (token) {
-      try {
-        const remoteContacts = await fetchGoogleContactsRemote(token, query);
-        for (const c of remoteContacts) addContact(c);
-      } catch {
-        // Fallback smoothly to emails/calendar contacts
-      }
+    // A failing account falls back to the contacts seen in e-mails and events.
+    const remote = await Promise.allSettled(
+      getAllConnectedGoogleTokens().map((entry) => fetchGoogleContactsRemote(entry.token, query)),
+    );
+    for (const res of remote) {
+      if (res.status === 'fulfilled') res.value.forEach(addContact);
     }
 
     for (const em of emails) {
@@ -5609,8 +6096,8 @@ class GASBridge {
     syncedRemote: boolean;
   }> {
     const connectedTokens = getAllConnectedGoogleTokens();
-    const fallbackToken = connectedTokens[0]?.token || getWorkspaceAccessToken();
-    if (!fallbackToken) {
+    const fallback = this.strictToken();
+    if (connectedTokens.length === 0 && !fallback.token) {
       const [items, quota] = await Promise.all([
         this.getAllDriveItems(),
         this.getDriveStorageQuota(),
@@ -5621,12 +6108,13 @@ class GASBridge {
     const entries =
       connectedTokens.length > 0
         ? connectedTokens
-        : [{ accountId: normalizeAccountId(this.cloudUser?.email || 'primary'), email: this.cloudUser?.email || '', token: fallbackToken }];
+        : [{ accountId: fallback.accountId, email: fallback.accountEmail, token: fallback.token! }];
 
     const connectedAccountsMeta = this.getConnectedAccounts({ capability: 'drive' });
-    const [offlineIds, perAccount] = await Promise.all([
-      listOfflineFileIds().then((ids) => new Set(ids)).catch(() => new Set<string>()),
-      Promise.allSettled(
+    const offlineIds = await listOfflineFileIds()
+      .then((ids) => new Set(ids))
+      .catch(() => new Set<string>());
+    const perAccount = await Promise.allSettled(
         entries.map(async (entry) => {
           const accColor =
             connectedAccountsMeta.find((a) => normalizeAccountId(a.id) === entry.accountId)?.color ||
@@ -5654,71 +6142,73 @@ class GASBridge {
                   }))
                 : null,
             quota: quotaRes.status === 'fulfilled' ? quotaRes.value : null,
-            sharedDrives: sharedDrivesRes.status === 'fulfilled' ? sharedDrivesRes.value : [],
+            sharedDrives: sharedDrivesRes.status === 'fulfilled' ? sharedDrivesRes.value : null,
           };
         }),
-      ),
-    ]);
+    );
 
     const mergedItems: EnrichedDriveItem[] = [];
-    const mergedSharedDrives: SharedDriveItem[] = [];
-    const quotaByAccount: Record<string, DriveStorageQuota & { accountId: string; email: string; color?: string }> = {};
-    let anyFilesSynced = false;
-    let totalUsageBytes = 0;
-    let totalLimitBytes = 0;
-    let totalUsageInDrive = 0;
-    let totalUsageInTrash = 0;
-    let quotaCount = 0;
+    const freshSharedDrives: SharedDriveItem[] = [];
+    const freshQuota: ReturnType<GASBridge['getDriveStorageQuotaByAccount']> = {};
+    const syncedFiles = new Set<string>();
+    const syncedSharedDrives = new Set<string>();
 
     for (const settled of perAccount) {
-      if (settled.status !== 'fulfilled') continue;
-      if (settled.value.files) {
-        anyFilesSynced = true;
-        mergedItems.push(...settled.value.files);
+      if (settled.status !== 'fulfilled' || isAccountRemoved(settled.value.accountId)) continue;
+      const { accountId, email, color, files, sharedDrives, quota } = settled.value;
+      if (files) {
+        syncedFiles.add(accountId);
+        mergedItems.push(...files);
       }
-      if (settled.value.sharedDrives?.length) {
-        mergedSharedDrives.push(...settled.value.sharedDrives);
+      if (sharedDrives) {
+        syncedSharedDrives.add(accountId);
+        freshSharedDrives.push(...sharedDrives);
       }
-      if (settled.value.quota) {
-        quotaCount += 1;
-        totalUsageBytes += settled.value.quota.usageBytes || 0;
-        totalLimitBytes += settled.value.quota.limitBytes || 0;
-        totalUsageInDrive += settled.value.quota.usageInDriveBytes || 0;
-        totalUsageInTrash += settled.value.quota.usageInDriveTrashBytes || 0;
-        quotaByAccount[settled.value.accountId] = {
-          ...settled.value.quota,
-          accountId: settled.value.accountId,
-          email: settled.value.email || settled.value.accountId,
-          color: settled.value.color,
-        };
-      }
+      if (quota) freshQuota[accountId] = { ...quota, accountId, email: email || accountId, color };
     }
 
-    let items: EnrichedDriveItem[];
-    if (anyFilesSynced) {
-      items = deduplicateDriveItems(mergedItems);
+    // Accounts that failed or have no token keep what was cached for them.
+    const keepCached = (entry: { accountId?: string; accountEmail?: string }, synced: Set<string>): boolean => {
+      const acc = normalizeAccountId(entry.accountId || entry.accountEmail || '');
+      if (!acc) return synced.size < entries.length;
+      return !synced.has(acc) && !isAccountRemoved(acc);
+    };
+
+    const current = await this.getAllDriveItems();
+    let items = current;
+    if (syncedFiles.size > 0) {
+      const kept = current.filter((i) => !this.isRemoteGoogleId(i.id) || keepCached(i, syncedFiles));
+      items = deduplicateDriveItems([...mergedItems, ...kept]);
       this.writeStoreLocalOnly('workspace_drive_items_v2', items);
-      this.writeStoreLocalOnly('workspace_shared_drives_v1', mergedSharedDrives);
       this.writeStoreLocalOnly('workspace_drive_last_sync_v1', Date.now());
-    } else {
-      items = await this.getAllDriveItems();
+    }
+    if (syncedSharedDrives.size > 0) {
+      this.writeStoreLocalOnly('workspace_shared_drives_v1', [
+        ...freshSharedDrives,
+        ...this.getSharedDrives().filter((sd) => keepCached(sd, syncedSharedDrives)),
+      ]);
     }
 
-    let quota: DriveStorageQuota | null;
-    if (quotaCount > 0) {
+    let quota = this.readStore<DriveStorageQuota | null>('workspace_storage_quota_v1', null);
+    if (Object.keys(freshQuota).length > 0) {
+      const byAccount = {
+        ...Object.fromEntries(
+          Object.entries(this.getDriveStorageQuotaByAccount()).filter(([acc]) => !isAccountRemoved(acc)),
+        ),
+        ...freshQuota,
+      };
+      const all = Object.values(byAccount);
       quota = {
-        usageBytes: totalUsageBytes,
-        limitBytes: totalLimitBytes,
-        usageInDriveBytes: totalUsageInDrive,
-        usageInDriveTrashBytes: totalUsageInTrash,
+        usageBytes: all.reduce((n, q) => n + (q.usageBytes || 0), 0),
+        limitBytes: all.reduce((n, q) => n + (q.limitBytes || 0), 0),
+        usageInDriveBytes: all.reduce((n, q) => n + (q.usageInDriveBytes || 0), 0),
+        usageInDriveTrashBytes: all.reduce((n, q) => n + (q.usageInDriveTrashBytes || 0), 0),
       };
       this.writeStoreLocalOnly('workspace_storage_quota_v1', quota);
-      this.writeStoreLocalOnly('workspace_storage_quota_by_account_v1', quotaByAccount);
-    } else {
-      quota = this.readStore<DriveStorageQuota | null>('workspace_storage_quota_v1', null);
+      this.writeStoreLocalOnly('workspace_storage_quota_by_account_v1', byAccount);
     }
 
-    return { items, quota, syncedRemote: anyFilesSynced };
+    return { items, quota, syncedRemote: syncedFiles.size > 0 };
   }
 
   getSharedDrives(): SharedDriveItem[] {
@@ -5772,7 +6262,8 @@ class GASBridge {
     pickedItems: EnrichedDriveItem[];
     allItems: EnrichedDriveItem[];
   }> {
-    const token = getWorkspaceAccessToken(options?.accountId);
+    const resolved = this.strictToken(options?.accountId);
+    const token = resolved.token;
     if (!token) {
       const current = await this.getAllDriveItems();
       return { requiresAuth: true, cancelled: false, pickedItems: [], allItems: current };
@@ -5789,7 +6280,8 @@ class GASBridge {
     const ownerLabel = this.cloudUser?.email ? 'eu' : 'eu';
     const pickedItems = docs
       .map((doc) => mapPickedDocToDriveItem(doc, { ownerLabel }))
-      .filter((item): item is EnrichedDriveItem => Boolean(item));
+      .filter((item): item is EnrichedDriveItem => Boolean(item))
+      .map((item) => ({ ...item, accountId: resolved.accountId, accountEmail: resolved.accountEmail }));
     const allItems = await this.importPickedDriveFiles(pickedItems);
     return { requiresAuth: false, cancelled: false, pickedItems, allItems };
   }
@@ -5825,10 +6317,11 @@ class GASBridge {
     parentId: string | null,
     color = '#1A73E8',
     accountId?: string,
-  ): Promise<EnrichedDriveItem> {
+  ): Promise<EnrichedDriveItem | null> {
     const all = await this.getAllDriveItems();
     const parentItem = parentId ? all.find((i) => i.id === parentId) : null;
     const resolved = this.resolveDriveTokenForItem(parentItem, accountId);
+    this.requireToken(accountId || parentItem?.accountId || parentItem?.accountEmail);
     const actor = this.cloudUser?.name || 'Você';
     let newFolder: EnrichedDriveItem = {
       id: `fld_${Date.now()}`,
@@ -5850,9 +6343,7 @@ class GASBridge {
         description: `A pasta "${name.trim()}" será criada diretamente no Google Drive (${resolved.accountEmail || 'sua conta'}).`,
         confirmLabel: 'Criar pasta',
       });
-      if (!ok) {
-        return newFolder;
-      }
+      if (!ok) return null;
       const remote = await createDriveFileRemote(resolved.token, { name: name.trim(), type: 'folder', parentId });
       newFolder = {
         ...newFolder,
@@ -5862,7 +6353,7 @@ class GASBridge {
         accountEmail: resolved.accountEmail || undefined,
       };
     }
-    this.writeStore('workspace_drive_items_v2', [newFolder, ...all]);
+    this.writeStore('workspace_drive_items_v2', [newFolder, ...(await this.getAllDriveItems())]);
     return Promise.resolve(newFolder);
   }
   async createDriveDocument(
@@ -5870,10 +6361,11 @@ class GASBridge {
     name: string,
     parentId: string | null = null,
     accountId?: string,
-  ): Promise<EnrichedDriveItem> {
+  ): Promise<EnrichedDriveItem | null> {
     const all = await this.getAllDriveItems();
     const parentItem = parentId ? all.find((i) => i.id === parentId) : null;
     const resolved = this.resolveDriveTokenForItem(parentItem, accountId);
+    this.requireToken(accountId || parentItem?.accountId || parentItem?.accountEmail);
     const actor = this.cloudUser?.name || 'Você';
     let newDoc: EnrichedDriveItem = {
       id: `${docType}_${Date.now()}`,
@@ -5898,9 +6390,7 @@ class GASBridge {
         description: `O arquivo "${name.trim()}" será criado no Google Drive (${resolved.accountEmail || 'sua conta'}).`,
         confirmLabel: 'Criar no Drive',
       });
-      if (!ok) {
-        return newDoc;
-      }
+      if (!ok) return null;
       const remote = await createDriveFileRemote(resolved.token, { name: name.trim(), type: docType, parentId });
       newDoc = {
         ...newDoc,
@@ -5909,13 +6399,14 @@ class GASBridge {
         accountEmail: resolved.accountEmail || undefined,
       };
     }
-    this.writeStore('workspace_drive_items_v2', [newDoc, ...all]);
+    this.writeStore('workspace_drive_items_v2', [newDoc, ...(await this.getAllDriveItems())]);
     return Promise.resolve(newDoc);
   }
   async renameDriveItem(id: string, name: string): Promise<boolean> {
     const all = await this.getAllDriveItems();
     const target = all.find((i) => i.id === id);
     const { token, accountEmail } = this.resolveDriveTokenForItem(target);
+    this.requireItemToken(target, id);
     if (token && this.isRemoteGoogleId(id)) {
       const ok = await confirmWorkspaceAction({
         title: 'Renomear arquivo no Google Drive?',
@@ -5923,7 +6414,13 @@ class GASBridge {
         confirmLabel: 'Renomear',
       });
       if (!ok) return false;
+      const known = this.remoteVersions.get(id);
+      const unchanged =
+        Boolean(known) &&
+        (await fetchDriveModifiedTimeRemote(token, id).catch(() => null))?.modifiedTime === known;
       await renameDriveFileRemote(token, id, name.trim());
+      // Renaming bumps modifiedTime; keep the open copy considered current unless it already was not.
+      if (unchanged) await this.rememberRemoteVersion(token, id, true);
     }
     const actor = this.cloudUser?.name || 'Você';
     const next = all.map((item) =>
@@ -5947,6 +6444,7 @@ class GASBridge {
     const all = await this.getAllDriveItems();
     const target = all.find((i) => i.id === id);
     const { token, accountEmail } = this.resolveDriveTokenForItem(target);
+    this.requireItemToken(target, id);
     if (token && this.isRemoteGoogleId(id)) {
       const ok = await confirmWorkspaceAction({
         title: 'Mover para a lixeira do Google Drive?',
@@ -5965,6 +6463,7 @@ class GASBridge {
     const all = await this.getAllDriveItems();
     const target = all.find((i) => i.id === id);
     const { token } = this.resolveDriveTokenForItem(target);
+    this.requireItemToken(target, id);
     if (token && this.isRemoteGoogleId(id)) {
       await trashDriveFileRemote(token, id, false);
     }
@@ -5976,6 +6475,7 @@ class GASBridge {
     const all = await this.getAllDriveItems();
     const target = all.find((i) => i.id === id);
     const { token, accountEmail } = this.resolveDriveTokenForItem(target);
+    this.requireItemToken(target, id);
     if (token && this.isRemoteGoogleId(id)) {
       const ok = await confirmWorkspaceAction({
         title: 'Excluir permanentemente do Google Drive?',
@@ -5995,9 +6495,16 @@ class GASBridge {
   }
   async emptyTrash(): Promise<boolean> {
     const all = await this.getAllDriveItems();
-    const connectedTokens = getAllConnectedGoogleTokens();
     const trashedRemote = all.filter((i) => i.trashed && this.isRemoteGoogleId(i.id));
-    if (connectedTokens.length > 0 && trashedRemote.length > 0) {
+    const ownerOf = (i: EnrichedDriveItem) => this.strictToken(i.accountId || i.accountEmail).accountId;
+    const tokens = new Map<string, string>();
+    for (const item of trashedRemote) {
+      const token = this.requireToken(item.accountId || item.accountEmail);
+      if (token) tokens.set(ownerOf(item), token);
+    }
+    const emptied = new Set<string>();
+    const failed: string[] = [];
+    if (tokens.size > 0) {
       const ok = await confirmWorkspaceAction({
         title: 'Esvaziar toda a lixeira do Google Drive?',
         description: `${
@@ -6009,26 +6516,30 @@ class GASBridge {
         danger: true,
       });
       if (!ok) return false;
-      const targetAccountIds = new Set(
-        trashedRemote.map((i) => normalizeAccountId(i.accountId || i.accountEmail || '')).filter(Boolean),
+      await Promise.all(
+        Array.from(tokens, ([accountId, token]) =>
+          emptyDriveTrashRemote(token).then(
+            () => void emptied.add(accountId),
+            () => void failed.push(this.resolveAccountEmail(accountId)),
+          ),
+        ),
       );
-      const tokensToEmpty =
-        targetAccountIds.size > 0
-          ? connectedTokens.filter((entry) => targetAccountIds.has(entry.accountId))
-          : connectedTokens;
-      await Promise.allSettled(tokensToEmpty.map((entry) => emptyDriveTrashRemote(entry.token)));
     }
-    const next = all.filter((item) => !item.trashed);
+    const next = (await this.getAllDriveItems()).filter(
+      (item) => !item.trashed || (this.isRemoteGoogleId(item.id) && tokens.size > 0 && !emptied.has(ownerOf(item))),
+    );
     this.writeStore('workspace_drive_items_v2', next);
-    if (connectedTokens.length === 0 && next.length === 0) {
+    if (failed.length > 0) throw new Error(`Não foi possível esvaziar a lixeira de ${failed.join(', ')}.`);
+    if (tokens.size === 0 && next.length === 0) {
       this.writeStoreLocalOnly('workspace_drive_demo_dismissed_v1', true);
     }
-    return Promise.resolve(true);
+    return true;
   }
   async setStarredDriveItem(id: string, starred: boolean): Promise<boolean> {
     const all = await this.getAllDriveItems();
     const target = all.find((item) => item.id === id);
     const { token, accountEmail } = this.resolveDriveTokenForItem(target);
+    this.requireItemToken(target, id);
     if (token && this.isRemoteGoogleId(id)) {
       const ok = await confirmWorkspaceAction({
         title: starred ? 'Marcar arquivo com estrela no Google Drive?' : 'Remover estrela no Google Drive?',
@@ -6072,6 +6583,7 @@ class GASBridge {
     if (!target) return Promise.resolve(null);
     const copyName = `Cópia de ${target.name}`;
     const { token, accountId, accountEmail } = this.resolveDriveTokenForItem(target);
+    this.requireItemToken(target, id);
     let copy: EnrichedDriveItem = {
       ...target,
       id: `drv_copy_${Date.now()}`,
@@ -6081,7 +6593,10 @@ class GASBridge {
       accountId: target.accountId || accountId || undefined,
       accountEmail: target.accountEmail || accountEmail || undefined,
     };
-    if (token && this.isRemoteGoogleId(id) && target.type !== 'folder') {
+    if (token && this.isRemoteGoogleId(id) && target.type === 'folder') {
+      throw new Error('O Google Drive não permite duplicar pastas.');
+    }
+    if (token && this.isRemoteGoogleId(id)) {
       const ok = await confirmWorkspaceAction({
         title: 'Duplicar arquivo no Google Drive?',
         description: `Será criada uma cópia "${copyName}" no Google Drive (${accountEmail || 'sua conta'}).`,
@@ -6098,6 +6613,7 @@ class GASBridge {
     const all = await this.getAllDriveItems();
     const target = all.find((item) => item.id === id);
     const { token, accountEmail } = this.resolveDriveTokenForItem(target);
+    if (patch.description !== undefined || patch.folderColor !== undefined) this.requireItemToken(target, id);
     if (
       token &&
       this.isRemoteGoogleId(id) &&
@@ -6145,6 +6661,7 @@ class GASBridge {
     const all = await this.getAllDriveItems();
     const target = all.find((i) => i.id === fileId);
     const { token, accountEmail } = this.resolveDriveTokenForItem(target);
+    this.requireItemToken(target, fileId);
     if (token && this.isRemoteGoogleId(fileId)) {
       const ok = await confirmWorkspaceAction({
         title:
@@ -6172,7 +6689,7 @@ class GASBridge {
     return Promise.resolve(true);
   }
   async getDriveStorageQuota(): Promise<DriveStorageQuota | null> {
-    const token = getWorkspaceAccessToken();
+    const { token } = this.strictToken();
     if (token) {
       try {
         const quota = await fetchDriveStorageQuotaRemote(token);
@@ -6190,7 +6707,7 @@ class GASBridge {
     mimeType: string,
     parentId: string | null,
     accountId?: string,
-  ): Promise<EnrichedDriveItem> {
+  ): Promise<EnrichedDriveItem | null> {
     const all = await this.getAllDriveItems();
     const actor = this.cloudUser?.name || 'Você';
     const lower = (name || '').toLowerCase();
@@ -6230,6 +6747,7 @@ class GASBridge {
 
     const parentItem = parentId ? all.find((i) => i.id === parentId) : null;
     const resolvedUpload = this.resolveDriveTokenForItem(parentItem, accountId);
+    this.requireToken(accountId || parentItem?.accountId || parentItem?.accountEmail);
     uploaded.accountId = resolvedUpload.accountId || undefined;
     uploaded.accountEmail = resolvedUpload.accountEmail || undefined;
 
@@ -6239,9 +6757,7 @@ class GASBridge {
         description: `"${name}" (${sizeLabel}) será enviado para o Google Drive (${resolvedUpload.accountEmail || 'sua conta'}).`,
         confirmLabel: 'Enviar ao Drive',
       });
-      if (!ok) {
-        return uploaded;
-      }
+      if (!ok) return null;
       const remote = await uploadDriveFileMultipartRemote(resolvedUpload.token, {
         name,
         mimeType: mimeType || 'application/octet-stream',
@@ -6257,7 +6773,7 @@ class GASBridge {
       };
     }
 
-    this.writeStore('workspace_drive_items_v2', [uploaded, ...all]);
+    this.writeStore('workspace_drive_items_v2', [uploaded, ...(await this.getAllDriveItems())]);
     const isTextLike =
       mimeType?.startsWith('text/') ||
       mimeType?.includes('json') ||
@@ -6295,6 +6811,7 @@ class GASBridge {
     const all = await this.getAllDriveItems();
     const target = all.find((i) => i.id === fileId);
     const { token } = this.resolveDriveTokenForItem(target, accountId);
+    this.requireItemToken(target, fileId);
     if (!token || !this.isRemoteGoogleId(fileId)) {
       return null;
     }
@@ -6326,7 +6843,8 @@ class GASBridge {
     }
     return { success: false, filename, message: 'Conteúdo indisponível offline.' };
   }
-  async getFileContent(id: string): Promise<FileContentResponse> {
+  /** Only the editor's opening read passes trackVersion: it is what later saves are checked against. */
+  async getFileContent(id: string, options?: { trackVersion?: boolean }): Promise<FileContentResponse> {
     const runner = this.getGasRunner();
     if (runner) {
       return new Promise((resolve, reject) =>
@@ -6338,53 +6856,96 @@ class GASBridge {
     }
     const items = await this.getAllDriveItems();
     const target = items.find((i) => i.id === id);
-    const { token } = this.resolveDriveTokenForItem(target);
-    if (token && this.isRemoteGoogleId(id)) {
+    const { token, accountEmail } = this.resolveDriveTokenForItem(target);
+    const isRemote = this.isRemoteGoogleId(id);
+    let failure = '';
+    if (token && isRemote) {
       try {
-        if (target?.mimeType === 'application/vnd.google-apps.document') {
-          const html = await fetchGoogleDocHtmlRemote(token, id);
-          if (target.offlineAvailable) {
-            void saveOfflineFile({ id, name: target.name, mimeType: target.mimeType, content: html });
+        const data = await this.fetchRemoteContent(token, id, target?.mimeType, options?.trackVersion);
+        if (data !== null) {
+          if (target!.offlineAvailable) {
+            void saveOfflineFile({ id, name: target!.name, mimeType: target!.mimeType!, content: data });
           }
-          return { success: true, data: html, mimeType: target.mimeType, name: target.name };
+          if (options?.trackVersion) await this.rememberRemoteVersion(token, id);
+          return { success: true, data, mimeType: target!.mimeType, name: target!.name };
         }
-        if (target?.mimeType === 'application/vnd.google-apps.spreadsheet') {
-          const sheetData = await fetchGoogleSheetGridRemote(token, id);
-          const payload = JSON.stringify(sheetData);
-          if (target.offlineAvailable) {
-            void saveOfflineFile({ id, name: target.name, mimeType: target.mimeType, content: payload });
-          }
-          return {
-            success: true,
-            data: payload,
-            mimeType: target.mimeType,
-            name: target.name,
-          };
-        }
-        if (target?.mimeType === 'application/vnd.google-apps.presentation') {
-          const slides = await fetchGoogleSlidesRemote(token, id);
-          const payload = JSON.stringify(slides);
-          if (target.offlineAvailable) {
-            void saveOfflineFile({ id, name: target.name, mimeType: target.mimeType, content: payload });
-          }
-          return {
-            success: true,
-            data: payload,
-            mimeType: target.mimeType,
-            name: target.name,
-          };
-        }
-      } catch {
-        /* fallback to real offline cache if offline */
+        failure = 'Este tipo de arquivo não pode ser aberto aqui.';
+      } catch (err) {
+        failure = err instanceof Error ? err.message : 'Não foi possível abrir o arquivo no Google Drive.';
       }
+    } else if (isRemote) {
+      failure = this.reconnectError(accountEmail || '').message;
     }
     const offline = await getOfflineFile(id);
-    if (offline?.content) {
-      return { success: true, data: offline.content, mimeType: offline.mimeType, name: offline.name };
-    }
-    const saved = this.readStore<string>(`workspace_doc_content_${id}`, '');
-    return Promise.resolve({ success: Boolean(saved), data: saved });
+    const saved = offline?.content || this.readStore<string>(`workspace_doc_content_${id}`, '');
+    if (!saved) return { success: false, error: failure || 'Conteúdo indisponível.' };
+    // A cached copy of a remote file may be stale: the sync functions refuse to write it back.
+    if (isRemote && options?.trackVersion) this.remoteVersions.set(id, null);
+    return {
+      success: true,
+      data: saved,
+      mimeType: offline?.mimeType,
+      name: offline?.name,
+      ...(isRemote ? { fromCache: true } : {}),
+    };
   }
+
+  /** Version the open copy is based on, to be stored next to a dirty local copy. */
+  getRemoteBase(id: string): RemoteBase | null {
+    const modifiedTime = this.remoteVersions.get(id);
+    return modifiedTime ? { modifiedTime, extents: this.sheetExtents.get(id) || {} } : null;
+  }
+
+  setRemoteBase(id: string, base: RemoteBase): void {
+    if (!base?.modifiedTime) return;
+    this.remoteVersions.set(id, base.modifiedTime);
+    this.sheetExtents.set(id, base.extents || {});
+  }
+
+  private async fetchRemoteContent(
+    token: string,
+    id: string,
+    mimeType?: string,
+    trackVersion?: boolean,
+  ): Promise<string | null> {
+    if (mimeType === 'application/vnd.google-apps.document') return fetchGoogleDocHtmlRemote(token, id);
+    if (mimeType === 'application/vnd.google-apps.spreadsheet') {
+      const sheet = await fetchGoogleSheetGridRemote(token, id);
+      const extents: Record<string, SheetExtent> = {};
+      for (const tab of sheet.tabs || []) if (tab.extent) extents[tab.name] = { ...tab.extent, grid: tab.grid };
+      if (trackVersion) this.sheetExtents.set(id, extents);
+      return JSON.stringify(sheet);
+    }
+    if (mimeType === 'application/vnd.google-apps.presentation') {
+      return JSON.stringify(await fetchGoogleSlidesRemote(token, id));
+    }
+    return null;
+  }
+
+  private async rememberRemoteVersion(token: string, id: string, ownWrite = false): Promise<void> {
+    const modified = (await fetchDriveModifiedTimeRemote(token, id).catch(() => null))?.modifiedTime;
+    if (modified) this.remoteVersions.set(id, modified);
+    else this.remoteVersions.delete(id);
+    if (modified && ownWrite) this.ownWrites.set(id, modified);
+    else this.ownWrites.delete(id);
+  }
+
+  /** Refuses to overwrite a Google file with a cached copy or over changes made elsewhere. */
+  private async assertNotStale(token: string, id: string): Promise<void> {
+    const known = this.remoteVersions.get(id);
+    if (known === undefined) return;
+    if (known === null) {
+      throw new Error('Esta é uma cópia offline. Reabra o arquivo conectado antes de salvar.');
+    }
+    const { modifiedTime: current, byMe } = await fetchDriveModifiedTimeRemote(token, id);
+    if (current && current !== known) {
+      // Google may bump modifiedTime a few seconds after our own write.
+      const lag = Date.parse(current) - Date.parse(known);
+      if (byMe && this.ownWrites.get(id) === known && lag > 0 && lag <= OWN_WRITE_LAG_MS) return;
+      throw new Error('O arquivo mudou no Google depois que foi aberto. Reabra antes de salvar.');
+    }
+  }
+
   async saveFileContent(id: string, content: string): Promise<boolean> {
     const runner = this.getGasRunner();
     if (runner) {
@@ -6410,6 +6971,7 @@ class GASBridge {
     const all = await this.getAllDriveItems();
     const target = all.find((i) => i.id === id);
     const { token, accountEmail } = this.resolveDriveTokenForItem(target);
+    this.requireItemToken(target, id);
     if (!token || !this.isRemoteGoogleId(id)) return false;
     const ok = await confirmWorkspaceAction({
       title: 'Salvar documento formatado no Google Docs?',
@@ -6417,9 +6979,29 @@ class GASBridge {
       confirmLabel: 'Salvar no Docs',
     });
     if (!ok) return false;
+    await this.assertNotStale(token, id);
     await updateGoogleDocRichRemote(token, id, htmlOrBase64);
+    await this.rememberRemoteVersion(token, id, true);
     return true;
   }
+  private assertWithinReadWindow(
+    id: string,
+    tabs: Array<{ name: string; cells: Record<string, { raw?: string } | string> }>,
+  ): void {
+    const tab = tabs.find((t) => exceedsReadWindow(t.cells, this.sheetExtents.get(id)?.[t.name]));
+    if (tab) {
+      throw new Error(
+        `A aba "${tab.name}" é maior do que o app carrega. Edite essas linhas ou colunas no Google Sheets.`,
+      );
+    }
+  }
+
+  /** What the tab holds after a write: the base for the next diff. */
+  private writtenExtent(id: string, tabName: string, matrix: string[][]): SheetExtent {
+    const { grid } = extractGridFromGoogleSheet(tabName, matrix);
+    return { ...this.sheetExtents.get(id)?.[tabName], ...this.matrixExtent(matrix), grid };
+  }
+
   async syncSheetToGoogle(
     id: string,
     sheetName: string,
@@ -6429,7 +7011,9 @@ class GASBridge {
     const all = await this.getAllDriveItems();
     const target = all.find((i) => i.id === id);
     const { token, accountEmail } = this.resolveDriveTokenForItem(target);
+    this.requireItemToken(target, id);
     if (!token || !this.isRemoteGoogleId(id)) return false;
+    this.assertWithinReadWindow(id, [{ name: sheetName || 'Sheet1', cells }]);
     const ok = await confirmWorkspaceAction({
       title: 'Salvar planilha no Google Sheets?',
       description: `As células da aba "${sheetName}" de "${docName || target?.name || 'Planilha'}" serão gravadas no Google Sheets (${accountEmail || 'sua conta'}).`,
@@ -6437,7 +7021,11 @@ class GASBridge {
     });
     if (!ok) return false;
     const matrix = extractMatrixFromSheetCells(cells);
-    await updateGoogleSheetValuesRemote(token, id, sheetName || 'Sheet1', matrix);
+    const tabName = sheetName || 'Sheet1';
+    await this.assertNotStale(token, id);
+    await updateGoogleSheetValuesRemote(token, id, tabName, matrix, this.sheetExtents.get(id)?.[tabName]);
+    this.sheetExtents.set(id, { ...this.sheetExtents.get(id), [tabName]: this.writtenExtent(id, tabName, matrix) });
+    await this.rememberRemoteVersion(token, id, true);
     return true;
   }
   async syncSpreadsheetTabsToGoogle(
@@ -6448,7 +7036,9 @@ class GASBridge {
     const all = await this.getAllDriveItems();
     const target = all.find((i) => i.id === id);
     const { token, accountEmail } = this.resolveDriveTokenForItem(target);
+    this.requireItemToken(target, id);
     if (!token || !this.isRemoteGoogleId(id) || tabs.length === 0) return false;
+    this.assertWithinReadWindow(id, tabs);
     const ok = await confirmWorkspaceAction({
       title: 'Salvar todas as abas no Google Sheets?',
       description: `${
@@ -6457,13 +7047,22 @@ class GASBridge {
       confirmLabel: 'Salvar no Sheets',
     });
     if (!ok) return false;
-    await updateGoogleSpreadsheetMultiTabRemote(token, id, tabs);
+    await this.assertNotStale(token, id);
+    await updateGoogleSpreadsheetMultiTabRemote(token, id, tabs, this.sheetExtents.get(id));
+    this.sheetExtents.set(
+      id,
+      Object.fromEntries(
+        tabs.map((t) => [t.name, this.writtenExtent(id, t.name, extractMatrixFromSheetCells(t.cells))]),
+      ),
+    );
+    await this.rememberRemoteVersion(token, id, true);
     return true;
   }
   async syncSlidesToGoogle(id: string, slides: Slide[], deckName?: string): Promise<boolean> {
     const all = await this.getAllDriveItems();
     const target = all.find((i) => i.id === id);
     const { token, accountEmail } = this.resolveDriveTokenForItem(target);
+    this.requireItemToken(target, id);
     if (!token || !this.isRemoteGoogleId(id)) return false;
     const ok = await confirmWorkspaceAction({
       title: 'Salvar apresentação no Google Slides?',
@@ -6473,7 +7072,9 @@ class GASBridge {
       confirmLabel: 'Salvar no Slides',
     });
     if (!ok) return false;
+    await this.assertNotStale(token, id);
     await updateGoogleSlidesRemote(token, id, slides);
+    await this.rememberRemoteVersion(token, id, true);
     return true;
   }
   async moveDriveItem(itemId: string, targetFolderId: string | null): Promise<boolean> {
@@ -6484,6 +7085,7 @@ class GASBridge {
       return Promise.resolve(false);
     }
     const { token, accountEmail } = this.resolveDriveTokenForItem(targetItem);
+    this.requireItemToken(targetItem, itemId);
     if (token && this.isRemoteGoogleId(itemId)) {
       const targetFolder = targetFolderId ? all.find((i) => i.id === targetFolderId) : null;
       const ok = await confirmWorkspaceAction({
@@ -6549,6 +7151,7 @@ class GASBridge {
     const targetFile = all.find((i) => i.id === fileId);
     let permId = `perm_${Date.now()}`;
     const { token, accountEmail } = this.resolveDriveTokenForItem(targetFile);
+    this.requireItemToken(targetFile, fileId);
     if (token && this.isRemoteGoogleId(fileId)) {
       const ok = await confirmWorkspaceAction({
         title: 'Compartilhar arquivo no Google Drive?',
@@ -6586,6 +7189,7 @@ class GASBridge {
     const targetFile = all.find((i) => i.id === fileId);
     const targetPerm = (targetFile?.sharedWith || []).find((p) => p.email.toLowerCase() === email.toLowerCase());
     const { token, accountEmail } = this.resolveDriveTokenForItem(targetFile);
+    this.requireItemToken(targetFile, fileId);
     if (token && this.isRemoteGoogleId(fileId) && targetPerm?.id && !targetPerm.id.startsWith('perm_')) {
       const ok = await confirmWorkspaceAction({
         title: 'Revogar acesso no Google Drive?',
@@ -6646,11 +7250,45 @@ class GASBridge {
     );
   }
 
+  async uploadDriveFileVersion(id: string, file: File): Promise<boolean> {
+    const target = (await this.getAllDriveItems()).find((i) => i.id === id);
+    const token = this.requireItemToken(target, id);
+    if (!token) return false;
+    if (target?.mimeType?.startsWith('application/vnd.google-apps')) {
+      throw new Error('Arquivos do Google não recebem novas versões por upload.');
+    }
+    const ok = await confirmWorkspaceAction({
+      title: 'Enviar nova versão?',
+      description: `"${file.name}" substituirá o conteúdo de "${target?.name || id}" no Google Drive.`,
+      confirmLabel: 'Enviar versão',
+    });
+    if (!ok) return false;
+    await updateDriveFileContentRemote(token, id, file);
+    return true;
+  }
+
+  async restoreDriveFileVersion(id: string, revisionId: string): Promise<boolean> {
+    const target = (await this.getAllDriveItems()).find((i) => i.id === id);
+    const token = this.requireItemToken(target, id);
+    if (!token) return false;
+    if (target?.mimeType?.startsWith('application/vnd.google-apps')) {
+      throw new Error('Restaure versões de arquivos do Google direto no Google.');
+    }
+    const ok = await confirmWorkspaceAction({
+      title: 'Restaurar essa versão?',
+      description: `O conteúdo atual de "${target?.name || id}" será substituído pela versão escolhida.`,
+      confirmLabel: 'Restaurar',
+    });
+    if (!ok) return false;
+    await updateDriveFileContentRemote(token, id, await downloadDriveRevisionBlobRemote(token, id, revisionId));
+    return true;
+  }
+
   // --- TASKS (Unified Multi-Account) ---
   async syncTasksNow(): Promise<{ lists: TaskList[]; tasks: TaskItem[]; syncedRemote: boolean }> {
     const connectedTokens = getAllConnectedGoogleTokens();
-    const fallbackToken = connectedTokens[0]?.token || getWorkspaceAccessToken();
-    if (!fallbackToken) {
+    const fallback = this.strictToken();
+    if (connectedTokens.length === 0 && !fallback.token) {
       const [lists, tasks] = await Promise.all([this.getTaskLists(), this.getTasks('all')]);
       return { lists, tasks, syncedRemote: false };
     }
@@ -6658,55 +7296,96 @@ class GASBridge {
     const entries =
       connectedTokens.length > 0
         ? connectedTokens
-        : [{ accountId: normalizeAccountId(this.cloudUser?.email || 'primary'), email: this.cloudUser?.email || '', token: fallbackToken }];
+        : [{ accountId: fallback.accountId, email: fallback.accountEmail, token: fallback.token! }];
 
     const useNamespaces = entries.length > 1;
+    const namespaced = (accountId: string, listId: string) => (useNamespaces ? `${accountId}::${listId}` : listId);
     const perAccount = await Promise.allSettled(
       entries.map(async (entry) => {
         const res = await fetchTasksAndListsRemote(entry.token);
         const lists: TaskList[] = (res.lists.length > 0 ? res.lists : [{ id: 'default', title: 'Minhas Tarefas' }]).map(
           (lst) => ({
             ...lst,
-            id: useNamespaces ? `${entry.accountId}::${lst.id}` : lst.id,
+            id: namespaced(entry.accountId, lst.id),
             accountId: entry.accountId,
             accountEmail: entry.email,
           }),
         );
-        const tasks: TaskItem[] = res.tasks.map((t) => ({
+        const tag = (t: TaskItem, listId: string): TaskItem => ({
           ...t,
-          listId: useNamespaces ? `${entry.accountId}::${t.listId || 'default'}` : t.listId || 'default',
+          listId: namespaced(entry.accountId, listId),
           accountId: entry.accountId,
           accountEmail: entry.email,
-          subtasks: (t.subtasks || []).map((s) => ({
-            ...s,
-            listId: useNamespaces ? `${entry.accountId}::${s.listId || t.listId || 'default'}` : s.listId || t.listId || 'default',
-            accountId: entry.accountId,
-            accountEmail: entry.email,
-          })),
+        });
+        const tasks: TaskItem[] = res.tasks.map((t) => ({
+          ...tag(t, t.listId || 'default'),
+          subtasks: (t.subtasks || []).map((s) => tag(s, s.listId || t.listId || 'default')),
         }));
-        return { lists, tasks };
+        return { accountId: entry.accountId, lists, tasks, failedListIds: res.failedListIds || [] };
       }),
     );
 
     const allLists: TaskList[] = [];
     const allTasks: TaskItem[] = [];
-    let anySynced = false;
+    const synced = new Set<string>();
+    const failedLists = new Set<string>();
     for (const settled of perAccount) {
-      if (settled.status !== 'fulfilled') continue;
-      anySynced = true;
-      allLists.push(...settled.value.lists);
-      allTasks.push(...settled.value.tasks);
+      if (settled.status !== 'fulfilled' || isAccountRemoved(settled.value.accountId)) continue;
+      const { accountId, lists, tasks, failedListIds } = settled.value;
+      synced.add(accountId);
+      allLists.push(...lists);
+      allTasks.push(...tasks);
+      for (const listId of failedListIds) failedLists.add(`${accountId}::${listId}`);
     }
 
-    if (anySynced) {
-      const finalLists = allLists.length > 0 ? allLists : [{ id: 'default', title: 'Minhas Tarefas' }];
-      this.writeStoreLocalOnly('workspace_task_lists_v2', finalLists);
-      this.writeStoreLocalOnly('workspace_tasks_v2', allTasks);
-      return { lists: finalLists, tasks: allTasks, syncedRemote: true };
+    if (synced.size === 0) {
+      const [lists, tasks] = await Promise.all([this.getTaskLists(), this.getTasks('all')]);
+      return { lists, tasks, syncedRemote: false };
     }
 
-    const [lists, tasks] = await Promise.all([this.getTaskLists(), this.getTasks('all')]);
-    return { lists, tasks, syncedRemote: false };
+    const accountOf = (e: { accountId?: string; accountEmail?: string }) =>
+      normalizeAccountId(e.accountId || e.accountEmail || '');
+    const unsynced = (acc: string) => (acc ? !synced.has(acc) && !isAccountRemoved(acc) : synced.size < entries.length);
+
+    // Read after the requests, so edits made while syncing are not lost.
+    const cachedTasks = await this.getTasks('all');
+    const cachedByKey = new Map(cachedTasks.map((t) => [`${accountOf(t)}:${t.id}`, t]));
+    const merged = allTasks.map((t) => {
+      const cached = cachedByKey.get(`${accountOf(t)}:${t.id}`);
+      if (!cached) return t;
+      const localSubtasks = (cached.subtasks || []).filter((s) => String(s.id).startsWith('tk_'));
+      return {
+        ...t,
+        starred: cached.starred,
+        time: cached.time,
+        recurrence: cached.recurrence,
+        linkedSource: cached.linkedSource,
+        ...(localSubtasks.length > 0 ? { subtasks: [...(t.subtasks || []), ...localSubtasks] } : {}),
+      };
+    });
+    const mergedIds = new Set(merged.map((t) => String(t.id)));
+    const keptTasks = cachedTasks.filter((t) => {
+      if (mergedIds.has(String(t.id))) return false;
+      const acc = accountOf(t);
+      if (acc && isAccountRemoved(acc)) return false;
+      if (String(t.id).startsWith('tk_')) return true;
+      const rawList = this.parseNamespacedTaskListId(t.listId).remoteListId;
+      return unsynced(acc) || failedLists.has(`${acc}::${rawList}`);
+    });
+
+    const listIds = new Set(allLists.map((l) => l.id));
+    const keptLists = (await this.getTaskLists()).filter((l) => {
+      if (listIds.has(l.id)) return false;
+      const acc = accountOf(l);
+      if (l.id.startsWith('list_')) return !acc || !isAccountRemoved(acc);
+      return Boolean(acc) && unsynced(acc);
+    });
+
+    const finalLists = [...allLists, ...keptLists];
+    const finalTasks = [...merged, ...keptTasks];
+    this.writeStoreLocalOnly('workspace_task_lists_v2', finalLists);
+    this.writeStoreLocalOnly('workspace_tasks_v2', finalTasks);
+    return { lists: finalLists, tasks: finalTasks, syncedRemote: true };
   }
   async getTaskLists(): Promise<TaskList[]> {
     if (this.hasStoreKey('workspace_task_lists_v2')) {
@@ -6733,6 +7412,7 @@ class GASBridge {
   async createTaskList(title: string, accountId?: string): Promise<TaskList | null> {
     const lists = await this.getTaskLists();
     const resolved = this.resolveTaskToken(accountId);
+    this.requireToken(accountId);
     const useNamespace = getAllConnectedGoogleTokens().length > 1 && Boolean(resolved.accountId);
     let newList: TaskList = {
       id: `list_${Date.now()}`,
@@ -6763,6 +7443,7 @@ class GASBridge {
     const lists = await this.getTaskLists();
     const target = lists.find((l) => l.id === id);
     const resolved = this.resolveTaskToken(target?.accountId, id);
+    if (!resolved.remoteListId.startsWith('list_')) this.requireToken(target?.accountId || resolved.accountId);
     if (resolved.token && resolved.remoteListId !== '@default' && !resolved.remoteListId.startsWith('list_')) {
       const ok = await confirmWorkspaceAction({
         title: 'Renomear lista no Google Tarefas?',
@@ -6781,6 +7462,7 @@ class GASBridge {
     const lists = await this.getTaskLists();
     const target = lists.find((l) => l.id === id);
     const resolved = this.resolveTaskToken(target?.accountId, id);
+    if (!resolved.remoteListId.startsWith('list_')) this.requireToken(target?.accountId || resolved.accountId);
     if (resolved.token && resolved.remoteListId !== '@default' && !resolved.remoteListId.startsWith('list_')) {
       const ok = await confirmWorkspaceAction({
         title: 'Excluir lista no Google Tarefas?',
@@ -6809,12 +7491,17 @@ class GASBridge {
     due?: string,
     parent?: string,
     extra?: Partial<TaskItem>,
+    options?: { skipConfirm?: boolean },
   ): Promise<{ success: boolean; task: TaskItem }> {
     const [all, lists] = await Promise.all([this.getTasks('all'), this.getTaskLists()]);
     const defaultList = lists[0]?.id || 'default';
     const resolvedListId = !listId || listId === '@default' || listId === 'all' ? defaultList : listId;
     const ownerList = lists.find((l) => l.id === resolvedListId);
     const resolved = this.resolveTaskToken(extra?.accountId || ownerList?.accountId, resolvedListId);
+    const isLocalList = resolved.remoteListId.startsWith('list_');
+    if (!isLocalList) {
+      this.requireToken(extra?.accountId || ownerList?.accountId || this.parseNamespacedTaskListId(resolvedListId).accountId);
+    }
     let newTask: TaskItem = {
       id: `tk_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
       title,
@@ -6831,12 +7518,14 @@ class GASBridge {
       parent,
       subtasks: extra?.subtasks || [],
     };
-    if (resolved.token) {
-      const ok = await confirmWorkspaceAction({
-        title: parent ? 'Criar subtarefa no Google Tarefas?' : 'Criar tarefa no Google Tarefas?',
-        description: `A tarefa "${title}" será adicionada ao Google Tasks (${resolved.accountEmail || 'sua conta'}).`,
-        confirmLabel: 'Criar tarefa',
-      });
+    if (resolved.token && !isLocalList) {
+      const ok =
+        options?.skipConfirm ||
+        (await confirmWorkspaceAction({
+          title: parent ? 'Criar subtarefa no Google Tarefas?' : 'Criar tarefa no Google Tarefas?',
+          description: `A tarefa "${title}" será adicionada ao Google Tasks (${resolved.accountEmail || 'sua conta'}).`,
+          confirmLabel: 'Criar tarefa',
+        }));
       if (!ok) return { success: false, task: newTask };
       const remoteParent = parent && !parent.startsWith('tk_') ? parent : undefined;
       const remoteTask = await createTaskRemote(resolved.token, resolved.remoteListId, {
@@ -6853,21 +7542,21 @@ class GASBridge {
         accountEmail: resolved.accountEmail || undefined,
       };
     }
-    if (parent) {
-      const updated = all.map((t) =>
-        t.id === parent ? { ...t, subtasks: [...(t.subtasks || []), newTask] } : t,
-      );
-      this.writeStore('workspace_tasks_v2', updated);
-    } else {
-      this.writeStore('workspace_tasks_v2', [newTask, ...all]);
-    }
+    const current = await this.getTasks('all');
+    this.writeStore(
+      'workspace_tasks_v2',
+      parent
+        ? mapTasksDeep(current, (t) => (t.id === parent ? { ...t, subtasks: [...(t.subtasks || []), newTask] } : t))
+        : [newTask, ...current],
+    );
     return Promise.resolve({ success: true, task: newTask });
   }
   async toggleTask(id: string | number, _listId?: string): Promise<boolean> {
-    const all = await this.getTasks('all');
-    const target = all.find((t) => t.id === id);
+    const target = findTaskDeep(await this.getTasks('all'), id);
     const resolved = this.resolveTaskToken(target?.accountId, target?.listId || _listId);
-    if (resolved.token && target && !String(target.id).startsWith('tk_')) {
+    const isRemote = Boolean(target) && !String(target!.id).startsWith('tk_');
+    if (isRemote) this.requireToken(target!.accountId || this.parseNamespacedTaskListId(target!.listId).accountId);
+    if (resolved.token && target && isRemote) {
       const ok = await confirmWorkspaceAction({
         title: 'Atualizar status no Google Tarefas?',
         description: `Marcar "${target.title}" como ${target.completed ? 'pendente' : 'concluída'} (${resolved.accountEmail || 'sua conta'})?`,
@@ -6876,28 +7565,31 @@ class GASBridge {
       if (!ok) return false;
       await updateTaskRemote(resolved.token, resolved.remoteListId, String(target.id), { completed: !target.completed });
     }
-    const updated = all.map((t) => {
-      if (t.id !== id) return t;
-      const nextCompleted = !t.completed;
-      return {
-        ...t,
-        completed: nextCompleted,
-        completedAt: nextCompleted ? new Date().toISOString() : undefined,
-      };
-    });
+    const updated = mapTasksDeep(await this.getTasks('all'), (t) =>
+      t.id !== id
+        ? t
+        : { ...t, completed: !t.completed, completedAt: !t.completed ? new Date().toISOString() : undefined },
+    );
     this.writeStore('workspace_tasks_v2', updated);
-    return Promise.resolve(true);
+    return true;
   }
-  async updateTask(task: Partial<TaskItem>): Promise<boolean> {
-    const all = await this.getTasks('all');
-    const existing = all.find((t) => t.id === task.id);
+  async updateTask(task: Partial<TaskItem>, options?: { skipConfirm?: boolean }): Promise<boolean> {
+    const existing = findTaskDeep(await this.getTasks('all'), task.id!);
     const resolved = this.resolveTaskToken(task.accountId || existing?.accountId, task.listId || existing?.listId);
-    if (resolved.token && task.id && !String(task.id).startsWith('tk_')) {
-      const ok = await confirmWorkspaceAction({
-        title: 'Salvar alterações no Google Tarefas?',
-        description: `Atualizar "${task.title || existing?.title || 'tarefa'}" (${resolved.accountEmail || 'sua conta'})?`,
-        confirmLabel: 'Salvar alteração',
-      });
+    const isRemote = Boolean(task.id) && !String(task.id).startsWith('tk_');
+    if (isRemote) {
+      this.requireToken(
+        existing?.accountId || task.accountId || this.parseNamespacedTaskListId(existing?.listId || task.listId).accountId,
+      );
+    }
+    if (resolved.token && isRemote) {
+      const ok =
+        options?.skipConfirm ||
+        (await confirmWorkspaceAction({
+          title: 'Salvar alterações no Google Tarefas?',
+          description: `Atualizar "${task.title || existing?.title || 'tarefa'}" (${resolved.accountEmail || 'sua conta'})?`,
+          confirmLabel: 'Salvar alteração',
+        }));
       if (!ok) return false;
       await updateTaskRemote(resolved.token, resolved.remoteListId, String(task.id), {
         title: task.title,
@@ -6906,32 +7598,37 @@ class GASBridge {
         date: task.date,
       });
     }
-    const updated = all.map((t) => (t.id === task.id ? { ...t, ...task } : t));
+    const updated = mapTasksDeep(await this.getTasks('all'), (t) => (t.id === task.id ? { ...t, ...task } : t));
     this.writeStore('workspace_tasks_v2', updated);
-    return Promise.resolve(true);
+    return true;
   }
-  async deleteTask(id: string | number, _listId?: string): Promise<boolean> {
+  async deleteTask(id: string | number, _listId?: string, options?: { skipConfirm?: boolean }): Promise<boolean> {
     const all = await this.getTasks('all');
-    const target = all.find((t) => t.id === id);
-    const resolved = this.resolveTaskToken(target?.accountId, target?.listId || _listId);
-    if (resolved.token && target && !String(target.id).startsWith('tk_')) {
-      const ok = await confirmWorkspaceAction({
-        title: 'Excluir tarefa do Google Tarefas?',
-        description: `A tarefa "${target.title}" será excluída permanentemente (${resolved.accountEmail || 'sua conta'}).`,
-        confirmLabel: 'Excluir tarefa',
-        danger: true,
-      });
+    const target = findTaskDeep(all, id);
+    const owner = all.find((t) => t === target || Boolean(findTaskDeep(t.subtasks || [], id)));
+    const accountId = target?.accountId || owner?.accountId;
+    const listId = target?.listId || owner?.listId || _listId;
+    const resolved = this.resolveTaskToken(accountId, listId);
+    const isRemote = Boolean(target) && !String(target!.id).startsWith('tk_');
+    if (isRemote) this.requireToken(accountId || this.parseNamespacedTaskListId(listId).accountId);
+    if (resolved.token && target && isRemote) {
+      const ok =
+        options?.skipConfirm ||
+        (await confirmWorkspaceAction({
+          title: 'Excluir tarefa do Google Tarefas?',
+          description: `A tarefa "${target.title}" será excluída permanentemente (${resolved.accountEmail || 'sua conta'}).`,
+          confirmLabel: 'Excluir tarefa',
+          danger: true,
+        }));
       if (!ok) return false;
       await deleteTaskRemote(resolved.token, resolved.remoteListId, String(target.id));
     }
-    const updated = all
-      .filter((t) => t.id !== id)
-      .map((t) => ({
-        ...t,
-        subtasks: (t.subtasks || []).filter((s) => s.id !== id),
-      }));
-    this.writeStore('workspace_tasks_v2', updated);
-    return Promise.resolve(true);
+    const drop = (tasks: TaskItem[]): TaskItem[] =>
+      tasks
+        .filter((t) => t.id !== id)
+        .map((t) => (t.subtasks?.length ? { ...t, subtasks: drop(t.subtasks) } : t));
+    this.writeStore('workspace_tasks_v2', drop(await this.getTasks('all')));
+    return true;
   }
 
   // --- KEEP ---
@@ -6977,6 +7674,7 @@ class GASBridge {
         : '';
     const docTitle = `${note.title || 'Nota do Google Keep'} — Documento`;
     const newDoc = await this.createDriveDocument('doc', docTitle);
+    if (!newDoc) return { success: false, doc: undefined };
     const htmlContent = `<h1>${escapeHtml(note.title || 'Nota do Google Keep')}</h1><p>${escapeHtml(note.content || '').replace(/\n/g, '<br/>')}</p>${checklistHtml}`;
     this.writeStore(`workspace_doc_content_${newDoc.id}`, htmlContent);
     return Promise.resolve({ success: true, doc: newDoc });
@@ -7113,7 +7811,7 @@ class GASBridge {
     await this.logAudit(
       enabled ? 'MFA_ENABLED' : 'MFA_DISABLED',
       enabled
-        ? 'Autenticação de dois fatores (TOTP) ativada para a conta.'
+        ? 'Demonstração local de 2FA (TOTP) ativada só neste dispositivo; a conta Google não muda.'
         : 'Autenticação de dois fatores desativada a pedido do usuário.',
     );
     return Promise.resolve({
@@ -7200,42 +7898,52 @@ class GASBridge {
 
   async getForms(forceRemote = false): Promise<WorkspaceFormItem[]> {
     const connectedTokens = getAllConnectedGoogleTokens();
-    const fallbackToken = connectedTokens[0]?.token || getWorkspaceAccessToken();
-    const cached = this.readStore<WorkspaceFormItem[]>('workspace_forms_v1', []);
+    const fallback = this.strictToken();
+    const initial = this.readStore<WorkspaceFormItem[]>('workspace_forms_v1', []);
 
-    if (fallbackToken && (forceRemote || cached.every((f) => f.source === 'local'))) {
+    if ((connectedTokens.length > 0 || fallback.token) && (forceRemote || initial.every((f) => f.source === 'local'))) {
       const entries =
         connectedTokens.length > 0
           ? connectedTokens
-          : [{ accountId: normalizeAccountId(this.cloudUser?.email || 'primary'), email: this.cloudUser?.email || '', token: fallbackToken }];
+          : [{ accountId: fallback.accountId, email: fallback.accountEmail, token: fallback.token! }];
       const settled = await Promise.allSettled(
         entries.map(async (entry) => {
           const forms = await fetchGoogleFormsListRemote(entry.token, entry.email);
-          return forms.map((f) => ({
-            ...f,
+          return {
             accountId: entry.accountId,
-            accountEmail: entry.email || f.accountEmail,
-          }));
+            forms: forms.map((f) => ({ ...f, accountId: entry.accountId, accountEmail: entry.email || f.accountEmail })),
+          };
         }),
       );
+      const synced = new Set<string>();
       const remoteAll: WorkspaceFormItem[] = [];
       for (const res of settled) {
-        if (res.status === 'fulfilled') remoteAll.push(...res.value);
+        if (res.status !== 'fulfilled' || isAccountRemoved(res.value.accountId)) continue;
+        synced.add(res.value.accountId);
+        remoteAll.push(...res.value.forms);
       }
-      if (remoteAll.length > 0) {
-        const localOnly = cached.filter((f) => f.source === 'local');
-        const byId = new Map<string, WorkspaceFormItem>();
-        for (const item of [...remoteAll, ...localOnly]) {
-          byId.set(`${item.accountId || ''}::${item.id}`, item);
-        }
-        const merged = Array.from(byId.values());
+      if (synced.size > 0) {
+        const cached = this.readStore<WorkspaceFormItem[]>('workspace_forms_v1', []);
+        const keyOf = (f: WorkspaceFormItem) => `${f.accountId || ''}::${f.id}`;
+        const cachedByKey = new Map(cached.map((f) => [keyOf(f), f]));
+        const kept = cached.filter((f) => {
+          const acc = normalizeAccountId(f.accountId || f.accountEmail || '');
+          if (f.source === 'local') return true;
+          return acc ? !synced.has(acc) && !isAccountRemoved(acc) : synced.size < entries.length;
+        });
+        // A form that could not be loaded keeps the complete cached copy.
+        const fresh = remoteAll.map((f) => {
+          const previous = cachedByKey.get(keyOf(f));
+          return f.incomplete && previous && !previous.incomplete ? previous : f;
+        });
+        const merged = Array.from(new Map([...fresh, ...kept].map((f) => [keyOf(f), f])).values());
         this.writeStore('workspace_forms_v1', merged);
         return merged;
       }
     }
 
-    const realOnly = cached.filter((f) => !String(f.id).startsWith('demo_'));
-    if (realOnly.length !== cached.length) {
+    const realOnly = initial.filter((f) => !String(f.id).startsWith('demo_'));
+    if (realOnly.length !== initial.length) {
       this.writeStoreLocalOnly('workspace_forms_v1', realOnly);
     }
     return realOnly;
@@ -7243,19 +7951,16 @@ class GASBridge {
 
   async createForm(title: string, description = '', accountId?: string): Promise<WorkspaceFormItem> {
     const resolved = this.resolveDriveTokenForItem(null, accountId);
+    const token = this.requireToken(accountId);
     let created: WorkspaceFormItem;
 
-    if (resolved.token) {
-      try {
-        const remote = await createGoogleFormRemote(resolved.token, title, description, resolved.accountEmail || this.cloudUser?.email);
-        created = {
-          ...remote,
-          accountId: resolved.accountId || undefined,
-          accountEmail: resolved.accountEmail || remote.accountEmail,
-        };
-      } catch {
-        created = createEmptyForm(title, description);
-      }
+    if (token) {
+      const remote = await createGoogleFormRemote(token, title, description, resolved.accountEmail || this.cloudUser?.email);
+      created = {
+        ...remote,
+        accountId: resolved.accountId || undefined,
+        accountEmail: resolved.accountEmail || remote.accountEmail,
+      };
     } else {
       created = createEmptyForm(title, description);
     }
@@ -7278,6 +7983,12 @@ class GASBridge {
     };
 
     const resolved = this.resolveDriveTokenForItem({ accountId: form.accountId, accountEmail: form.accountEmail });
+    if (options?.syncRemote && form.source === 'google') {
+      this.requireToken(form.accountId || form.accountEmail);
+      if (form.incomplete) {
+        throw new Error('Este formulário não foi carregado por completo. Sincronize antes de salvar.');
+      }
+    }
     if (options?.syncRemote && resolved.token && form.source === 'google') {
       const confirmed = await confirmWorkspaceAction({
         title: 'Atualizar formulário no Google Forms?',
@@ -7316,6 +8027,7 @@ class GASBridge {
     if (!target) return { deleted: false };
 
     const resolved = this.resolveDriveTokenForItem({ accountId: target.accountId, accountEmail: target.accountEmail });
+    if (target.source === 'google') this.requireToken(target.accountId || target.accountEmail);
     const confirmed = await confirmWorkspaceAction({
       title: 'Excluir formulário?',
       description:
@@ -7331,12 +8043,13 @@ class GASBridge {
     if (resolved.token && target.source === 'google') {
       try {
         await trashDriveFileRemote(resolved.token, target.id);
-      } catch {
-        // Ignore remote trash error if already trashed or scope missing
+      } catch (err) {
+        // Already gone is fine; anything else means the form is still there.
+        if (!(err instanceof Error && err.message.includes('(404)'))) throw err;
       }
     }
 
-    const next = current.filter((f) => f.id !== formId);
+    const next = this.readStore<WorkspaceFormItem[]>('workspace_forms_v1', []).filter((f) => f.id !== formId);
     this.writeStore('workspace_forms_v1', next);
     return { deleted: true };
   }
@@ -7367,6 +8080,7 @@ class GASBridge {
     if (!target) return null;
 
     const resolved = this.resolveDriveTokenForItem({ accountId: target.accountId, accountEmail: target.accountEmail });
+    if (target.source === 'google') this.requireToken(target.accountId || target.accountEmail);
     if (resolved.token && target.source === 'google') {
       const responses = await fetchGoogleFormResponsesRemote(resolved.token, target.id);
       const updated: WorkspaceFormItem = {

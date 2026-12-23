@@ -1,15 +1,20 @@
 const path = require('path');
 const fs = require('fs');
-const { pathToFileURL } = require('url');
 const {
   app,
   BrowserWindow,
   WebContentsView,
   BrowserView,
+  dialog,
   ipcMain,
   session,
   shell,
 } = require('electron');
+const { startStaticServer } = require('./staticServer.cjs');
+
+// Fixed port: the origin keys localStorage and the Google OAuth authorized origins.
+const LOCAL_PORT = Number(process.env.GOOGLE_OS_PORT) || 41783;
+let localServer = null;
 
 const ALLOWED_MEDIA_PERMISSIONS = new Set([
   'media',
@@ -50,14 +55,10 @@ function isAllowedAuthPopupUrl(rawUrl) {
   }
 }
 
-function isAllowedAppNavigationUrl(rawUrl, allowedOrigin, allowedFileUrl) {
+function isAllowedAppNavigationUrl(rawUrl, allowedOrigin) {
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false;
   try {
     const parsed = new URL(rawUrl.trim());
-    if (parsed.protocol === 'file:') {
-      const normalizedFileUrl = parsed.href.split('#')[0].split('?')[0];
-      return Boolean(allowedFileUrl && normalizedFileUrl === allowedFileUrl);
-    }
     if (allowedOrigin && parsed.origin === allowedOrigin) return true;
     if (parsed.protocol === 'https:' && parsed.hostname === 'accounts.google.com') return true;
     return false;
@@ -66,10 +67,17 @@ function isAllowedAppNavigationUrl(rawUrl, allowedOrigin, allowedFileUrl) {
   }
 }
 
-function isAuthorizedRendererEvent(event, allowedOrigin, allowedFileUrl) {
-  const senderUrl = event?.senderFrame?.url || '';
-  if (!senderUrl) return false;
-  return isAllowedAppNavigationUrl(senderUrl, allowedOrigin, allowedFileUrl);
+function isAllowedAppOrigin(rawUrl, allowedOrigin) {
+  try {
+    return Boolean(allowedOrigin) && new URL(rawUrl).origin === allowedOrigin;
+  } catch {
+    return false;
+  }
+}
+
+function isAuthorizedRendererEvent(event) {
+  if (!mainWindow || event?.sender !== mainWindow.webContents) return false;
+  return isAllowedAppOrigin(event?.senderFrame?.url, mainWindow.__allowedAppOrigin);
 }
 
 function safeOpenExternal(rawUrl) {
@@ -103,8 +111,8 @@ function sanitizeBounds(bounds) {
   };
 }
 
-function configurePermissions(targetSession, allowMeetOnly) {
-  targetSession.setPermissionRequestHandler((webContents, permission, callback) => {
+function configurePermissions(targetSession, allowMeetOnly, allowedOrigin) {
+  targetSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
     if (!ALLOWED_MEDIA_PERMISSIONS.has(permission)) {
       return callback(false);
     }
@@ -112,11 +120,8 @@ function configurePermissions(targetSession, allowMeetOnly) {
     if (allowMeetOnly) {
       return callback(isAllowedOfficialMeetUrl(url) || url.startsWith('https://accounts.google.com/'));
     }
-    return callback(
-      url.startsWith('http://localhost:') ||
-        url.startsWith('file://') ||
-        isAllowedOfficialMeetUrl(url)
-    );
+    const requester = details?.requestingUrl || url;
+    return callback(isAllowedAppOrigin(requester, allowedOrigin) || isAllowedOfficialMeetUrl(requester));
   });
 }
 
@@ -192,9 +197,51 @@ function openMeetView(rawUrl, rawBounds) {
   return { ok: true };
 }
 
-function createMainWindow() {
-  const defaultSession = session.defaultSession;
-  configurePermissions(defaultSession, false);
+function guardPopups(webContents, allowedOrigin) {
+  webContents.setWindowOpenHandler(({ url }) => {
+    if (isAllowedOfficialMeetUrl(url)) {
+      openMeetView(url, { x: 0, y: 56, width: mainWindow.getBounds().width, height: mainWindow.getBounds().height - 56 });
+      return { action: 'deny' };
+    }
+    // about:blank: login popups are opened empty and then redirected to Google.
+    if (
+      url === 'about:blank' ||
+      isAllowedAuthPopupUrl(url) ||
+      url.startsWith(`${allowedOrigin}/api/auth/google/`)
+    ) {
+      return {
+        action: 'allow',
+        overrideBrowserWindowOptions: {
+          webPreferences: { preload: undefined, contextIsolation: true, nodeIntegration: false, sandbox: true },
+        },
+      };
+    }
+    safeOpenExternal(url);
+    return { action: 'deny' };
+  });
+  webContents.on('did-create-window', (child) => guardPopups(child.webContents, allowedOrigin));
+}
+
+async function resolveAppUrl() {
+  if (process.env.GOOGLE_OS_URL) {
+    try {
+      const parsed = new URL(process.env.GOOGLE_OS_URL);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') return parsed.toString();
+    } catch {
+      // fall through to the local build
+    }
+  }
+  const distDir = path.resolve(__dirname, '..', 'dist');
+  if (!fs.existsSync(path.join(distDir, 'index.html'))) return 'http://localhost:3000';
+  if (!localServer) localServer = await startStaticServer(distDir, LOCAL_PORT);
+  // localhost (not 127.0.0.1) is an authorized Firebase Auth domain by default.
+  return `http://localhost:${LOCAL_PORT}`;
+}
+
+async function createMainWindow() {
+  const appUrl = await resolveAppUrl();
+  const allowedAppOrigin = new URL(appUrl).origin;
+  configurePermissions(session.defaultSession, false, allowedAppOrigin);
 
   mainWindow = new BrowserWindow({
     width: 1400,
@@ -211,50 +258,17 @@ function createMainWindow() {
     },
   });
 
-  let devUrl = null;
-  if (process.env.GOOGLE_OS_URL) {
-    try {
-      const parsedDevUrl = new URL(process.env.GOOGLE_OS_URL);
-      if (parsedDevUrl.protocol === 'http:' || parsedDevUrl.protocol === 'https:') {
-        devUrl = parsedDevUrl.toString();
-      }
-    } catch {
-      devUrl = null;
-    }
-  }
-  const distIndex = path.resolve(__dirname, '..', 'dist', 'index.html');
-  const allowedFileUrl = fs.existsSync(distIndex) ? pathToFileURL(distIndex).href : null;
-  const initialUrl = devUrl || (fs.existsSync(distIndex) ? null : 'http://localhost:5173');
-  const allowedAppOrigin = initialUrl ? new URL(initialUrl).origin : null;
   mainWindow.__allowedAppOrigin = allowedAppOrigin;
-  mainWindow.__allowedFileUrl = allowedFileUrl;
-
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    if (isAllowedOfficialMeetUrl(url)) {
-      openMeetView(url, { x: 0, y: 56, width: mainWindow.getBounds().width, height: mainWindow.getBounds().height - 56 });
-      return { action: 'deny' };
-    }
-    if (isAllowedAuthPopupUrl(url) || (allowedAppOrigin && url.startsWith(`${allowedAppOrigin}/api/auth/google/`))) {
-      return { action: 'allow' };
-    }
-    safeOpenExternal(url);
-    return { action: 'deny' };
-  });
+  guardPopups(mainWindow.webContents, allowedAppOrigin);
 
   mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
-    if (!isAllowedAppNavigationUrl(targetUrl, allowedAppOrigin, allowedFileUrl)) {
+    if (!isAllowedAppNavigationUrl(targetUrl, allowedAppOrigin)) {
       event.preventDefault();
       safeOpenExternal(targetUrl);
     }
   });
 
-  if (devUrl) {
-    mainWindow.loadURL(devUrl);
-  } else if (fs.existsSync(distIndex)) {
-    mainWindow.loadFile(distIndex);
-  } else {
-    mainWindow.loadURL('http://localhost:5173');
-  }
+  mainWindow.loadURL(appUrl);
 
   mainWindow.on('closed', () => {
     closeMeetView();
@@ -263,14 +277,14 @@ function createMainWindow() {
 }
 
 ipcMain.handle('meet:open', (event, payload) => {
-  if (!mainWindow || !isAuthorizedRendererEvent(event, mainWindow.__allowedAppOrigin, mainWindow.__allowedFileUrl)) {
+  if (!isAuthorizedRendererEvent(event)) {
     return { ok: false, error: 'Origem não autorizada para abrir o Google Meet.' };
   }
   return openMeetView(payload?.url, payload?.bounds);
 });
 
 ipcMain.on('meet:resize', (event, bounds) => {
-  if (!mainWindow || !isAuthorizedRendererEvent(event, mainWindow.__allowedAppOrigin, mainWindow.__allowedFileUrl)) {
+  if (!isAuthorizedRendererEvent(event)) {
     return;
   }
   if (meetView && !mainWindow.isDestroyed()) {
@@ -279,7 +293,7 @@ ipcMain.on('meet:resize', (event, bounds) => {
 });
 
 ipcMain.handle('meet:close', (event) => {
-  if (!mainWindow || !isAuthorizedRendererEvent(event, mainWindow.__allowedAppOrigin, mainWindow.__allowedFileUrl)) {
+  if (!isAuthorizedRendererEvent(event)) {
     return { ok: false };
   }
   closeMeetView();
@@ -289,12 +303,33 @@ ipcMain.handle('meet:close', (event) => {
   return { ok: true };
 });
 
-app.whenReady().then(() => {
-  createMainWindow();
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createMainWindow();
+function openMainWindow() {
+  createMainWindow().catch((err) => {
+    dialog.showErrorBox('Google OS', `Não foi possível iniciar na porta ${LOCAL_PORT}: ${err.message}`);
+    app.quit();
   });
-});
+}
+
+// A second instance could not bind the fixed port.
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (!mainWindow) {
+      if (app.isReady()) openMainWindow();
+      return;
+    }
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+  });
+  app.whenReady().then(() => {
+    openMainWindow();
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) openMainWindow();
+    });
+  });
+}
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();

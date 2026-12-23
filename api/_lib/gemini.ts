@@ -1,11 +1,11 @@
 import { createVerify } from 'node:crypto';
 import { GoogleGenAI } from '@google/genai';
-import firebaseConfig from '../../firebase-applet-config.json';
+import firebaseConfig from '../../firebase-applet-config.json' with { type: 'json' };
 import {
   createSlidingWindowRateLimiter,
   RequestTimeoutError,
   withTimeout,
-} from '../../utils/perfUtils';
+} from '../../utils/perfUtils.ts';
 
 type Task = 'chat' | 'search' | 'generate';
 type Tool = 'search' | 'maps';
@@ -358,7 +358,7 @@ export async function handleGeminiRequest(
     }
     const errorObj = err as { message?: string; status?: number } | null;
     if (isAuthError(errorObj)) {
-      return { status: 503, body: { error: 'Para interagir com o Gemini, configure a variável GEMINI_API_KEY no ambiente.' } };
+      return { status: 503, body: { error: 'A IA ainda não está disponível neste ambiente.' } };
     }
     if (errorObj?.status === 400) {
       return { status: 502, body: { error: 'O provedor de IA recusou a solicitação atual. Tente simplificar o pedido.' } };

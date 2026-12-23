@@ -86,6 +86,11 @@ function toLightweightThreadPayload(thread: EmailItem): NeonLightweightThreadPay
  * Strips heavy HTML bodies, full message arrays, and inline attachment blobs so Neon free-tier
  * storage (0.5 GB) holds only lightweight metadata while full bodies stay in Gmail + local IndexedDB.
  */
+/** Scheduled and queued sends live only on the device that will send them. */
+export function isDeviceOnlyEmail(e: { id: string | number; folder?: string; queuedForSend?: boolean }): boolean {
+  return e.folder === 'scheduled' || Boolean(e.queuedForSend) || String(e.id).startsWith('em_sched_');
+}
+
 export async function pushMailSnapshotToNeon(
   payload: NeonMailPushPayload,
 ): Promise<{ synced: boolean; configured: boolean }> {
@@ -96,7 +101,7 @@ export async function pushMailSnapshotToNeon(
   if (!headers) return { synced: false, configured: true };
 
   const lightweightThreads = payload.threads
-    .filter((e) => !e.isDemo)
+    .filter((e) => !e.isDemo && !isDeviceOnlyEmail(e))
     .slice(0, 40)
     .map(toLightweightThreadPayload);
   const chunks: NeonLightweightThreadPayload[][] = [];
@@ -116,7 +121,7 @@ export async function pushMailSnapshotToNeon(
       body: JSON.stringify({
         userEmail: payload.userEmail || auth.currentUser?.email || '',
         accounts: isFirst ? payload.accounts.slice(0, 20) : [],
-        labels: isFirst ? payload.labels.slice(0, 100) : [],
+        labels: isFirst ? payload.labels.slice(0, 100).map((l) => ({ ...l, color: l.colorClass })) : [],
         threads: chunks[idx],
         syncStates: isFirst ? payload.syncStates.slice(0, 20) : [],
       }),
@@ -190,7 +195,12 @@ export async function pullMailSnapshotFromNeon(options?: {
     if (!data?.configured) return null;
     return {
       accounts: Array.isArray(data.accounts) ? data.accounts : [],
-      labels: Array.isArray(data.labels) ? data.labels : [],
+      labels: Array.isArray(data.labels)
+        ? (data.labels as Array<MailLabel & { color?: string }>).map(({ color, ...l }) => ({
+            ...l,
+            colorClass: l.colorClass || (color?.startsWith('text-') ? color : 'text-blue-400'),
+          }))
+        : [],
       threads: Array.isArray(data.threads) ? data.threads : [],
       syncStates: data.syncStates || {},
     };
@@ -204,13 +214,12 @@ export async function deleteAccountFromNeon(accountId: string): Promise<boolean>
   const headers = await buildAuthHeaders();
   if (!headers) return false;
 
-  const res = await fetchNeonWithTimeout(
-    `${NEON_MAIL_ENDPOINT}?accountId=${encodeURIComponent(accountId)}`,
-    {
-      method: 'DELETE',
-      headers,
-    },
-  );
+  const res = await fetchNeonWithTimeout(NEON_MAIL_ENDPOINT, {
+    method: 'DELETE',
+    headers,
+    body: JSON.stringify({ accountId }),
+    keepalive: true,
+  });
   return Boolean(res?.ok);
 }
 

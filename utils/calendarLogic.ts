@@ -1,3 +1,4 @@
+import { parseTaskDate } from './tasksLogic';
 import type { CalendarEvent, CalendarListEntry, TaskItem } from './GASBridge';
 
 export type CalendarViewMode = 'day' | 'fourDays' | 'week' | 'month' | 'year' | 'schedule';
@@ -578,7 +579,7 @@ export function expandEventsForDay(
   if (includeTasks && tasks.length > 0) {
     for (const t of tasks) {
       if (!t.date) continue;
-      const tDate = new Date(t.date);
+      const tDate = parseTaskDate(t.date);
       if (Number.isNaN(tDate.getTime()) || !isSameDay(tDate, targetDay)) continue;
 
       const start = new Date(targetDay);
@@ -903,6 +904,10 @@ export function exportEventsToICS(events: EnrichedCalendarEvent[]): string {
 
   lines.push('END:VCALENDAR');
   return lines.join('\r\n');
+}
+
+export function isLocalCalendarId(calendarId: string | undefined): boolean {
+  return /(^|::)cal_/.test(calendarId || '');
 }
 
 export function parseICSContent(icsText: string): EnrichedCalendarEvent[] {

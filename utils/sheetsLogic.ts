@@ -366,6 +366,7 @@ function collectNumericValuesFromArgs(
     ) {
       for (const id of expanded) {
         const res = evaluateCell(id, targetCells, namedRanges, visited, allSheets);
+        if (res.error) throw new Error(res.error);
         const n = typeof res.value === 'number' ? res.value : parseNumericValue(res.value);
         if (n !== null) nums.push(n);
       }
@@ -1025,6 +1026,10 @@ function evaluateExpression(
     const refRes = evaluateCell(coordToCellId(c.r, c.c), cells, namedRanges, visited, allSheets);
     if (typeof refRes.value === 'string' && refRes.value.startsWith('#')) {
       throw new Error(refRes.value);
+    }
+    // Date arithmetic is not supported; failing beats showing a wrong number.
+    if (typeof refRes.value === 'string' && /^\d{1,4}[/-]\d{1,2}[/-]\d{1,4}/.test(refRes.value)) {
+      throw new Error('#ERROR!');
     }
     const n = typeof refRes.value === 'number' ? refRes.value : parseNumericValue(refRes.value);
     return String(n ?? 0);
@@ -2010,3 +2015,32 @@ export function deleteSheetComment(
 }
 
 
+
+/** Remote grid wins for values; local-only formatting, notes and charts are kept. Unsynced local copies win entirely. */
+export function pickSpreadsheetOnLoad(
+  remote: SpreadsheetDocument,
+  stored: (SpreadsheetDocument & { dirtyLocal?: boolean }) | null,
+): SpreadsheetDocument {
+  if (!stored) return remote;
+  const { dirtyLocal, ...local } = stored;
+  if (dirtyLocal) return local;
+  return {
+    ...remote,
+    namedRanges: local.namedRanges,
+    comments: local.comments,
+    versions: local.versions,
+    sheets: remote.sheets.map((tab) => {
+      const prev = local.sheets.find((s) => s.name === tab.name);
+      if (!prev) return tab;
+      const cells: Record<string, SheetCell> = {};
+      for (const [id, cell] of Object.entries(prev.cells)) {
+        const { raw: _raw, ...extras } = cell;
+        if (Object.keys(extras).length > 0) cells[id] = { ...extras, raw: '' };
+      }
+      for (const [id, cell] of Object.entries(tab.cells)) {
+        cells[id] = { ...cells[id], ...cell };
+      }
+      return { ...prev, id: tab.id, cells };
+    }),
+  };
+}

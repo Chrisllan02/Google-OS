@@ -21,9 +21,9 @@ import {
 } from '../../utils/keepLogic';
 import { GoogleIcons } from '../GoogleIcons';
 import { isSafeImageUrl } from '../../utils/sanitize';
-import { generateMeetingCode } from '../../utils/meetLogic';
 import { getCalendarEventKey } from '../../utils/calendarLogic';
 import { makeInitialsAvatar, resolvePreferredAvatar } from '../../utils/avatars';
+import { toTaskDay } from '../../utils/tasksLogic';
 
 interface KeepAppProps {
   onClose: () => void;
@@ -633,17 +633,21 @@ export default function KeepApp({
     e.stopPropagation();
     const nextStatus: NoteItem['status'] = completed ? 'completed' : 'upcoming';
     const updatedNotes = notes.map((n) => (n.id === note.id ? { ...n, status: nextStatus } : n));
-    await syncNotes(updatedNotes);
-
-    if (note.linkedTaskId && data?.tasks && onUpdateTasks) {
-      const updatedTasks = data.tasks.map((t: TaskItem) =>
-        t.id === note.linkedTaskId ? { ...t, completed } : t
-      );
-      onUpdateTasks(updatedTasks);
-      await bridge.toggleTask(note.linkedTaskId);
-      toast(completed ? 'Nota e atividade no Tasks concluídas!' : 'Nota e atividade reabertas no Tasks.');
-    } else {
-      toast(completed ? 'Nota marcada como concluída!' : 'Nota marcada como pendente.');
+    try {
+      if (note.linkedTaskId && data?.tasks && onUpdateTasks) {
+        const linked = data.tasks.find((t: TaskItem) => t.id === note.linkedTaskId);
+        if (linked?.completed !== completed && !(await bridge.toggleTask(note.linkedTaskId))) return;
+        onUpdateTasks(
+          data.tasks.map((t: TaskItem) => (t.id === note.linkedTaskId ? { ...t, completed } : t)),
+        );
+        await syncNotes(updatedNotes);
+        toast(completed ? 'Nota e atividade no Tasks concluídas!' : 'Nota e atividade reabertas no Tasks.');
+      } else {
+        await syncNotes(updatedNotes);
+        toast(completed ? 'Nota marcada como concluída!' : 'Nota marcada como pendente.');
+      }
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Não foi possível atualizar a tarefa.');
     }
   };
 
@@ -657,12 +661,18 @@ export default function KeepApp({
       return;
     }
 
-    const res = await bridge.createTask(
-      note.title || 'Tarefa do Google Keep',
-      note.content,
-      'default',
-      new Date().toISOString(),
-    );
+    let res: Awaited<ReturnType<typeof bridge.createTask>>;
+    try {
+      res = await bridge.createTask(
+        note.title || 'Tarefa do Google Keep',
+        note.content,
+        'default',
+        toTaskDay(new Date().toISOString()),
+      );
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Não foi possível criar a tarefa no Google Tasks.');
+      return;
+    }
     if (!res.success || !res.task?.id) {
       toast('Não foi possível criar a tarefa no Google Tasks.');
       return;
@@ -701,30 +711,38 @@ export default function KeepApp({
         responseStatus: 'accepted' as const,
       }));
 
-    const newEvent: CalendarEvent = {
-      id: newEventId,
-      title: note.title || 'Bloco de Foco · Keep',
-      start: start.toISOString(),
-      end: end.toISOString(),
-      calendarId: 'primary',
-      color: '#4285F4',
-      description: note.content,
-      location: 'Google Meet',
-      meetLink: `https://meet.google.com/${generateMeetingCode()}`,
-      guests: validGuests,
-    };
+    try {
+      const space = await bridge.createRealMeetSpace().catch(() => null);
+      const newEvent: CalendarEvent = {
+        id: newEventId,
+        title: note.title || 'Bloco de Foco · Keep',
+        start: start.toISOString(),
+        end: end.toISOString(),
+        calendarId: 'primary',
+        color: '#4285F4',
+        description: note.content,
+        ...(space?.meetingUri ? { location: 'Google Meet', meetLink: space.meetingUri } : {}),
+        guests: validGuests,
+      };
 
-    const created = await bridge.createCalendarEvent(newEvent);
-    if (!created.success) return;
+      const created = await bridge.createCalendarEvent(newEvent);
+      if (!created.success) return;
 
-    const persistedEvent = created.event ? { ...newEvent, ...created.event } : newEvent;
-    if (onUpdateEvents) {
-      onUpdateEvents([...(data?.events || []), persistedEvent]);
+      const persistedEvent = created.event ? { ...newEvent, ...created.event } : newEvent;
+      if (onUpdateEvents) {
+        onUpdateEvents([...(data?.events || []), persistedEvent]);
+      }
+
+      const updatedNotes = notes.map((n) => (n.id === note.id ? { ...n, linkedEventId: persistedEvent.id } : n));
+      await syncNotes(updatedNotes);
+      toast(
+        space
+          ? `Evento "${persistedEvent.title}" agendado e sincronizado com a Agenda!`
+          : `Evento "${persistedEvent.title}" agendado sem link do Meet.`,
+      );
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Não foi possível agendar o evento.');
     }
-
-    const updatedNotes = notes.map((n) => (n.id === note.id ? { ...n, linkedEventId: persistedEvent.id } : n));
-    await syncNotes(updatedNotes);
-    toast(`Evento "${persistedEvent.title}" agendado e sincronizado com a Agenda!`);
   };
 
   const handleNodeConnectionClick = async (targetNoteId: number, e: React.MouseEvent) => {
@@ -842,20 +860,24 @@ export default function KeepApp({
 
   const handleToggleSidebarTask = async (task: TaskItem) => {
     const nextCompleted = !task.completed;
-    if (onUpdateTasks && data?.tasks) {
-      const updatedTasks = data.tasks.map((t: TaskItem) =>
-        t.id === task.id ? { ...t, completed: nextCompleted } : t
+    try {
+      if (!(await bridge.toggleTask(task.id))) return;
+      if (onUpdateTasks && data?.tasks) {
+        onUpdateTasks(
+          data.tasks.map((t: TaskItem) => (t.id === task.id ? { ...t, completed: nextCompleted } : t)),
+        );
+      }
+      await syncNotes(
+        notes.map((n) =>
+          n.linkedTaskId === task.id
+            ? { ...n, status: (nextCompleted ? 'completed' : 'upcoming') as NoteItem['status'] }
+            : n
+        ),
       );
-      onUpdateTasks(updatedTasks);
+      toast(nextCompleted ? 'Tarefa concluída e sincronizada com o Keep!' : 'Tarefa reaberta.');
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Não foi possível atualizar a tarefa.');
     }
-    const updatedNotes = notes.map((n) =>
-      n.linkedTaskId === task.id
-        ? { ...n, status: (nextCompleted ? 'completed' : 'upcoming') as NoteItem['status'] }
-        : n
-    );
-    await syncNotes(updatedNotes);
-    await bridge.toggleTask(task.id);
-    toast(nextCompleted ? 'Tarefa concluída e sincronizada com o Keep!' : 'Tarefa reaberta.');
   };
 
   const leftColumnNotes = filteredNotes.filter((_, idx) => idx % 2 === 0);

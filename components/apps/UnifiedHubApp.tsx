@@ -55,6 +55,7 @@ import { formatChatTimeShort } from '../../utils/chatLogic';
 import { GOOGLE_CHAT_CONSOLE_CONFIG_URL } from '../../utils/googleWorkspaceApi';
 import { isPhotoUrl, makeInitialsAvatar } from '../../utils/avatars';
 import { EmailHtmlFrame } from '../EmailHtmlFrame';
+import { escapeHtml } from '../../utils/sanitize';
 import OrganizationSelectorDropdown from '../OrganizationSelectorDropdown';
 
 interface UnifiedHubAppProps {
@@ -408,7 +409,8 @@ export default function UnifiedHubApp({
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : '';
-      if (msg && !msg.toLowerCase().includes('popup-closed')) {
+      const code = (err as { code?: string })?.code || msg;
+      if (msg && !code.includes('popup-closed-by-user')) {
         showToast?.(msg);
       }
     } finally {
@@ -417,20 +419,24 @@ export default function UnifiedHubApp({
   };
 
   const handleRemoveAccount = async (accountId: string) => {
-    await bridge.disconnectAccount(accountId);
-    if (selectedAccountId === accountId) setSelectedAccountId('all');
-    const fresh = await bridge.getInitialData();
-    setEmails(fresh.emails || []);
-    setEvents(fresh.events || []);
-    setCalendars(fresh.calendars || []);
-    setChatSpaces(fresh.chatSpaces || []);
-    setChatMessagesMap(fresh.chatMessages || {});
-    setChatMeta(bridge.getChatSyncMeta());
-    onUpdateEmails?.(fresh.emails || []);
-    onUpdateEvents?.(fresh.events || []);
-    onUpdateChatSpaces?.(fresh.chatSpaces || []);
-    await onRefreshDashboard?.();
-    showToast?.('Conta removida da visão unificada.');
+    try {
+      await bridge.disconnectAccount(accountId);
+      if (selectedAccountId === accountId) setSelectedAccountId('all');
+      const fresh = await bridge.getInitialData();
+      setEmails(fresh.emails || []);
+      setEvents(fresh.events || []);
+      setCalendars(fresh.calendars || []);
+      setChatSpaces(fresh.chatSpaces || []);
+      setChatMessagesMap(fresh.chatMessages || {});
+      setChatMeta(bridge.getChatSyncMeta());
+      onUpdateEmails?.(fresh.emails || []);
+      onUpdateEvents?.(fresh.events || []);
+      onUpdateChatSpaces?.(fresh.chatSpaces || []);
+      await onRefreshDashboard?.();
+      showToast?.('Conta removida da visão unificada.');
+    } catch (err) {
+      showToast?.(err instanceof Error ? err.message : 'Não foi possível remover a conta.');
+    }
   };
 
   const handleSyncAll = async () => {
@@ -483,9 +489,13 @@ export default function UnifiedHubApp({
     setLoadingEmailBody(needsBodyLoad);
 
     if (!email.read) {
-      const updated = await bridge.markEmailReadSilent(email);
-      setEmails(updated);
-      onUpdateEmails?.(updated);
+      try {
+        const updated = await bridge.markEmailReadSilent(email);
+        setEmails(updated);
+        onUpdateEmails?.(updated);
+      } catch (err) {
+        showToast?.(err instanceof Error ? err.message : 'Não foi possível marcar como lido.');
+      }
     }
 
     try {
@@ -514,7 +524,7 @@ export default function UnifiedHubApp({
       const res = await bridge.sendEmail(
         selectedEmail.senderEmail || selectedEmail.sender,
         subject,
-        emailReplyText.trim(),
+        escapeHtml(emailReplyText.trim()).replace(/\n/g, '<br/>'),
         [],
         {
           threadId: selectedEmail.threadId,
@@ -582,9 +592,13 @@ export default function UnifiedHubApp({
     setSelectedSpaceId(space.id);
     setChatReplyText('');
     if (space.unreadCount > 0) {
-      const updated = await bridge.markChatSpaceRead(space.id);
-      setChatSpaces(updated);
-      onUpdateChatSpaces?.(updated);
+      try {
+        const updated = await bridge.markChatSpaceRead(space.id);
+        setChatSpaces(updated);
+        onUpdateChatSpaces?.(updated);
+      } catch (err) {
+        showToast?.(err instanceof Error ? err.message : 'Não foi possível marcar como lido.');
+      }
     }
   };
 
