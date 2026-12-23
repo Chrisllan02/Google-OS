@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   applyAuthOwner,
   auth,
+  formatGoogleAuthError,
   getConnectedAccountIds,
   hydratePersistentGoogleTokens,
   resetTabSessionTokensForTests,
@@ -274,4 +275,15 @@ test('tokens of a Firebase user are discarded when the user changes, pure BYOK t
       assert.deepEqual(getConnectedAccountIds(), []);
     },
   );
+});
+
+test('formatGoogleAuthError explica chave do Firebase inválida ou expirada', () => {
+  for (const code of [
+    'auth/api-key-not-valid.-please-pass-a-valid-api-key.',
+    'auth/invalid-api-key',
+    'auth/api-key-expired.-please-renew-the-api-key.',
+  ]) {
+    assert.match(formatGoogleAuthError({ code }), /VITE_FIREBASE_API_KEY/);
+    assert.match(formatGoogleAuthError(new Error(`Firebase: Error (${code}).`)), /VITE_FIREBASE_API_KEY/);
+  }
 });

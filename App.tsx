@@ -57,6 +57,7 @@ import {
   hasWorkspaceAccessToken,
   isWorkspaceTokenExpired,
   signInWithGoogle,
+  formatGoogleAuthError,
   signOutGoogle,
   subscribeAuth,
   subscribeTokenExpiry,
@@ -535,6 +536,8 @@ export default function App() {
         resolvedError = 'O navegador bloqueou a janela de login do Google. Libere pop-ups para este endereço e tente novamente.';
       } else if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
         resolvedError = 'Login do Google cancelado antes da conclusão.';
+      } else if (code.startsWith('auth/')) {
+        resolvedError = formatGoogleAuthError(err);
       } else if (message) {
         resolvedError = message;
       }
@@ -805,7 +808,7 @@ export default function App() {
           const msg = err instanceof Error ? err.message : '';
           const code = (err as { code?: string })?.code;
           if (code !== 'auth/popup-closed-by-user' && msg && !msg.toLowerCase().includes('popup-closed')) {
-              addToast(msg);
+              addToast(code?.startsWith('auth/') ? formatGoogleAuthError(err) : msg);
           }
       } finally {
           setAuthBusy(false);

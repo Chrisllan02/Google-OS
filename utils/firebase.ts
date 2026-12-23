@@ -70,7 +70,13 @@ export type GoogleSignInUserLike = Pick<User, 'uid' | 'email' | 'displayName' | 
   providerData?: User['providerData'];
 };
 
-const app = initializeApp(firebaseConfig);
+// VITE_FIREBASE_API_KEY vem do build; o JSON fica só como reserva
+const appConfig = {
+  ...firebaseConfig,
+  apiKey: import.meta.env?.VITE_FIREBASE_API_KEY?.trim() || firebaseConfig.apiKey,
+};
+
+const app = initializeApp(appConfig);
 export const auth = getAuth(app);
 const configuredDbId = (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId;
 export const db: Firestore = configuredDbId ? getFirestore(app, configuredDbId) : getFirestore(app);
@@ -81,7 +87,7 @@ let secondaryAuthInstance: Auth | null = null;
 function getSecondaryGoogleAuth(): Auth {
   if (secondaryAuthInstance) return secondaryAuthInstance;
   const existing = getApps().find((a: FirebaseApp) => a.name === SECONDARY_AUTH_APP_NAME);
-  const secondaryApp = existing ?? initializeApp(firebaseConfig, SECONDARY_AUTH_APP_NAME);
+  const secondaryApp = existing ?? initializeApp(appConfig, SECONDARY_AUTH_APP_NAME);
   try {
     secondaryAuthInstance = initializeAuth(secondaryApp, {
       persistence: inMemoryPersistence,
@@ -96,6 +102,9 @@ function getSecondaryGoogleAuth(): Auth {
 export function formatGoogleAuthError(err: unknown): string {
   const code = typeof err === 'object' && err && 'code' in err ? String((err as { code?: unknown }).code || '') : '';
   const msg = err instanceof Error ? err.message : String(err || '');
+  if (/api-key-not-valid|invalid-api-key|api-key-expired/.test(`${code} ${msg}`)) {
+    return 'O login do Google está sem uma chave válida do Firebase. Atualize VITE_FIREBASE_API_KEY na Vercel e publique de novo.';
+  }
   if (code === 'auth/popup-blocked' || msg.includes('popup-blocked')) {
     return 'O navegador bloqueou a janela de login do Google. Libere pop-ups para este endereço e tente novamente.';
   }
