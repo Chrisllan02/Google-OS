@@ -10,6 +10,7 @@ import {
   UserCircle2,
 } from 'lucide-react';
 import type { ConnectedAccountRecord } from '../utils/accountsStore';
+import { useAccountBadges } from './hub/hubStore';
 
 export interface AccountSwitcherBarProps {
   accounts: ConnectedAccountRecord[];
@@ -48,10 +49,12 @@ export default function AccountSwitcherBar({
   isDarkMode = false,
   busy = false,
   compact = false,
-  countsByAccount,
+  countsByAccount: countsProp,
   allLabel = 'Todas as contas',
   alignRight = false,
 }: AccountSwitcherBarProps) {
+  const badges = useAccountBadges();
+  const countsByAccount = countsProp ?? badges;
   const [open, setOpen] = useState(false);
   const [switchDir, setSwitchDir] = useState<'next' | 'prev'>('next');
   const [hasSwitched, setHasSwitched] = useState(false);
@@ -91,9 +94,7 @@ export default function AccountSwitcherBar({
       ? null
       : accounts.find((acc) => acc.id === selectedAccountId) ?? null;
 
-  const totalCount = countsByAccount
-    ? Object.values(countsByAccount).reduce((sum, n) => sum + (n || 0), 0)
-    : undefined;
+  const totalCount = accounts.reduce((sum, acc) => sum + (countsByAccount[acc.id] || 0), 0);
 
   const triggerClass = isDarkMode
     ? 'bg-white/[0.08] hover:bg-white/[0.13] border-white/15 text-white'
@@ -165,8 +166,8 @@ export default function AccountSwitcherBar({
                 : allLabel}
           </span>
 
-          {typeof totalCount === 'number' && !selectedAccount && totalCount > 0 && (
-            <span className={`text-xs font-semibold tabular-nums ${mutedText}`}>
+          {!selectedAccount && totalCount > 0 && (
+            <span className={`whitespace-nowrap text-xs font-semibold tabular-nums ${mutedText}`}>
               · {totalCount}
             </span>
           )}
@@ -222,7 +223,7 @@ export default function AccountSwitcherBar({
               </div>
             </div>
             <div className="flex items-center gap-2 shrink-0">
-              {typeof totalCount === 'number' && (
+              {totalCount > 0 && (
                 <span className="text-xs font-medium tabular-nums">{totalCount}</span>
               )}
               {selectedAccountId === 'all' && <Check className="w-4 h-4" aria-hidden="true" />}
@@ -241,7 +242,7 @@ export default function AccountSwitcherBar({
               const needsReconnect =
                 account.provider === 'google' &&
                 (account.status === 'disconnected' || account.status === 'permission_needed');
-              const count = countsByAccount?.[account.id];
+              const count = countsByAccount[account.id];
 
               return (
                 <div

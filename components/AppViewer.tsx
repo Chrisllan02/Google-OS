@@ -2,7 +2,6 @@ import React, { Suspense, lazy } from 'react';
 import GoogleLoader from './GoogleLoader';
 import type { ConnectedAccountRecord } from '../utils/accountsStore';
 import type {
-  AppOpenPayload,
   AuroraSettings,
   CalendarEvent,
   ChatSpace,
@@ -12,6 +11,8 @@ import type {
   NoteItem,
   TaskItem,
 } from '../utils/GASBridge';
+
+import type { InitialTarget, OpenApp } from './hub/openTarget';
 
 const UnifiedHubApp = lazy(() => import('./apps/UnifiedHubApp'));
 const ChatApp = lazy(() => import('./apps/ChatApp'));
@@ -32,10 +33,11 @@ const FormsApp = lazy(() => import('./apps/FormsApp'));
 
 interface AppViewerProps {
   type: string;
+  initialTarget?: InitialTarget;
   onClose: () => void;
   data: DashboardData;
   searchQuery?: string;
-  onOpenApp?: (type: string, fileData?: AppOpenPayload) => void;
+  onOpenApp?: OpenApp;
   onUpdateTasks?: (tasks: TaskItem[]) => void;
   onUpdateNotes?: (notes: NoteItem[]) => void;
   onUpdateEvents?: (events: CalendarEvent[]) => void;
@@ -65,6 +67,7 @@ interface AppViewerProps {
 
 export default function AppViewer({
   type,
+  initialTarget,
   onClose,
   data,
   searchQuery,
@@ -107,6 +110,7 @@ export default function AppViewer({
             onClose={onClose}
             data={data}
             onOpenApp={onOpenApp}
+            onAddGoogleAccount={onAddGoogleAccount}
             onUpdateEmails={onUpdateEmails}
             onUpdateEvents={onUpdateEvents}
             onUpdateChatSpaces={onUpdateChatSpaces}
@@ -120,6 +124,7 @@ export default function AppViewer({
       case 'chat':
         return (
           <ChatApp
+            initialTarget={initialTarget}
             onClose={onClose}
             data={data}
             onUpdateChatSpaces={onUpdateChatSpaces}
@@ -158,6 +163,7 @@ export default function AppViewer({
       case 'calendar':
         return (
           <CalendarApp
+            initialTarget={initialTarget}
             onClose={onClose}
             data={data}
             onOpenApp={onOpenApp}

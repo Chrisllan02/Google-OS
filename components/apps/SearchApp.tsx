@@ -32,6 +32,7 @@ import {
 } from '../../utils/searchLogic';
 import type { AppOpenPayload, DashboardData, EmailItem, GroundingSource } from '../../utils/GASBridge';
 import MinimalSelect from '../MinimalSelect';
+import { openFile } from '../hub/openTarget';
 import { getCalendarEventKey } from '../../utils/calendarLogic';
 
 interface SearchAppProps {
@@ -440,12 +441,7 @@ export default function SearchApp({
   };
 
   const openFileItem = (f: DriveItem) => {
-    if (!onOpenApp) return;
-    if (f.type === 'doc' || f.type === 'sheet' || f.type === 'slide') {
-      onOpenApp(f.type, f);
-    } else {
-      onOpenApp('drive', f);
-    }
+    if (onOpenApp) openFile(f, onOpenApp);
   };
 
   const hasQueryOrActiveFilter =
@@ -898,7 +894,7 @@ export default function SearchApp({
                       <button
                         key={getCalendarEventKey(ev)}
                         type="button"
-                        onClick={() => onOpenApp?.('calendar', ev)}
+                        onClick={() => onOpenApp?.('calendar', { event: ev })}
                         className={`${cardClass} p-3.5 rounded-xl border text-left transition-colors flex flex-col gap-1.5`}
                       >
                         <div className="flex justify-between items-start gap-2 w-full">
@@ -960,7 +956,7 @@ export default function SearchApp({
                       <button
                         key={e.id}
                         type="button"
-                        onClick={() => onOpenApp?.('mail', e)}
+                        onClick={() => onOpenApp?.('mail', { initialEmailId: e.id })}
                         className={`${cardClass} px-3.5 sm:px-4 py-3 rounded-xl border text-left transition-colors flex items-center gap-3 sm:gap-4 w-full min-w-0 overflow-hidden`}
                       >
                         <div
@@ -1000,7 +996,7 @@ export default function SearchApp({
                       <button
                         key={t.id}
                         type="button"
-                        onClick={() => onOpenApp?.('tasks', t)}
+                        onClick={() => onOpenApp?.('tasks', { taskId: t.id })}
                         className={`${cardClass} p-3.5 rounded-xl border text-left transition-colors flex flex-col gap-1`}
                       >
                         <div className="flex items-center justify-between gap-2 w-full">

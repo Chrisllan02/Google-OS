@@ -20,6 +20,7 @@ import {
   GoogleApiAuthError,
   fetchDriveFilesRemote,
   isScopeOrPermission401Error,
+  rsvpCalendarEventRemote,
 } from './googleWorkspaceApi';
 
 test('buildRfc2822Base64UrlEmail encodes UTF-8 headers safely without CRLF injection and supports multipart attachments', () => {
@@ -1547,3 +1548,23 @@ test('isScopeOrPermission401Error distinguishes insufficient scope 401 from expi
 
 
 
+
+test('answering an invitation never adds an attendee who was not invited', async () => {
+  const origFetch = globalThis.fetch;
+  const writes: string[] = [];
+  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+    if (init?.method && init.method !== 'GET') writes.push(String(init.body));
+    return new Response(JSON.stringify({ id: 'e1', attendees: [{ email: 'ana@x.test' }] }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  }) as typeof fetch;
+  try {
+    await assert.rejects(rsvpCalendarEventRemote('t', 'primary', 'e1', 'bia@x.test', 'accepted'), /convidados/);
+    assert.equal(writes.length, 0);
+    await rsvpCalendarEventRemote('t', 'primary', 'e1', 'ana@x.test', 'accepted');
+    assert.equal(writes.length, 1);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

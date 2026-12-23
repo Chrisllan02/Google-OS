@@ -155,6 +155,26 @@ export default function TasksApp({
   const tasksRef = useRef(tasks);
   tasksRef.current = tasks;
 
+  // Deep link (palette, feed, notification): show the task in its own account and list.
+  const targetTaskId = (data as { taskId?: string | number } | undefined)?.taskId;
+  const openedTargetRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (targetTaskId === undefined || openedTargetRef.current === String(targetTaskId)) return;
+    const id = String(targetTaskId);
+    const task = tasks.find((t) => String(t.id) === id || (t.subtasks || []).some((sub) => String(sub.id) === id));
+    if (!task) return;
+    openedTargetRef.current = id;
+    setSearchQuery('');
+    setDueFilter('all');
+    setSelectedAccountId(task.accountId ? normalizeAccountId(task.accountId) : 'all');
+    setSelectedView(task.listId || 'default');
+    if (task.completed) setCollapsedCompleted((prev) => ({ ...prev, [task.listId || 'default']: false }));
+    setActiveTask(task);
+    window.setTimeout(() => {
+      document.querySelector(`[data-full-task-id="${CSS.escape(String(task.id))}"]`)?.scrollIntoView({ block: 'center' });
+    }, 100);
+  }, [targetTaskId, tasks]);
+
   const syncTasks = (updated: TaskItem[]) => {
     tasksRef.current = updated;
     setTasks(updated);

@@ -81,9 +81,28 @@ import {
   extractGridFromGoogleSheet,
   fetchCalendarEventsRemote,
   fetchCalendarListRemote,
+  createCalendarRemote,
+  fetchCalendarEventRemote,
+  fetchCalendarInstancesRemote,
+  moveCalendarEventRemote,
+  parseCalendarEventFromGoogle,
+  fetchChatMemberRemote,
   fetchChatMembersRemote,
   fetchChatSpaceMessagesPageRemote,
-  fetchChatSpaceMessagesRemote,
+  addChatMemberRemote,
+  CHAT_ATTACHMENT_MAX_BYTES,
+  type ChatPersonInfo,
+  type RemoteChatMessage,
+  deleteChatReactionRemote,
+  downloadChatDriveFileRemote,
+  downloadChatMediaRemote,
+  fetchGoogleUserIdRemote,
+  fetchPeopleByIdRemote,
+  GoogleApiQuotaError,
+  GoogleChatApiError,
+  isMissingScopeError,
+  listOwnChatReactionsRemote,
+  uploadChatAttachmentRemote,
   fetchChatSpaceReadStateRemote,
   fetchChatSpacesRemote,
   fetchDriveCommentsRemote,
@@ -205,6 +224,13 @@ import {
 } from './driveLogic';
 import {
   buildCrossAccountHoldEvents,
+  findFreeMeetingSlots,
+  changedCalendarFields,
+  mapHexToGoogleColorId,
+  shiftRecurrenceRule,
+  getCalendarEventKey,
+  mergeTimeIntervals,
+  type TimeInterval,
   deduplicateCalendarEvents,
   deduplicateCrossAccountCalendars,
   getBaseCalendarEventId,
@@ -220,13 +246,14 @@ import {
   deduplicateChatSpaces,
   deleteChatMessageFromList,
   editChatMessageInList,
-  isConsumerGmailAddress,
   mergeChatMessages,
   normalizeGoogleChatMessage,
   normalizeGoogleChatSpace,
   parseNamespacedChatSpaceId,
   toggleChatMessageReaction,
   type ChatAccountDiagnostics,
+  setOwnChatReaction,
+  UNNAMED_CHAT_PERSON,
   type ChatMessage as GoogleChatMessage,
   type ChatSpace,
   type ChatSpaceMember,
@@ -280,6 +307,10 @@ export interface GmailSyncResult {
   changed: boolean;
   paused?: boolean;
   error?: string;
+  /** Per account outcome of this run. */
+  syncedAccounts?: string[];
+  failedAccounts?: string[];
+  pausedAccounts?: string[];
 }
 
 interface SnoozeRecord {
@@ -383,7 +414,12 @@ const GMAIL_INBOX_REUSE_TTL_MS = 15_000;
 const GMAIL_MIN_FIRST_PAGE_INBOX = 15;
 
 const REAL_ONLY_MIGRATION_KEY = 'workspace_real_only_v1';
+/** Unsent Chat text, one key per account (written by components/chat/store.ts). */
+export const CHAT_DRAFTS_KEY_PREFIX = 'workspace_chat_drafts_v1::';
 const USER_SESSION_STORE_KEYS = [
+  'workspace_hub_filter_v1',
+  'workspace_hub_notifications_v1',
+  'workspace_hub_notify_prefs_v1',
   'workspace_emails_v2',
   'workspace_labels_v2',
   GMAIL_SYNC_STATE_KEY,
@@ -392,6 +428,7 @@ const USER_SESSION_STORE_KEYS = [
   'workspace_events_v2',
   'workspace_calendars_v2',
   'workspace_calendar_last_sync_v1',
+  'workspace_calendar_colors_v1',
   'workspace_chat_spaces_v1',
   'workspace_chat_messages_v1',
   'workspace_chat_last_sync_v1',
@@ -460,6 +497,7 @@ const CLOUD_SYNC_STORE_KEYS = new Set<string>([
 ]);
 
 const USER_SESSION_KEY_PREFIXES = [
+  CHAT_DRAFTS_KEY_PREFIX,
   'workspace_slides_',
   'workspace_docs_bundle_v2_',
   'workspace_doc_content_',
@@ -932,6 +970,23 @@ class GASBridge {
   private chatAccountDiagnostics = new Map<string, ChatAccountDiagnostics>();
   private chatNextPageTokens = new Map<string, string | undefined>();
   private chatContactsPhotoCache = new Map<string, Map<string, string>>();
+  /** Confirmed Chat user id of each account (digits of users/{id}). */
+  private chatUserIds = new Map<string, string>();
+  private chatSubIds = new Map<string, string>();
+  private chatIdentityLookups = new Map<string, Promise<void>>();
+  private chatIdentityRetryAt = new Map<string, number>();
+  private chatSearchMessages = new Map<string, GoogleChatMessage[]>();
+  private chatSearchLoading = new Map<string, Promise<boolean>>();
+  private calendarRangeErrors = new Set<string>();
+  private chatReadStateCheckedAt = new Map<string, number>();
+  private chatPeople = new Map<string, Map<string, ChatPersonInfo>>();
+  private chatMembers = new Map<string, Awaited<ReturnType<typeof fetchChatMembersRemote>>>();
+  private chatMissingFeatures = new Map<string, Set<string>>();
+  private chatBackoffUntil = new Map<string, number>();
+  private chatSyncInFlight = new Map<string, Promise<boolean>>();
+  /** Events outside the default sync window stay in memory only (storage quota). */
+  private farCalendarEvents: CalendarEvent[] = [];
+  private calendarRanges = new Map<string, Array<{ start: number; end: number; at: number }>>();
   private hydrateInFlight: Promise<DashboardData> | null = null;
   private lastHydratedAt = 0;
   private lastHydratedUid = '';
@@ -1373,6 +1428,17 @@ class GASBridge {
     if (!existing || existing.provider === 'google') {
       this.gmailAccountStates.delete(norm);
       this.chatAccountDiagnostics.delete(norm);
+      this.chatUserIds.delete(norm);
+      this.chatSubIds.delete(norm);
+      this.chatIdentityRetryAt.delete(norm);
+      this.chatSearchMessages.clear();
+      this.calendarRangeErrors.delete(norm);
+      this.chatPeople.delete(norm);
+      this.chatMissingFeatures.delete(norm);
+      this.chatBackoffUntil.delete(norm);
+      this.chatContactsPhotoCache.delete(norm);
+      this.calendarRanges.delete(norm);
+      this.farCalendarEvents = this.farCalendarEvents.filter((ev) => normalizeAccountId(ev.accountId || '') !== norm);
       this.persistGmailSyncState();
     }
 
@@ -1411,6 +1477,12 @@ class GASBridge {
         (sp) => normalizeAccountId(sp.accountId || sp.accountEmail || '') !== norm,
       );
       this.writeStoreLocalOnly('workspace_chat_spaces_v1', remainingSpaces);
+    }
+
+    try {
+      localStorage.removeItem(CHAT_DRAFTS_KEY_PREFIX + norm);
+    } catch {
+      /* ignore storage errors */
     }
 
     const storedChatMessages = this.readStore<Record<string, GoogleChatMessage[]>>('workspace_chat_messages_v1', {});
@@ -1560,6 +1632,18 @@ class GASBridge {
     this.chatAccountDiagnostics.clear();
     this.chatNextPageTokens.clear();
     this.chatContactsPhotoCache.clear();
+    this.chatUserIds.clear();
+    this.chatSubIds.clear();
+    this.chatIdentityRetryAt.clear();
+    this.chatSearchMessages.clear();
+    this.calendarRangeErrors.clear();
+    this.chatReadStateCheckedAt.clear();
+    this.chatPeople.clear();
+    this.chatMembers.clear();
+    this.chatMissingFeatures.clear();
+    this.chatBackoffUntil.clear();
+    this.farCalendarEvents = [];
+    this.calendarRanges.clear();
     this.remoteVersions.clear();
     this.sheetExtents.clear();
     this.ownWrites.clear();
@@ -1916,6 +2000,7 @@ class GASBridge {
     accounts: ConnectedAccountRecord[];
     lastSyncAt: number | null;
     isDemoMode: boolean;
+    rangeErrors: Array<{ accountId: string; accountEmail: string }>;
   } {
     const accounts = this.getConnectedAccounts({ capability: 'calendar' });
     const connectedIds = getConnectedAccountIds();
@@ -1929,6 +2014,10 @@ class GASBridge {
       accounts,
       lastSyncAt: typeof lastSync === 'number' && Number.isFinite(lastSync) ? lastSync : null,
       isDemoMode: connectedIds.length === 0 && !token && this.shouldUseDemoCalendar(),
+      rangeErrors: Array.from(this.calendarRangeErrors, (accountId) => ({
+        accountId,
+        accountEmail: this.resolveAccountEmail(accountId) || accountId,
+      })),
     };
   }
 
@@ -1957,6 +2046,8 @@ class GASBridge {
     events: CalendarEvent[];
     syncedAt: number;
     connected: boolean;
+    syncedAccounts?: string[];
+    failedAccounts?: string[];
   }> {
     const connectedIds = getConnectedAccountIds();
     const normTarget = targetAccountId && targetAccountId !== 'all' ? normalizeAccountId(targetAccountId) : '';
@@ -1989,15 +2080,16 @@ class GASBridge {
       taggedCals: CalendarListEntry[];
     }> = [];
 
-    for (const accId of accountsToSync) {
+    const localColors = this.readStore<Record<string, string>>('workspace_calendar_colors_v1', {});
+    await Promise.all(accountsToSync.map(async (accId) => {
       const token = getWorkspaceAccessToken(accId);
-      if (!token) continue;
+      if (!token) return;
       const rec = storedAccounts.find((a) => a.id === accId);
       const accountEmail = rec?.email || accId;
       const accountColor = rec?.color || pickAccountColor(accId, storedAccounts);
 
       const remoteCalendars = await fetchCalendarListRemote(token).catch(() => null);
-      if (!remoteCalendars) continue;
+      if (!remoteCalendars) return;
       syncedAccountSet.add(accId);
       const rawCals: CalendarListEntry[] =
         remoteCalendars.length > 0
@@ -2013,7 +2105,8 @@ class GASBridge {
             ];
 
       const taggedCals = rawCals.map((cal) => {
-        const tagged = tagCalendarWithAccount(cal, { accountId: accId, accountEmail, accountColor });
+        const base = tagCalendarWithAccount(cal, { accountId: accId, accountEmail, accountColor });
+        const tagged = localColors[base.id] ? { ...base, color: localColors[base.id] } : base;
         const prevChecked = checkedByCalId.get(tagged.id);
         return prevChecked !== undefined ? { ...tagged, checked: prevChecked } : tagged;
       });
@@ -2025,20 +2118,20 @@ class GASBridge {
         rawCals,
         taggedCals,
       });
-    }
+    }));
 
     const allFetchedTagged = collectedAccountCalendars.flatMap((entry) => entry.taggedCals);
     const winningIds = new Set(deduplicateCrossAccountCalendars(allFetchedTagged).map((c) => c.id));
 
     const freshEvents: CalendarEvent[] = [];
-    for (const entry of collectedAccountCalendars) {
+    await Promise.all(collectedAccountCalendars.map(async (entry) => {
       const winningRawCalIds = new Set(
         entry.taggedCals
           .filter((tc) => winningIds.has(tc.id))
           .map((tc) => tc.rawCalendarId || parseNamespacedCalendarId(tc.id).rawCalendarId),
       );
       const calsToFetch = entry.rawCals.filter((c) => winningRawCalIds.has(c.id));
-      if (calsToFetch.length === 0) continue;
+      if (calsToFetch.length === 0) return;
       const remoteEvents = await fetchCalendarEventsRemote(
         entry.token,
         calsToFetch.map((c) => ({ ...c, checked: true })),
@@ -2055,7 +2148,7 @@ class GASBridge {
         }),
       );
       freshEvents.push(...taggedEvents);
-    }
+    }));
 
     // An account may have been removed while its requests were in flight.
     const stillConnected = (item: { accountId?: string }) => !item.accountId || !isAccountRemoved(item.accountId);
@@ -2085,7 +2178,28 @@ class GASBridge {
     this.writeStoreLocalOnly('workspace_calendars_v2', mergedCalendars);
     this.writeStoreLocalOnly('workspace_events_v2', mergedEvents);
     this.writeStoreLocalOnly('workspace_calendar_last_sync_v1', syncedAt);
-    return { calendars: mergedCalendars, events: mergedEvents, syncedAt, connected: true };
+    const window = this.calendarWindow();
+    const freshKeys = new Set(freshEvents.map((ev) => getCalendarEventKey(ev)));
+    this.farCalendarEvents = this.farCalendarEvents.filter((ev) => {
+      const accId = this.eventAccountId(ev);
+      if (!syncedAccountSet.has(accId)) return true;
+      if (freshKeys.has(getCalendarEventKey(ev))) return false;
+      const failed = failedCalendars.has(`${accId}::${parseNamespacedCalendarId(ev.calendarId).rawCalendarId}`);
+      return failed || !(Date.parse(ev.start) < window.end && Date.parse(ev.end) > window.start);
+    });
+    for (const accId of syncedAccountSet) {
+      if (!Array.from(failedCalendars).some((key) => key.startsWith(`${accId}::`))) {
+        this.rememberCalendarRange(accId, window.start, window.end);
+      }
+    }
+    return {
+      calendars: mergedCalendars,
+      events: await this.getAllEvents(),
+      syncedAt,
+      connected: true,
+      syncedAccounts: Array.from(syncedAccountSet),
+      failedAccounts: accountsToSync.filter((id) => !syncedAccountSet.has(id)),
+    };
   }
 
   async getCalendars(): Promise<CalendarListEntry[]> {
@@ -2133,7 +2247,27 @@ class GASBridge {
     this.writeStore('workspace_calendars_v2', calendars);
     return Promise.resolve(true);
   }
-  async getAllEvents(): Promise<CalendarEvent[]> {
+  private calendarWindow(): { start: number; end: number } {
+    return { start: Date.now() - 30 * 86400000, end: Date.now() + 90 * 86400000 };
+  }
+  private storeCalendarEvents(events: CalendarEvent[], localOnly = false): void {
+    const window = this.calendarWindow();
+    const persisted: CalendarEvent[] = [];
+    const far: CalendarEvent[] = [];
+    for (const ev of deduplicateCalendarEvents(events)) {
+      const outside = Date.parse(ev.end) < window.start || Date.parse(ev.start) > window.end;
+      (outside && ev.accountId && !ev.id.startsWith('ev_') ? far : persisted).push(ev);
+    }
+    this.farCalendarEvents = far;
+    if (localOnly) this.writeStoreLocalOnly('workspace_events_v2', persisted);
+    else this.writeStore('workspace_events_v2', persisted);
+  }
+  private rememberCalendarRange(accId: string, start: number, end: number): void {
+    const fresh = (this.calendarRanges.get(accId) || []).filter((r) => Date.now() - r.at < 5 * 60_000);
+    this.calendarRanges.set(accId, [...fresh, { start, end, at: Date.now() }]);
+  }
+  /** Synchronous so a writer can re-read and store with no await in between. */
+  private currentCalendarEvents(): CalendarEvent[] {
     if (this.hasStoreKey('workspace_events_v2')) {
       const stored = this.readStore<CalendarEvent[]>('workspace_events_v2', []);
       const realOnly = stored.filter(
@@ -2142,12 +2276,15 @@ class GASBridge {
       if (realOnly.length !== stored.length) {
         this.writeStoreLocalOnly('workspace_events_v2', realOnly);
       }
-      return Promise.resolve(deduplicateCalendarEvents(realOnly));
+      return deduplicateCalendarEvents([...realOnly, ...this.farCalendarEvents]);
     }
-    return Promise.resolve([]);
+    return this.farCalendarEvents;
+  }
+  async getAllEvents(): Promise<CalendarEvent[]> {
+    return this.currentCalendarEvents();
   }
   async saveAllEvents(events: CalendarEvent[]): Promise<boolean> {
-    this.writeStore('workspace_events_v2', deduplicateCalendarEvents(events));
+    this.storeCalendarEvents(events);
     return Promise.resolve(true);
   }
   async getEvents(calendarId: string, start: string, end: string): Promise<CalendarEvent[]> {
@@ -2215,13 +2352,14 @@ class GASBridge {
     };
     const isLocalCalendar = ctx.rawCalendarId.startsWith('cal_');
     if (!isLocalCalendar) this.requireToken(data.accountId || data.accountEmail || parseNamespacedCalendarId(data.calendarId).accountId);
+    delete newEvent.alsoInAccounts;
+    delete newEvent.recurringEventId;
     if (ctx.token && !isLocalCalendar) {
-      const ok = await confirmWorkspaceAction({
-        title: 'Criar evento na Google Agenda?',
-        description: `O evento "${newEvent.title}" será criado na conta ${ctx.accountEmail || 'Google Calendar'}.`,
-        confirmLabel: 'Criar evento',
-      });
-      if (!ok) return { success: false };
+      if (this.hasOtherGuests(newEvent.guests, ctx.accountEmail)) {
+        const sendUpdates = data.sendUpdates || 'all';
+        if (!(await this.confirmGuestWrite('Criar', newEvent.title, ctx.accountEmail, sendUpdates))) return { success: false };
+        newEvent.sendUpdates = sendUpdates;
+      }
       const remoteEv = await createCalendarEventRemote(ctx.token, {
         ...newEvent,
         calendarId: ctx.rawCalendarId,
@@ -2235,10 +2373,225 @@ class GASBridge {
         },
       );
     }
-    const next = deduplicateCalendarEvents([newEvent, ...all.filter((e) => e.id !== newEvent.id)]);
-    this.writeStore('workspace_events_v2', next);
-    return Promise.resolve({ success: true, id: newEvent.id, meetLink: newEvent.meetLink, event: newEvent });
+    const repeats = Boolean(newEvent.recurrence?.length) || Boolean(data.recurrenceRule && data.recurrenceRule !== 'none');
+    if (ctx.token && !isLocalCalendar && repeats) {
+      // The series itself is not an event on screen: only its occurrences are kept.
+      const instances = await this.reloadSeries(ctx.token, ctx, ctx.rawCalendarId, newEvent.id, newEvent.color);
+      const first = instances.find((ev) => Date.parse(ev.start) >= Date.parse(newEvent.start)) || instances[0];
+      return { success: true, id: newEvent.id, meetLink: newEvent.meetLink, event: first || newEvent };
+    }
+    this.storeCalendarEvents([newEvent, ...this.currentCalendarEvents().filter((e) => !(e.id === newEvent.id && this.sameEventAccount(e, newEvent)))]);
+    return { success: true, id: newEvent.id, meetLink: newEvent.meetLink, event: newEvent };
   }
+  private isSeriesMaster(ev: CalendarEvent): boolean {
+    return !this.isLocalEvent(ev) && Boolean(ev.recurrence?.length) && !ev.recurringEventId;
+  }
+  /** Replaces whatever is cached of a series with its occurrences as Google has them now. */
+  private async reloadSeries(
+    token: string,
+    account: { accountId: string; accountEmail: string; accountColor?: string },
+    calendarId: string,
+    seriesId: string,
+    color?: string,
+  ): Promise<CalendarEvent[]> {
+    const accId = normalizeAccountId(account.accountId);
+    this.calendarRanges.delete(accId);
+    const window = this.calendarWindow();
+    const found = await fetchCalendarInstancesRemote(
+      token,
+      calendarId,
+      seriesId,
+      new Date(window.start).toISOString(),
+      new Date(window.end).toISOString(),
+      color,
+    ).catch(() => null);
+    if (isAccountRemoved(accId)) return [];
+    const instances = (found || []).map((ev) => tagEventWithAccount(ev, account));
+    this.storeCalendarEvents([
+      ...instances,
+      ...this.currentCalendarEvents().filter(
+        (ev) =>
+          this.eventAccountId(ev) !== accId || (ev.id !== seriesId && !(found && ev.recurringEventId === seriesId)),
+      ),
+    ]);
+    return instances;
+  }
+  /** "Only this one" on a series held as one event means the occurrence on the date shown. */
+  private async occurrenceOfMaster(token: string, master: CalendarEvent, calendarId: string): Promise<CalendarEvent> {
+    const start = Date.parse(master.start);
+    const found = await fetchCalendarInstancesRemote(
+      token,
+      calendarId,
+      master.id,
+      new Date(start - 60_000).toISOString(),
+      new Date(Date.parse(master.end) + 60_000).toISOString(),
+    );
+    const match = found.find((ev) => Date.parse(ev.start) === start);
+    if (!match) throw new Error('Atualize a agenda e escolha a repetição de novo.');
+    return {
+      ...match,
+      recurringEventId: master.id,
+      calendarId: master.calendarId,
+      rawCalendarId: calendarId,
+      accountId: master.accountId,
+      accountEmail: master.accountEmail,
+      accountColor: master.accountColor,
+    };
+  }
+  private sameEventAccount(a: CalendarEvent, b: CalendarEvent): boolean {
+    return this.eventAccountId(a) === this.eventAccountId(b);
+  }
+  private eventAccountId(ev: Pick<CalendarEvent, 'accountId' | 'accountEmail' | 'calendarId'>): string {
+    return normalizeAccountId(ev.accountId || ev.accountEmail || parseNamespacedCalendarId(ev.calendarId).accountId);
+  }
+  /** The same Google id exists in every invited account: the account decides which copy is meant. */
+  private findCalendarEvent(
+    all: CalendarEvent[],
+    id: string,
+    accountId?: string,
+    calendarId?: string,
+  ): CalendarEvent | undefined {
+    const baseId = getBaseCalendarEventId(id);
+    const parsed = parseNamespacedCalendarId(calendarId);
+    const account = accountId && accountId !== 'all' ? normalizeAccountId(accountId) : parsed.accountId;
+    let matches = all.filter((ev) => ev.id === id || ev.id === baseId);
+    if (account) matches = matches.filter((ev) => !this.eventAccountId(ev) || this.eventAccountId(ev) === account);
+    const inCalendar = calendarId
+      ? matches.find((ev) => parseNamespacedCalendarId(ev.calendarId).rawCalendarId === parsed.rawCalendarId)
+      : undefined;
+    const preferred = normalizeAccountId(getDefaultGoogleAccountId() || '');
+    return inCalendar || matches.find((ev) => this.eventAccountId(ev) === preferred) || matches[0];
+  }
+  private isLocalEvent(ev: CalendarEvent): boolean {
+    return (
+      Boolean(ev.isDemo) ||
+      ev.id.startsWith('ev_') ||
+      ev.id.startsWith('demo_') ||
+      parseNamespacedCalendarId(ev.calendarId).rawCalendarId.startsWith('cal_')
+    );
+  }
+  private hasOtherGuests(guests: CalendarEvent['guests'], ownEmail?: string): boolean {
+    const own = (ownEmail || '').toLowerCase();
+    return (guests || []).some((g) => g.email?.includes('@') && g.email.toLowerCase() !== own);
+  }
+  private confirmGuestWrite(
+    verb: string,
+    title: string,
+    accountEmail: string,
+    sendUpdates: CalendarEvent['sendUpdates'],
+  ): Promise<boolean> {
+    return confirmWorkspaceAction({
+      title: `${verb} evento com convidados?`,
+      description: `"${title}" na conta ${accountEmail}. ${
+        sendUpdates === 'none' ? 'Nenhum convite será enviado.' : 'Os convidados receberão convites por e-mail.'
+      }`,
+      confirmLabel: `${verb} evento`,
+    });
+  }
+
+  /** Loads what is missing for the visible period and returns its events. */
+  async ensureCalendarRange(startIso: string, endIso: string, accountId?: string): Promise<CalendarEvent[]> {
+    const start = Date.parse(startIso);
+    const end = Date.parse(endIso);
+    if (!(end > start)) return [];
+    const norm = accountId && accountId !== 'all' ? normalizeAccountId(accountId) : '';
+    const accounts = (norm ? [norm] : getConnectedAccountIds()).filter((id) => getWorkspaceAccessToken(id));
+    const storedAccounts = this.getConnectedAccounts({ capability: 'calendar' });
+    const missing = accounts.filter((accId) => {
+      const fresh = (this.calendarRanges.get(accId) || []).filter((r) => Date.now() - r.at < 5 * 60_000);
+      return !mergeTimeIntervals(fresh).some((r) => r.start <= start && r.end >= end);
+    });
+    let failures = 0;
+    let lastError: unknown;
+
+    await Promise.all(
+      missing.map(async (accId) => {
+        const token = getWorkspaceAccessToken(accId)!;
+        const rec = storedAccounts.find((a) => a.id === accId);
+        const account = {
+          accountId: accId,
+          accountEmail: rec?.email || accId,
+          accountColor: rec?.color || pickAccountColor(accId, storedAccounts),
+        };
+        try {
+          const own = this.readStore<CalendarListEntry[]>('workspace_calendars_v2', []).filter(
+            (c) => normalizeAccountId(c.accountId || parseNamespacedCalendarId(c.id).accountId) === accId,
+          );
+          const calendars = own.length
+            ? own.map((c) => ({ ...c, id: c.rawCalendarId || parseNamespacedCalendarId(c.id).rawCalendarId }))
+            : await fetchCalendarListRemote(token);
+          const failed = new Set<string>();
+          const remote = await fetchCalendarEventsRemote(
+            token,
+            calendars.filter((c) => !c.id.startsWith('cal_')).map((c) => ({ ...c, checked: true })),
+            { timeMin: startIso, timeMax: endIso, maxPages: 40, onCalendarError: (id) => failed.add(id) },
+          );
+          if (isAccountRemoved(accId)) return;
+          const fetched = remote.map((ev) => tagEventWithAccount(ev, account));
+          const reloaded = new Set(
+            calendars.filter((c) => !failed.has(c.id) && !c.id.startsWith('cal_')).map((c) => c.id),
+          );
+          const fetchedKeys = new Set(fetched.map((ev) => getCalendarEventKey(ev)));
+          const kept = this.currentCalendarEvents().filter((ev) => !fetchedKeys.has(getCalendarEventKey(ev))).filter(
+            (ev) =>
+              this.eventAccountId(ev) !== accId ||
+              ev.id.startsWith('ev_') ||
+              !reloaded.has(parseNamespacedCalendarId(ev.calendarId).rawCalendarId) ||
+              !(Date.parse(ev.start) < end && Date.parse(ev.end) > start),
+          );
+          this.storeCalendarEvents([...fetched, ...kept], true);
+          if (failed.size === 0) {
+            this.calendarRangeErrors.delete(accId);
+            this.rememberCalendarRange(accId, start, end);
+          } else {
+            this.calendarRangeErrors.add(accId);
+            if (failed.size === calendars.length) failures += 1;
+          }
+        } catch (err) {
+          this.calendarRangeErrors.add(accId);
+          failures += 1;
+          lastError = err;
+        }
+      }),
+    );
+
+    if (missing.length > 0 && failures === accounts.length) {
+      throw lastError instanceof Error ? lastError : new Error('Não foi possível carregar a agenda deste período.');
+    }
+    return (await this.getAllEvents()).filter(
+      (ev) => (!norm || this.eventAccountId(ev) === norm) && Date.parse(ev.start) < end && Date.parse(ev.end) > start,
+    );
+  }
+
+  /** Free/busy seen by any own account. An address nobody could read is unknown, never free. */
+  private async readFreeBusy(
+    start: string,
+    end: string,
+    emails: string[],
+  ): Promise<{ busy: Map<string, TimeInterval[]>; unknown: string[]; queried: boolean }> {
+    const busy = new Map<string, TimeInterval[]>();
+    let queried = false;
+    await Promise.all(
+      getAllConnectedGoogleTokens().map(async (entry) => {
+        for (let i = 0; i < emails.length; i += 50) {
+          const chunk = emails.slice(i, i + 50);
+          const result = await queryCalendarFreeBusyRemote(entry.token, start, end, chunk).catch(() => null);
+          if (!result) continue;
+          queried = true;
+          for (const email of chunk) {
+            const calendar = result.calendars?.[email] as
+              | { busy?: Array<{ start: string; end: string }>; errors?: unknown[] }
+              | undefined;
+            if (!calendar || calendar.errors?.length) continue;
+            const intervals = (calendar.busy || []).map((b) => ({ start: Date.parse(b.start), end: Date.parse(b.end) }));
+            busy.set(email, mergeTimeIntervals([...(busy.get(email) || []), ...intervals]));
+          }
+        }
+      }),
+    );
+    return { busy, unknown: emails.filter((e) => !busy.has(e)), queried };
+  }
+
   async checkFreeBusy(
     start: string,
     end: string,
@@ -2247,162 +2600,482 @@ class GASBridge {
     success: boolean;
     busyByEmail: Record<string, Array<{ start: string; end: string }>>;
     hasConflicts: boolean;
+    unknown: string[];
   }> {
     const cleanEmails = Array.from(new Set(emails.map((e) => e.trim()).filter((e) => e.includes('@'))));
-    const connectedTokens = getAllConnectedGoogleTokens();
     const busyByEmail: Record<string, Array<{ start: string; end: string }>> = {};
+    const iso = (i: TimeInterval) => ({ start: new Date(i.start).toISOString(), end: new Date(i.end).toISOString() });
     let hasConflicts = false;
-    let remoteQueried = false;
 
-    if (connectedTokens.length > 0 && cleanEmails.length > 0) {
-      const settled = await Promise.allSettled(
-        connectedTokens.map(async (entry) => {
-          const targets = Array.from(new Set([entry.email, ...cleanEmails].filter(Boolean)));
-          return queryCalendarFreeBusyRemote(entry.token, start, end, targets);
-        }),
-      );
-      for (const res of settled) {
-        if (res.status !== 'fulfilled') continue;
-        remoteQueried = true;
-        for (const email of cleanEmails) {
-          const busy = res.value.calendars?.[email]?.busy || [];
-          if (busy.length > 0) {
-            busyByEmail[email] = [...(busyByEmail[email] || []), ...busy];
-            hasConflicts = true;
-          } else if (!busyByEmail[email]) {
-            busyByEmail[email] = [];
-          }
-        }
+    if (getAllConnectedGoogleTokens().length > 0 && cleanEmails.length > 0) {
+      const { busy, unknown, queried } = await this.readFreeBusy(start, end, cleanEmails);
+      for (const [email, intervals] of busy) {
+        busyByEmail[email] = intervals.map(iso);
+        if (intervals.length > 0) hasConflicts = true;
       }
-      if (remoteQueried) {
-        return { success: true, busyByEmail, hasConflicts };
-      }
+      return { success: queried, busyByEmail, hasConflicts, unknown };
     }
 
     const all = await this.getAllEvents();
     const sMs = new Date(start).getTime();
     const eMs = new Date(end).getTime();
+    const unknown: string[] = [];
     for (const email of cleanEmails) {
       const lower = email.toLowerCase();
+      const own = lower === (this.cloudUser?.email || '').toLowerCase();
       const overlaps = all
         .filter((ev) => {
           if (ev.busyStatus === 'free') return false;
-          const evS = new Date(ev.start).getTime();
-          const evE = new Date(ev.end).getTime();
-          const overlapsTime = evS < eMs && evE > sMs;
+          const overlapsTime = new Date(ev.start).getTime() < eMs && new Date(ev.end).getTime() > sMs;
           const involvesGuest =
-            lower === (this.cloudUser?.email || '').toLowerCase() ||
+            own ||
             lower === (ev.accountEmail || '').toLowerCase() ||
             (ev.guests || []).some((g) => g.email?.toLowerCase() === lower);
           return overlapsTime && involvesGuest;
         })
         .map((ev) => ({ start: ev.start, end: ev.end }));
+      // Without a connection only what is already on this device is known.
+      if (!own) unknown.push(email);
       busyByEmail[email] = overlaps;
       if (overlaps.length > 0) hasConflicts = true;
     }
-    return { success: true, busyByEmail, hasConflicts };
+    return { success: true, busyByEmail, hasConflicts, unknown };
   }
+
+  async suggestMeetingTimes(input: {
+    emails: string[];
+    durationMin: number;
+    fromIso: string;
+    toIso: string;
+    workHours?: { start: number; end: number };
+    includeWeekends?: boolean;
+  }): Promise<{ slots: Array<{ start: string; end: string }>; unknown: string[] }> {
+    const guests = input.emails.map((e) => e.trim().toLowerCase()).filter((e) => e.includes('@'));
+    const own = getAllConnectedGoogleTokens().map((t) => (t.email || '').toLowerCase()).filter((e) => e.includes('@'));
+    const { busy, unknown, queried } = await this.readFreeBusy(
+      input.fromIso,
+      input.toIso,
+      Array.from(new Set([...own, ...guests])),
+    );
+    if (!queried) throw new Error('Não foi possível consultar as agendas. Reconecte a conta e tente de novo.');
+    const slots = findFreeMeetingSlots(
+      Array.from(busy.values()).flat(),
+      Math.max(Date.parse(input.fromIso), Date.now()),
+      Date.parse(input.toIso),
+      Math.max(5, input.durationMin) * 60_000,
+      20,
+      { workHours: input.workHours, includeWeekends: input.includeWeekends },
+    );
+    return {
+      slots: slots.map((s) => ({ start: new Date(s.start).toISOString(), end: new Date(s.end).toISOString() })),
+      unknown,
+    };
+  }
+
   async updateCalendarEvent(
     data: Partial<CalendarEvent>,
+    opts?: { scope?: 'this' | 'all' },
   ): Promise<{ success: boolean; event?: CalendarEvent }> {
     const all = await this.getAllEvents();
-    const baseId = data.id ? getBaseCalendarEventId(data.id) : '';
-    let updatedEvent: CalendarEvent | undefined;
-    const next = all.map((ev) => {
-      if (ev.id !== data.id && ev.id !== baseId) return ev;
-      updatedEvent = {
-        ...ev,
-        ...data,
-        id: ev.id,
-        start: data.start ? new Date(data.start).toISOString() : ev.start,
-        end: data.end ? new Date(data.end).toISOString() : ev.end,
-      };
-      return updatedEvent;
-    });
-    const ctx = this.resolveCalendarAccountContext(
-      updatedEvent?.accountId || updatedEvent?.accountEmail || data.accountId,
-      updatedEvent?.calendarId || data.calendarId,
-    );
-    const isLocalOnly =
-      !updatedEvent || updatedEvent.isDemo || updatedEvent.id.startsWith('ev_') || updatedEvent.id.startsWith('demo_');
+    let target = data.id ? this.findCalendarEvent(all, data.id, data.accountId, data.calendarId) : undefined;
+    if (!target) throw new Error('Evento não encontrado nesta conta. Atualize a agenda.');
+    const accId = this.eventAccountId(target);
+    const ctx = this.resolveCalendarAccountContext(accId || undefined, target.calendarId);
+    const isLocalOnly = this.isLocalEvent(target);
     if (!isLocalOnly) this.requireToken(ctx.accountId);
-    if (ctx.token && updatedEvent && !isLocalOnly) {
-      const ok = await confirmWorkspaceAction({
-        title: 'Atualizar evento na Google Agenda?',
-        description: `As alterações em "${updatedEvent.title}" serão salvas na conta ${ctx.accountEmail || 'Google Calendar'}.`,
-        confirmLabel: 'Atualizar evento',
-      });
-      if (!ok) return { success: false };
-      await updateCalendarEventRemote(ctx.token, {
-        ...updatedEvent,
-        calendarId: updatedEvent.rawCalendarId || ctx.rawCalendarId,
-      });
+    const calendarId = target.rawCalendarId || ctx.rawCalendarId;
+    const master = this.isSeriesMaster(target) ? target : undefined;
+    if (master && opts?.scope !== 'all' && ctx.token) {
+      target = await this.occurrenceOfMaster(ctx.token, master, calendarId);
     }
-    this.writeStore('workspace_events_v2', deduplicateCalendarEvents(next));
-    return Promise.resolve({ success: true, event: updatedEvent });
+    const changed = changedCalendarFields(target, data);
+    const updatedEvent: CalendarEvent = {
+      ...target,
+      ...data,
+      // Identity never changes here: moveEvent changes account or calendar.
+      id: target.id,
+      accountId: target.accountId,
+      accountEmail: target.accountEmail,
+      accountColor: target.accountColor,
+      calendarId: target.calendarId,
+      rawCalendarId: target.rawCalendarId,
+      recurringEventId: target.recurringEventId,
+      start: data.start ? new Date(data.start).toISOString() : target.start,
+      end: data.end ? new Date(data.end).toISOString() : target.end,
+    };
+    // A new colour wins over the id the event carried.
+    if (changed.has('color') && !changed.has('colorId')) updatedEvent.colorId = mapHexToGoogleColorId(updatedEvent.color);
+    const seriesId = opts?.scope === 'all' ? target.recurringEventId || master?.id : undefined;
+    const startShift = Date.parse(updatedEvent.start) - Date.parse(target.start);
+    const endShift = Date.parse(updatedEvent.end) - Date.parse(target.end);
+    let ruleChanged = ['recurrence', 'recurrenceRule', 'recurrenceUntil'].some((key) => changed.has(key));
+
+    if (ctx.token && !isLocalOnly && changed.size > 0) {
+      let remote: CalendarEvent = {
+        ...updatedEvent,
+        calendarId,
+        guests: changed.has('guests') ? updatedEvent.guests : undefined,
+      };
+      if (seriesId) {
+        // Start from the series itself so the clicked occurrence's date never replaces it.
+        const series = parseCalendarEventFromGoogle(
+          await fetchCalendarEventRemote(ctx.token, calendarId, seriesId),
+          calendarId,
+        );
+        remote = {
+          ...series,
+          ...data,
+          id: seriesId,
+          calendarId,
+          guests: remote.guests,
+          colorId: updatedEvent.colorId,
+          timeZone: data.timeZone || series.timeZone,
+          start: new Date(Date.parse(series.start) + startShift).toISOString(),
+          end: new Date(Date.parse(series.end) + endShift).toISOString(),
+        } as CalendarEvent;
+        if (!ruleChanged && startShift !== 0) {
+          const rewritten = shiftRecurrenceRule(series.recurrence, series.start, remote.start, series.timeZone);
+          if (rewritten) {
+            remote.recurrence = rewritten;
+            changed.add('recurrence');
+            ruleChanged = true;
+          } else {
+            remote.recurrence = undefined;
+            remote.recurrenceRule = undefined;
+          }
+        }
+      }
+      if (!ruleChanged) {
+        remote.recurrence = undefined;
+        remote.recurrenceRule = undefined;
+      }
+      remote.sendUpdates = data.sendUpdates;
+      if (this.hasOtherGuests(updatedEvent.guests, ctx.accountEmail)) {
+        remote.sendUpdates = data.sendUpdates || 'all';
+        if (!(await this.confirmGuestWrite('Atualizar', updatedEvent.title, ctx.accountEmail, remote.sendUpdates))) {
+          return { success: false };
+        }
+      }
+      await updateCalendarEventRemote(ctx.token, remote, changed);
+    }
+
+    const { id: _id, start: _start, end: _end, calendarId: _cal, accountId: _acc, ...shared } = data;
+    const next = this.currentCalendarEvents().map((ev) => {
+      if (this.eventAccountId(ev) !== accId) return ev;
+      if (ev.id === target.id) return updatedEvent;
+      if (!seriesId || ev.recurringEventId !== seriesId) return ev;
+      return {
+        ...ev,
+        ...shared,
+        start: new Date(Date.parse(ev.start) + startShift).toISOString(),
+        end: new Date(Date.parse(ev.end) + endShift).toISOString(),
+      };
+    });
+    this.storeCalendarEvents(next);
+    if (ctx.token && !isLocalOnly && (master || (seriesId && ruleChanged))) {
+      await this.reloadSeries(ctx.token, ctx, calendarId, seriesId || master!.id, target.color);
+    } else if (seriesId || ruleChanged) {
+      this.calendarRanges.delete(accId);
+    }
+    return { success: true, event: updatedEvent };
   }
-  async deleteCalendarEvent(id: string, calendarId?: string): Promise<boolean> {
+
+  async deleteCalendarEvent(
+    id: string,
+    calendarId?: string,
+    opts?: { accountId?: string; scope?: 'this' | 'all' },
+  ): Promise<boolean> {
     const all = await this.getAllEvents();
-    const baseId = getBaseCalendarEventId(id);
-    const target = all.find((ev) => ev.id === id || ev.id === baseId);
-    const ctx = this.resolveCalendarAccountContext(
-      target?.accountId || target?.accountEmail,
-      calendarId || target?.calendarId,
-    );
-    const isLocalOnly = !target || target.isDemo || target.id.startsWith('ev_') || target.id.startsWith('demo_');
+    let target = this.findCalendarEvent(all, id, opts?.accountId, calendarId);
+    if (!target) return false;
+    const accId = this.eventAccountId(target);
+    const ctx = this.resolveCalendarAccountContext(accId || undefined, target.calendarId);
+    const isLocalOnly = this.isLocalEvent(target);
     if (!isLocalOnly) this.requireToken(ctx.accountId);
-    if (ctx.token && target && !isLocalOnly) {
+    const master = this.isSeriesMaster(target) ? target : undefined;
+    if (master && opts?.scope !== 'all' && ctx.token) {
+      target = await this.occurrenceOfMaster(ctx.token, master, target.rawCalendarId || ctx.rawCalendarId);
+    }
+    const seriesId = opts?.scope === 'all' ? target.recurringEventId || master?.id : undefined;
+    if (ctx.token && !isLocalOnly) {
+      const invited = this.hasOtherGuests(target.guests, ctx.accountEmail);
       const ok = await confirmWorkspaceAction({
         title: 'Excluir evento da Google Agenda?',
-        description: `O evento "${target.title}" será removido permanentemente da conta ${ctx.accountEmail || 'Google Calendar'}.`,
+        description: `${seriesId ? 'Todas as repetições de' : 'O evento'} "${target.title}" na conta ${
+          ctx.accountEmail || 'Google Calendar'
+        }.${invited ? ' Os convidados serão avisados.' : ''}`,
         confirmLabel: 'Excluir evento',
         danger: true,
       });
       if (!ok) return false;
-      await deleteCalendarEventRemote(ctx.token, target.id, target.rawCalendarId || ctx.rawCalendarId);
+      await deleteCalendarEventRemote(
+        ctx.token,
+        seriesId || target.id,
+        target.rawCalendarId || ctx.rawCalendarId,
+        invited ? 'all' : undefined,
+      );
     }
-    const next = all.filter((ev) => ev.id !== id && ev.id !== baseId);
+    const next = this.currentCalendarEvents().filter(
+      (ev) =>
+        this.eventAccountId(ev) !== accId ||
+        (ev.id !== target.id && !(seriesId && (ev.id === seriesId || ev.recurringEventId === seriesId))),
+    );
     if (next.length === 0 && !ctx.token) {
       this.writeStoreLocalOnly('workspace_calendar_demo_dismissed_v1', true);
     }
-    this.writeStore('workspace_events_v2', next);
-    return Promise.resolve(true);
+    this.storeCalendarEvents(next);
+    if (master && !seriesId && ctx.token) {
+      await this.reloadSeries(ctx.token, ctx, target.rawCalendarId || ctx.rawCalendarId, master.id, master.color);
+    }
+    return true;
   }
-  async rsvpEvent(eventId: string, status: 'accepted' | 'declined' | 'tentative'): Promise<boolean> {
+
+  async moveEvent(
+    event: CalendarEvent,
+    destination: { accountId: string; calendarId: string },
+  ): Promise<{ success: boolean; event?: CalendarEvent }> {
+    const all = await this.getAllEvents();
+    const source = this.findCalendarEvent(all, event.id, event.accountId, event.calendarId);
+    if (!source) throw new Error('Evento não encontrado nesta conta. Atualize a agenda.');
+    const fromAcc = this.eventAccountId(source);
+    const toAcc = normalizeAccountId(destination.accountId) || fromAcc;
+    const fromCal = source.rawCalendarId || parseNamespacedCalendarId(source.calendarId).rawCalendarId;
+    const toCal = parseNamespacedCalendarId(destination.calendarId).rawCalendarId || 'primary';
+    if (toAcc === fromAcc && toCal === fromCal) return { success: true, event: source };
+    if (this.isLocalEvent(source) || toCal.startsWith('cal_')) {
+      throw new Error('Só eventos do Google Agenda podem ser movidos.');
+    }
+    const from = this.resolveCalendarAccountContext(fromAcc, source.calendarId);
+    const to = this.resolveCalendarAccountContext(toAcc, `${toAcc}::${toCal}`);
+    if (!from.token) throw this.reconnectError(from.accountEmail);
+    if (!to.token) throw this.reconnectError(to.accountEmail);
+
+    const invited = this.hasOtherGuests(source.guests, from.accountEmail);
+    const organizer = source.guests?.find((g) => g.organizer)?.email;
+    const ownsGuestList = !organizer || organizer.toLowerCase() === from.accountEmail.toLowerCase();
+    const sameAccount = toAcc === fromAcc;
+    const series = this.isSeriesMaster(source);
+    const notes = [
+      (sameAccount && source.recurringEventId) || series ? 'A série inteira será movida.' : '',
+      !sameAccount && series ? 'Alterações feitas em repetições isoladas se perdem.' : '',
+      !sameAccount ? 'Uma cópia será criada e o original excluído.' : '',
+      !sameAccount && source.meetLink ? 'O link do Meet muda.' : '',
+      invited && ownsGuestList ? 'Os convidados serão avisados por e-mail.' : '',
+      invited && !ownsGuestList && !sameAccount ? 'A cópia fica sem convidados.' : '',
+    ].filter(Boolean);
+    const ok = await confirmWorkspaceAction({
+      title: 'Mover evento?',
+      description: `"${source.title}" vai de ${from.accountEmail} para ${to.accountEmail}. ${notes.join(' ')}`,
+      confirmLabel: 'Mover evento',
+    });
+    if (!ok) return { success: false };
+    const target = { accountId: toAcc, accountEmail: to.accountEmail, accountColor: to.accountColor };
+    const sendUpdates = invited && ownsGuestList ? 'all' : 'none';
+
+    if (sameAccount) {
+      const moveId = source.recurringEventId || source.id;
+      await moveCalendarEventRemote(from.token, fromCal, moveId, toCal, sendUpdates);
+      const moved = (ev: CalendarEvent) =>
+        this.eventAccountId(ev) === fromAcc && (ev.id === source.id || ev.id === moveId || ev.recurringEventId === moveId);
+      const next = this.currentCalendarEvents().map((ev) => (moved(ev) ? { ...ev, calendarId: `${toAcc}::${toCal}`, rawCalendarId: toCal } : ev));
+      this.storeCalendarEvents(next);
+      if (series) await this.reloadSeries(to.token, target, toCal, moveId, source.color);
+      return { success: true, event: next.find((ev) => ev.id === source.id && moved(ev)) };
+    }
+
+    const copy: CalendarEvent = {
+      ...source,
+      calendarId: toCal,
+      guests: ownsGuestList ? source.guests?.filter((g) => g.email.toLowerCase() !== to.accountEmail.toLowerCase()) : [],
+      recurrence: undefined,
+      recurrenceRule: undefined,
+      recurringEventId: undefined,
+      iCalUID: undefined,
+      alsoInAccounts: undefined,
+      sendUpdates,
+    };
+    if (series) {
+      const original = parseCalendarEventFromGoogle(
+        await fetchCalendarEventRemote(from.token, fromCal, source.id),
+        fromCal,
+      );
+      Object.assign(copy, {
+        start: original.start,
+        end: original.end,
+        timeZone: original.timeZone,
+        recurrence: original.recurrence,
+      });
+    }
+    const remote = await createCalendarEventRemote(to.token, copy);
+    const created = tagEventWithAccount({ ...copy, ...remote, rawCalendarId: toCal }, target);
+    try {
+      await deleteCalendarEventRemote(from.token, source.id, fromCal, invited ? sendUpdates : undefined);
+    } catch (err) {
+      this.storeCalendarEvents([created, ...this.currentCalendarEvents()]);
+      throw new Error(
+        `Cópia criada em ${to.accountEmail}, mas o original continua em ${from.accountEmail}. ${
+          err instanceof Error ? err.message : ''
+        }`.trim(),
+      );
+    }
+    const others = this.currentCalendarEvents().filter(
+      (ev) =>
+        this.eventAccountId(ev) !== fromAcc ||
+        (ev.id !== source.id && !(series && ev.recurringEventId === source.id)),
+    );
+    this.storeCalendarEvents(series ? others : [created, ...others]);
+    if (!series) return { success: true, event: created };
+    const instances = await this.reloadSeries(to.token, target, toCal, created.id, created.color);
+    return { success: true, event: instances[0] || created };
+  }
+
+  async rsvpEvent(
+    eventId: string,
+    status: 'accepted' | 'declined' | 'tentative',
+    opts?: { accountId?: string; allAccounts?: boolean; scope?: 'this' | 'all' },
+  ): Promise<boolean> {
     const all = await this.getAllEvents();
     const baseId = getBaseCalendarEventId(eventId);
-    const target = all.find((ev) => ev.id === eventId || ev.id === baseId);
-    const ctx = this.resolveCalendarAccountContext(
-      target?.accountId || target?.accountEmail,
-      target?.calendarId,
-    );
-    const activeEmail = ctx.accountEmail || this.cloudUser?.email || '';
-    const activeName = this.cloudUser?.name || 'Você';
+    const isSelfGuest = (ev: CalendarEvent) =>
+      (ev.guests || []).some((g) => g.email?.toLowerCase() === (ev.accountEmail || '').toLowerCase());
+    const copies = all.filter((ev) => ev.id === eventId || ev.id === baseId);
+    const picked = opts?.accountId
+      ? this.findCalendarEvent(all, eventId, opts.accountId)
+      : this.findCalendarEvent(copies.some(isSelfGuest) ? copies.filter(isSelfGuest) : copies, eventId);
+    // An answer only ever goes out as the account that was asked for.
+    if (picked && opts?.accountId && this.eventAccountId(picked) && this.eventAccountId(picked) !== normalizeAccountId(opts.accountId)) {
+      return false;
+    }
+    let targets = picked ? [picked] : [];
+    if (opts?.allAccounts && picked) {
+      const byAccount = new Map([[this.eventAccountId(picked), picked]]);
+      for (const ev of copies) {
+        const acc = this.eventAccountId(ev);
+        if (!byAccount.has(acc) && isSelfGuest(ev)) byAccount.set(acc, ev);
+      }
+      targets = Array.from(byAccount.values());
+    }
+    if (targets.length === 0) return false;
 
-    const isLocalOnly = !target || target.isDemo || target.id.startsWith('ev_') || target.id.startsWith('demo_');
-    if (!isLocalOnly) this.requireToken(ctx.accountId);
-    if (ctx.token && target && activeEmail && !isLocalOnly) {
+    const remote = targets.filter((ev) => !this.isLocalEvent(ev));
+    const contexts = remote.map((ev) => {
+      const ctx = this.resolveCalendarAccountContext(this.eventAccountId(ev) || undefined, ev.calendarId);
+      this.requireToken(ctx.accountId);
+      return { ev, ctx };
+    });
+    const connected = contexts.filter((c) => c.ctx.token);
+    if (connected.length > 0) {
       const label = status === 'accepted' ? 'Sim' : status === 'declined' ? 'Não' : 'Talvez';
       const ok = await confirmWorkspaceAction({
         title: `Responder "${label}" no Google Agenda?`,
-        description: `Sua confirmação para "${target.title}" será atualizada na conta ${activeEmail}.`,
+        description: `Sua confirmação para "${connected[0].ev.title}" será enviada por ${connected
+          .map((c) => c.ctx.accountEmail)
+          .join(', ')}.${
+          opts?.scope === 'all' && connected.some((c) => c.ev.recurringEventId || this.isSeriesMaster(c.ev))
+            ? ' Vale para toda a série.'
+            : ''
+        }`,
         confirmLabel: 'Enviar resposta',
       });
       if (!ok) return false;
-      await rsvpCalendarEventRemote(ctx.token, target.rawCalendarId || ctx.rawCalendarId, target.id, activeEmail, status);
     }
 
-    const next = all.map((ev) => {
-      if (ev.id !== eventId && ev.id !== baseId) return ev;
-      const existingGuests = ev.guests || [];
-      const hasSelf = activeEmail ? existingGuests.some((g) => g.email === activeEmail) : false;
-      const guests = hasSelf
-        ? existingGuests.map((g) => (g.email === activeEmail ? { ...g, responseStatus: status } : g))
-        : [{ name: activeName, email: activeEmail || 'voce@workspace.local', responseStatus: status }, ...existingGuests];
-      return { ...ev, guests };
+    const failed: string[] = [];
+    const done = new Map<string, string>();
+    const answered: Array<{ accId: string; email: string; seriesId: string; calendarId: string; token: string; color?: string }> = [];
+    for (const ev of targets) {
+      const ctx = contexts.find((c) => c.ev === ev)?.ctx;
+      const email = ctx?.accountEmail || ev.accountEmail || this.cloudUser?.email || '';
+      try {
+        const calendarId = ev.rawCalendarId || ctx?.rawCalendarId || 'primary';
+        const master = this.isSeriesMaster(ev);
+        const seriesId = opts?.scope === 'all' ? ev.recurringEventId || (master ? ev.id : undefined) : undefined;
+        let remoteId = seriesId || ev.id;
+        if (ctx?.token && email) {
+          if (master && !seriesId) remoteId = (await this.occurrenceOfMaster(ctx.token, ev, calendarId)).id;
+          await rsvpCalendarEventRemote(ctx.token, calendarId, remoteId, email, status);
+          if (seriesId || master) {
+            answered.push({
+              accId: this.eventAccountId(ev),
+              email,
+              seriesId: seriesId || ev.id,
+              calendarId,
+              token: ctx.token,
+              color: ev.color,
+            });
+          }
+        }
+        if (!master) done.set(getCalendarEventKey(ev), email);
+      } catch (err) {
+        if (targets.length === 1) throw err;
+        failed.push(email);
+      }
+    }
+
+    const next = this.currentCalendarEvents().map((ev) => {
+      const series = opts?.scope === 'all'
+        ? answered.find((a) => a.accId === this.eventAccountId(ev) && ev.recurringEventId === a.seriesId)
+        : undefined;
+      const email = done.get(getCalendarEventKey(ev)) ?? series?.email;
+      if (email === undefined) return ev;
+      const guests = ev.guests || [];
+      const lower = email.toLowerCase();
+      const mine = email ? guests.some((g) => g.email?.toLowerCase() === lower) : false;
+      return {
+        ...ev,
+        guests: mine
+          ? guests.map((g) => (g.email?.toLowerCase() === lower ? { ...g, responseStatus: status } : g))
+          : [
+              { name: this.cloudUser?.name || 'Você', email: email || 'voce@workspace.local', responseStatus: status },
+              ...guests,
+            ],
+      };
     });
-    this.writeStore('workspace_events_v2', next);
-    return Promise.resolve(true);
+    this.storeCalendarEvents(next);
+    await Promise.all(
+      answered.map((a) =>
+        this.reloadSeries(
+          a.token,
+          { accountId: a.accId, accountEmail: a.email },
+          a.calendarId,
+          a.seriesId,
+          a.color,
+        ),
+      ),
+    );
+    if (failed.length > 0) throw new Error(`Resposta não enviada por ${failed.join(', ')}.`);
+    return true;
+  }
+
+  async createCalendar(input: { name: string; accountId: string; color?: string }): Promise<CalendarListEntry> {
+    const name = (input.name || '').trim();
+    if (!name) throw new Error('Informe o nome da agenda.');
+    const resolved = this.strictToken(input.accountId);
+    if (!resolved.token) throw this.reconnectError(resolved.accountEmail);
+    let created: { id: string; summary?: string };
+    try {
+      created = await createCalendarRemote(resolved.token, name);
+    } catch (err) {
+      if (isMissingScopeError(err)) {
+        throw new Error(`Autorize novamente a conta ${resolved.accountEmail} para criar agendas.`);
+      }
+      throw err;
+    }
+    const account = this.getConnectedAccounts({ capability: 'calendar' }).find((a) => a.id === resolved.accountId);
+    const color = input.color || account?.color || '#039BE5';
+    const entry = tagCalendarWithAccount(
+      { id: created.id, rawCalendarId: created.id, name: created.summary || name, color, checked: true, accessRole: 'owner' },
+      { accountId: resolved.accountId, accountEmail: resolved.accountEmail, accountColor: account?.color || color },
+    );
+    if (input.color) {
+      const colors = this.readStore<Record<string, string>>('workspace_calendar_colors_v1', {});
+      this.writeStoreLocalOnly('workspace_calendar_colors_v1', { ...colors, [entry.id]: input.color });
+    }
+    this.writeStore('workspace_calendars_v2', [
+      ...this.readStore<CalendarListEntry[]>('workspace_calendars_v2', []),
+      entry,
+    ]);
+    return entry;
   }
 
   async mirrorBusyHoldAcrossAccounts(
@@ -2467,8 +3140,7 @@ class GASBridge {
     }
 
     if (createdHolds.length > 0) {
-      const merged = deduplicateCalendarEvents([...createdHolds, ...allEvents]);
-      this.writeStore('workspace_events_v2', merged);
+      this.storeCalendarEvents([...createdHolds, ...this.currentCalendarEvents()]);
     }
     return {
       created: createdHolds,
@@ -2537,7 +3209,9 @@ class GASBridge {
 
     const diagnostics: ChatAccountDiagnostics[] = accounts.map((acc) => {
       const recorded = this.chatAccountDiagnostics.get(acc.id);
-      if (recorded) return recorded;
+      const missing = Array.from(this.chatMissingFeatures.get(acc.id) || []);
+      const extra = missing.length > 0 ? { missingFeatures: missing } : {};
+      if (recorded) return { ...recorded, ...extra };
       if (acc.status !== 'connected') {
         return {
           accountId: acc.id,
@@ -2546,19 +3220,7 @@ class GASBridge {
           message: 'Reconecte esta conta Google para atualizar conversas.',
         };
       }
-      if (isConsumerGmailAddress(acc.email)) {
-        return {
-          accountId: acc.id,
-          accountEmail: acc.email,
-          status: 'consumer_account_unsupported',
-          message: 'A API do Google Chat aceita apenas contas corporativas do Google Workspace (contas @gmail.com pessoais não são suportadas).',
-        };
-      }
-      return {
-        accountId: acc.id,
-        accountEmail: acc.email,
-        status: 'connected',
-      };
+      return { accountId: acc.id, accountEmail: acc.email, status: 'connected', ...extra };
     });
 
     return {
@@ -2583,31 +3245,170 @@ class GASBridge {
     return Promise.resolve([]);
   }
 
-  async getChatMessages(spaceId: string): Promise<GoogleChatMessage[]> {
+  private chatSession(spaceId: string): { accountId: string; spaceName: string; token: string } | null {
+    const { accountId, spaceName } = parseNamespacedChatSpaceId(spaceId);
+    if (!accountId || !spaceName || spaceName.includes('demo_') || spaceName.includes('local_')) return null;
+    const token = getWorkspaceAccessToken(accountId);
+    return token ? { accountId, spaceName, token } : null;
+  }
+
+  private markChatFeatureMissing(accId: string, feature: 'names' | 'members' | 'readState'): void {
+    const set = this.chatMissingFeatures.get(accId) || new Set<string>();
+    set.add(feature);
+    this.chatMissingFeatures.set(accId, set);
+  }
+
+  private confirmChatUserId(accId: string, userName: string): void {
+    const id = userName.startsWith('users/') ? userName.slice('users/'.length) : '';
+    if (!id || this.chatUserIds.get(accId) === id) return;
+    this.chatUserIds.set(accId, id);
+    // Messages cached before the id was known were guessed by name.
     const map = this.getStoredChatMessagesMap();
-    const local = map[spaceId] || [];
-    const parsed = parseNamespacedChatSpaceId(spaceId);
-    const token = parsed.accountId ? getWorkspaceAccessToken(parsed.accountId) : null;
-    if (!token || !parsed.spaceName || parsed.spaceName.includes('demo_')) {
-      return Promise.resolve(local);
+    let changed = false;
+    for (const [spaceId, list] of Object.entries(map)) {
+      if (parseNamespacedChatSpaceId(spaceId).accountId !== accId) continue;
+      map[spaceId] = list.map((m) => {
+        if (!m.senderUserId || m.isFromMe === (m.senderUserId === userName)) return m;
+        changed = true;
+        return { ...m, isFromMe: m.senderUserId === userName };
+      });
     }
-    const accounts = this.getConnectedAccounts({ capability: 'chat' });
-    const rec = accounts.find((a) => a.id === parsed.accountId);
+    if (changed) this.writeStoreLocalOnly('workspace_chat_messages_v1', map);
+  }
+
+  /**
+   * The account's own id in Chat ('' until proven): asked by e-mail as a member of a space;
+   * userinfo.sub only counts after it shows up among members or senders.
+   */
+  private async chatUserId(accId: string, token: string, spaceName: string, seen: string[] = []): Promise<string> {
+    const known = () => this.chatUserIds.get(accId) || '';
+    if (known()) return known();
+    let lookup = this.chatIdentityLookups.get(accId);
+    if (!lookup && (this.chatIdentityRetryAt.get(accId) || 0) <= Date.now()) {
+      const email = this.resolveAccountEmail(accId) || accId;
+      lookup = fetchChatMemberRemote(token, spaceName, email)
+        .then((membership) => this.confirmChatUserId(accId, membership.member?.name || ''))
+        .catch(() => undefined)
+        .finally(() => {
+          this.chatIdentityLookups.delete(accId);
+          if (!known()) this.chatIdentityRetryAt.set(accId, Date.now() + 5 * 60_000);
+        });
+      this.chatIdentityLookups.set(accId, lookup);
+    }
+    await lookup;
+    if (known()) return known();
+
+    let sub = this.chatSubIds.get(accId);
+    if (!sub) {
+      sub = await fetchGoogleUserIdRemote(token).catch(() => '');
+      if (sub) this.chatSubIds.set(accId, sub);
+    }
+    const candidate = `users/${sub}`;
+    const proven =
+      Boolean(sub) &&
+      (seen.includes(candidate) ||
+        Array.from(this.chatMembers).some(
+          ([spaceId, members]) =>
+            parseNamespacedChatSpaceId(spaceId).accountId === accId && members.some((m) => m.member?.name === candidate),
+        ));
+    if (proven) this.confirmChatUserId(accId, candidate);
+    return known();
+  }
+
+  private async resolveChatPeople(accId: string, token: string, userNames: string[]): Promise<Map<string, ChatPersonInfo>> {
+    const cache = this.chatPeople.get(accId) || new Map<string, ChatPersonInfo>();
+    this.chatPeople.set(accId, cache);
+    const missing = Array.from(new Set(userNames))
+      .filter((n) => n.startsWith('users/') && !cache.has(n))
+      .map((n) => n.slice('users/'.length))
+      .filter((id) => /^\d+$/.test(id));
+    if (missing.length > 0) {
+      try {
+        const found = await fetchPeopleByIdRemote(token, missing);
+        for (const id of missing) cache.set(`users/${id}`, found.get(id) || {});
+      } catch (err) {
+        if (isMissingScopeError(err) || /\(403\)/.test(err instanceof Error ? err.message : '')) {
+          this.markChatFeatureMissing(accId, 'names');
+        }
+      }
+    }
+    return cache;
+  }
+
+  private async chatSpaceMembersRaw(spaceId: string, token: string, spaceName: string) {
+    const cached = this.chatMembers.get(spaceId);
+    if (cached) return cached;
+    const members = await fetchChatMembersRemote(token, spaceName);
+    this.chatMembers.set(spaceId, members);
+    return members;
+  }
+
+  private async normalizeChatMessages(
+    accId: string,
+    token: string,
+    spaceId: string,
+    spaceName: string,
+    raws: RemoteChatMessage[],
+  ): Promise<GoogleChatMessage[]> {
+    const rec = this.getConnectedAccounts({ capability: 'chat' }).find((a) => a.id === accId);
+    const [userId, avatarMap] = await Promise.all([
+      this.chatUserId(accId, token, spaceName, raws.map((m) => m.sender?.name || '')),
+      this.ensureChatAvatarMap(accId, token),
+    ]);
+    const people = await this.resolveChatPeople(
+      accId,
+      token,
+      raws.filter((m) => !m.sender?.displayName).map((m) => m.sender?.name || ''),
+    );
+    const memberNameByUserId = new Map<string, string>();
+    for (const m of this.chatMembers.get(spaceId) || []) {
+      if (m.member?.name && m.member.displayName) memberNameByUserId.set(m.member.name, m.member.displayName);
+    }
+    for (const [name, info] of people) if (info.name) memberNameByUserId.set(name, info.name);
+    if (userId && rec?.name) memberNameByUserId.set(`users/${userId}`, rec.name);
+    return raws.map((m) =>
+      normalizeGoogleChatMessage(m, spaceId, spaceName, {
+        accountId: accId,
+        accountEmail: rec?.email || accId,
+        accountColor: rec?.color || pickAccountColor(accId),
+        currentUserId: userId || undefined,
+        currentUserName: rec?.name,
+        currentUserAvatar: isSafeImageUrl(rec?.avatar) ? rec?.avatar : undefined,
+        memberNameByUserId,
+        avatarLookup: (nameOrId) =>
+          nameOrId ? people.get(nameOrId)?.avatar || avatarMap.get(nameOrId.trim().toLowerCase()) : undefined,
+      }),
+    );
+  }
+
+  /** Reloads the open conversation: new, edited and deleted messages. */
+  async getChatMessages(spaceId: string): Promise<GoogleChatMessage[]> {
+    const local = this.getStoredChatMessagesMap()[spaceId] || [];
+    const session = this.chatSession(spaceId);
+    if (!session) return local;
+    const { accountId, spaceName, token } = session;
     try {
-      const page = await fetchChatSpaceMessagesPageRemote(token, parsed.spaceName, 30);
-      this.chatNextPageTokens.set(spaceId, page.nextPageToken);
-      const normalized = page.messages.map((m) =>
-        normalizeGoogleChatMessage(m, spaceId, parsed.spaceName, {
-          accountId: parsed.accountId,
-          accountEmail: rec?.email || parsed.accountId,
-          accountColor: rec?.color || '#2563EB',
-          currentUserName: rec?.name,
-        }),
+      const page = await fetchChatSpaceMessagesPageRemote(token, spaceName, 50, undefined, { showDeleted: true });
+      if (!this.chatNextPageTokens.has(spaceId)) this.chatNextPageTokens.set(spaceId, page.nextPageToken);
+      const live = await this.normalizeChatMessages(
+        accountId,
+        token,
+        spaceId,
+        spaceName,
+        page.messages.filter((m) => !m.deleteTime),
       );
-      const merged = mergeChatMessages(local, normalized);
-      map[spaceId] = merged;
+      if (isAccountRemoved(accountId)) return [];
+      const times = page.messages.map((m) => Date.parse(m.createTime || '')).filter(Number.isFinite);
+      const oldest = page.nextPageToken && times.length ? Math.min(...times) : -Infinity;
+      const newest = times.length ? Math.max(...times) : -Infinity;
+      const liveIds = new Set(live.map((m) => m.id));
+      const map = this.getStoredChatMessagesMap();
+      const kept = (map[spaceId] || []).filter(
+        (m) => liveIds.has(m.id) || m.timestampMs < oldest || m.timestampMs > newest,
+      );
+      map[spaceId] = mergeChatMessages(kept, live);
       this.writeStoreLocalOnly('workspace_chat_messages_v1', map);
-      return merged;
+      return map[spaceId];
     } catch {
       return local;
     }
@@ -2620,30 +3421,30 @@ class GASBridge {
   async loadOlderChatMessages(
     spaceId: string,
   ): Promise<{ messages: GoogleChatMessage[]; hasMore: boolean }> {
-    const map = this.getStoredChatMessagesMap();
-    const local = map[spaceId] || [];
+    const local = this.getStoredChatMessagesMap()[spaceId] || [];
     const pageToken = this.chatNextPageTokens.get(spaceId);
-    const parsed = parseNamespacedChatSpaceId(spaceId);
-    const token = parsed.accountId ? getWorkspaceAccessToken(parsed.accountId) : null;
-    if (!pageToken || !token || !parsed.spaceName) {
+    const session = this.chatSession(spaceId);
+    if (!pageToken || !session) {
       return { messages: local, hasMore: false };
     }
-    const accounts = this.getConnectedAccounts({ capability: 'chat' });
-    const rec = accounts.find((a) => a.id === parsed.accountId);
-    const page = await fetchChatSpaceMessagesPageRemote(token, parsed.spaceName, 30, pageToken);
+    const { accountId, spaceName, token } = session;
+    const page = await fetchChatSpaceMessagesPageRemote(token, spaceName, 30, pageToken, { showDeleted: true });
     this.chatNextPageTokens.set(spaceId, page.nextPageToken);
-    const normalized = page.messages.map((m) =>
-      normalizeGoogleChatMessage(m, spaceId, parsed.spaceName, {
-        accountId: parsed.accountId,
-        accountEmail: rec?.email || parsed.accountId,
-        accountColor: rec?.color || '#2563EB',
-        currentUserName: rec?.name,
-      }),
+    const older = await this.normalizeChatMessages(
+      accountId,
+      token,
+      spaceId,
+      spaceName,
+      page.messages.filter((m) => !m.deleteTime),
     );
-    const merged = mergeChatMessages(local, normalized);
-    map[spaceId] = merged;
+    if (isAccountRemoved(accountId)) {
+      this.chatNextPageTokens.delete(spaceId);
+      return { messages: [], hasMore: false };
+    }
+    const map = this.getStoredChatMessagesMap();
+    map[spaceId] = mergeChatMessages(map[spaceId] || [], older);
     this.writeStoreLocalOnly('workspace_chat_messages_v1', map);
-    return { messages: merged, hasMore: Boolean(page.nextPageToken) };
+    return { messages: map[spaceId], hasMore: Boolean(page.nextPageToken) };
   }
 
   private async ensureChatAvatarMap(accId: string, token: string): Promise<Map<string, string>> {
@@ -2675,30 +3476,29 @@ class GASBridge {
   }
 
   async getChatSpaceMembers(spaceId: string): Promise<ChatSpaceMember[]> {
-    const parsed = parseNamespacedChatSpaceId(spaceId);
-    const token = parsed.accountId ? getWorkspaceAccessToken(parsed.accountId) : null;
-    if (!token || !parsed.spaceName || parsed.spaceName.includes('demo_') || parsed.spaceName.includes('local_')) {
-      return [];
-    }
+    const session = this.chatSession(spaceId);
+    if (!session) return [];
+    const { accountId, spaceName, token } = session;
     try {
+      this.chatMembers.delete(spaceId);
       const [remote, avatarMap] = await Promise.all([
-        fetchChatMembersRemote(token, parsed.spaceName, 50),
-        this.ensureChatAvatarMap(parsed.accountId, token),
+        this.chatSpaceMembersRaw(spaceId, token, spaceName),
+        this.ensureChatAvatarMap(accountId, token),
       ]);
-      if (remote.length > 0) {
-        return remote.map((m, idx) => {
-          const displayName = m.member?.displayName?.trim() || 'Participante Workspace';
-          const avatar = avatarMap.get(displayName.toLowerCase());
-          return {
-            id: m.member?.name || m.name || `member_${idx}`,
-            displayName,
-            ...(avatar ? { avatar } : {}),
-            type: m.member?.type,
-            role: m.role,
-          };
-        });
-      }
-      return [];
+      const people = await this.resolveChatPeople(accountId, token, remote.map((m) => m.member?.name || ''));
+      return remote.map((m, idx) => {
+        const person = people.get(m.member?.name || '');
+        const displayName = m.member?.displayName?.trim() || person?.name || UNNAMED_CHAT_PERSON;
+        const avatar = person?.avatar || avatarMap.get(displayName.toLowerCase());
+        return {
+          id: m.member?.name || m.name || `member_${idx}`,
+          displayName,
+          ...(avatar ? { avatar } : {}),
+          ...(person?.email ? { email: person.email } : {}),
+          type: m.member?.type,
+          role: m.role,
+        };
+      });
     } catch {
       return [];
     }
@@ -2714,11 +3514,21 @@ class GASBridge {
     this.writeStoreLocalOnly('workspace_chat_spaces_v1', next);
 
     const parsed = parseNamespacedChatSpaceId(spaceId);
-    const token = parsed.accountId ? getWorkspaceAccessToken(parsed.accountId) : null;
-    if (token && parsed.spaceName && !target?.isDemo) {
-      void updateChatSpaceReadStateRemote(token, parsed.spaceName, new Date(readAtMs).toISOString());
-    }
-    return next;
+    const local = target?.isDemo || !parsed.accountId || !parsed.spaceName || /demo_|local_/.test(parsed.spaceName);
+    if (!target || local) return next;
+    const token = getWorkspaceAccessToken(parsed.accountId);
+    const ok = token
+      ? await updateChatSpaceReadStateRemote(token, parsed.spaceName, new Date(readAtMs).toISOString()).catch(() => false)
+      : false;
+    if (ok) return next;
+    this.writeStoreLocalOnly(
+      'workspace_chat_spaces_v1',
+      (await this.getChatSpaces()).map((sp) =>
+        sp.id === spaceId ? { ...sp, unreadCount: target.unreadCount, lastReadTimeMs: target.lastReadTimeMs } : sp,
+      ),
+    );
+    if (!token) throw this.reconnectError(target.accountEmail || parsed.accountId);
+    throw new Error('O Google não marcou a conversa como lida. Tente novamente.');
   }
 
   async markAllChatSpacesRead(accountId?: string): Promise<ChatSpace[]> {
@@ -2735,15 +3545,24 @@ class GASBridge {
     );
     this.writeStoreLocalOnly('workspace_chat_spaces_v1', next);
 
-    for (const sp of toSyncRemote) {
-      const parsed = parseNamespacedChatSpaceId(sp.id);
-      const token = parsed.accountId ? getWorkspaceAccessToken(parsed.accountId) : null;
-      if (token && parsed.spaceName) {
-        const readAtIso = new Date(Math.max(nowMs, (sp.lastMessageTimeMs || 0) + 1000)).toISOString();
-        void updateChatSpaceReadStateRemote(token, parsed.spaceName, readAtIso);
-      }
-    }
-    return next;
+    const failed = new Map<string, ChatSpace>();
+    await mapWithConcurrency(toSyncRemote, 4, async (sp) => {
+      const session = this.chatSession(sp.id);
+      const readAtIso = new Date(Math.max(nowMs, (sp.lastMessageTimeMs || 0) + 1000)).toISOString();
+      const ok = session
+        ? await updateChatSpaceReadStateRemote(session.token, session.spaceName, readAtIso).catch(() => false)
+        : false;
+      if (!ok) failed.set(sp.id, sp);
+    });
+    if (failed.size === 0) return next;
+    this.writeStoreLocalOnly(
+      'workspace_chat_spaces_v1',
+      (await this.getChatSpaces()).map((sp) => {
+        const before = failed.get(sp.id);
+        return before ? { ...sp, unreadCount: before.unreadCount, lastReadTimeMs: before.lastReadTimeMs } : sp;
+      }),
+    );
+    throw new Error(`${failed.size} de ${toSyncRemote.length} conversas não foram marcadas como lidas.`);
   }
 
   async toggleChatSpaceUnread(spaceId: string): Promise<ChatSpace[]> {
@@ -2764,54 +3583,214 @@ class GASBridge {
     const parsed = parseNamespacedChatSpaceId(spaceId);
     const token = parsed.accountId ? getWorkspaceAccessToken(parsed.accountId) : null;
     if (token && parsed.spaceName && !target?.isDemo) {
-      void updateChatSpaceReadStateRemote(token, parsed.spaceName, new Date(nextReadMs).toISOString());
+      void updateChatSpaceReadStateRemote(token, parsed.spaceName, new Date(nextReadMs).toISOString()).catch(() => undefined);
     }
     return next;
   }
 
+  /** pt-BR message for a failed Chat action, keeping Google's own text when it helps. */
+  private chatActionError(err: unknown, accountEmail: string): Error {
+    if (err instanceof GoogleChatPermissionError) {
+      return new Error(`Autorize novamente a conta ${accountEmail} para fazer isso no Chat. ${err.message}`);
+    }
+    if (err instanceof GoogleChatSetupError) {
+      return new Error(`Chat API desativada ou app de Chat não configurado no Google Cloud. Google: ${err.message}`);
+    }
+    if (err instanceof GoogleChatUnsupportedAccountError) {
+      return new Error(`O Google não liberou o Chat para ${accountEmail}. Google: ${err.message}`);
+    }
+    if (err instanceof GoogleApiQuotaError) return new Error('O Google limitou as ações. Tente em um minuto.');
+    if (err instanceof Error && (err.name === 'TypeError' || err.name === 'RequestTimeoutError' || err.name === 'AbortError')) {
+      return new Error('Sem resposta do Google. Verifique a conexão e confira a conversa antes de repetir.');
+    }
+    return err instanceof Error ? err : new Error('Falha no Google Chat.');
+  }
+
+  private storeChatSpace(space: ChatSpace): Promise<ChatSpace[]> {
+    return this.getChatSpaces().then((current) => {
+      const next = deduplicateChatSpaces([space, ...current.filter((s) => s.id !== space.id)]);
+      this.writeStoreLocalOnly('workspace_chat_spaces_v1', next);
+      return next;
+    });
+  }
+
   async createChatSpace(input: {
     displayName: string;
-    spaceType: 'SPACE' | 'DIRECT_MESSAGE';
+    spaceType: 'SPACE' | 'GROUP_CHAT' | 'DIRECT_MESSAGE';
     accountId?: string;
     recipientEmail?: string;
+    memberEmails?: string[];
   }): Promise<{ space: ChatSpace; spaces: ChatSpace[] }> {
-    const cleanName = (input.displayName || input.recipientEmail || '').trim();
+    const memberEmails = Array.from(new Set((input.memberEmails || []).map((e) => e.trim()).filter(Boolean)));
+    const cleanName = (input.displayName || input.recipientEmail || memberEmails.join(', ')).trim();
     if (!cleanName) throw new Error('Informe um nome ou e-mail para a conversa.');
     if (input.spaceType === 'DIRECT_MESSAGE' && !input.recipientEmail?.trim()) {
       throw new Error('Informe o e-mail de quem vai receber a mensagem.');
     }
     const resolved = this.strictToken(input.accountId);
-    if (!resolved.accountId) throw new Error('Conecte uma conta Google Workspace para criar conversas.');
-    if (isConsumerGmailAddress(resolved.accountEmail)) {
-      throw new Error('Contas @gmail.com não têm acesso ao Google Chat.');
-    }
+    if (!resolved.accountId) throw new Error('Conecte uma conta Google para criar conversas.');
     if (!resolved.token) throw this.reconnectError(resolved.accountEmail);
     const account = this.getConnectedAccounts().find((a) => normalizeAccountId(a.id || a.email) === resolved.accountId);
-    const remote = await createChatSpaceRemote(resolved.token, {
-      displayName: cleanName,
-      spaceType: input.spaceType,
-      recipientEmail: input.recipientEmail,
-    });
+    let remote;
+    try {
+      remote = await createChatSpaceRemote(resolved.token, {
+        displayName: cleanName,
+        spaceType: input.spaceType,
+        recipientEmail: input.recipientEmail,
+        memberEmails,
+      });
+    } catch (err) {
+      throw this.chatActionError(err, resolved.accountEmail);
+    }
     const createdSpace = normalizeGoogleChatSpace(
       remote,
       { accountId: resolved.accountId, accountEmail: resolved.accountEmail, accountColor: account?.color || '#059669' },
       cleanName,
     );
-
-    const nextSpaces = deduplicateChatSpaces([createdSpace, ...(await this.getChatSpaces())]);
-    const messagesMap = this.getStoredChatMessagesMap();
-    if (!messagesMap[createdSpace.id]) {
-      messagesMap[createdSpace.id] = [];
-      this.writeStoreLocalOnly('workspace_chat_messages_v1', messagesMap);
-    }
-    this.writeStoreLocalOnly('workspace_chat_spaces_v1', nextSpaces);
-    return { space: createdSpace, spaces: nextSpaces };
+    const spaces = await this.storeChatSpace(createdSpace);
+    return { space: createdSpace, spaces };
   }
 
-  async syncChatNow(targetAccountId?: string): Promise<{
+  async addChatMembers(
+    spaceId: string,
+    emails: string[],
+  ): Promise<{ added: string[]; failed: Array<{ email: string; reason: string }> }> {
+    const { accountId } = parseNamespacedChatSpaceId(spaceId);
+    const session = this.chatSession(spaceId);
+    if (!session) throw this.reconnectError(this.resolveAccountEmail(accountId) || accountId);
+    const added: string[] = [];
+    const failed: Array<{ email: string; reason: string }> = [];
+    for (const email of Array.from(new Set(emails.map((e) => e.trim()).filter(Boolean)))) {
+      try {
+        await addChatMemberRemote(session.token, session.spaceName, email);
+        added.push(email);
+      } catch (err) {
+        let reason = this.chatActionError(err, this.resolveAccountEmail(accountId) || accountId).message;
+        if (isMissingScopeError(err)) this.markChatFeatureMissing(accountId, 'members');
+        if (/\(409\)/.test(reason)) reason = 'Já participa da conversa.';
+        failed.push({ email, reason });
+      }
+    }
+    if (added.length > 0) this.chatMembers.delete(spaceId);
+    return { added, failed };
+  }
+
+  /** Connected accounts that see the same Google space. */
+  getSpaceIdentities(spaceId: string): Array<{ accountId: string; accountEmail: string; accountColor: string; spaceId: string }> {
+    const { spaceName } = parseNamespacedChatSpaceId(spaceId);
+    return this.readStore<ChatSpace[]>('workspace_chat_spaces_v1', [])
+      .filter((s) => s.spaceName === spaceName && !isAccountRemoved(s.accountId))
+      .map((s) => ({ accountId: s.accountId, accountEmail: s.accountEmail, accountColor: s.accountColor, spaceId: s.id }));
+  }
+
+  /** Google Chat has no search API: looks at loaded messages; deep also reads back the 10 most recent spaces per account. */
+  async searchChat(
+    query: string,
+    accountId?: string,
+    opts?: { deep?: boolean; onProgress?: (done: number, total: number, failed: number) => void },
+  ): Promise<Array<{ message: GoogleChatMessage; space: ChatSpace }>> {
+    const needle = (query || '').trim().toLowerCase();
+    if (!needle) return [];
+    const norm = accountId && accountId !== 'all' ? normalizeAccountId(accountId) : '';
+    const spaces = (await this.getChatSpaces()).filter((s) => !norm || normalizeAccountId(s.accountId) === norm);
+    if (opts?.deep) await this.loadChatSearchHistory(spaces, opts.onProgress);
+    const messages = this.getStoredChatMessagesMap();
+    const hits: Array<{ message: GoogleChatMessage; space: ChatSpace }> = [];
+    for (const space of spaces) {
+      for (const message of mergeChatMessages(this.chatSearchMessages.get(space.id) || [], messages[space.id] || [])) {
+        const haystack = [message.text, message.senderName, ...(message.attachments || []).map((a) => a.name)];
+        if (haystack.some((v) => v?.toLowerCase().includes(needle))) hits.push({ message, space });
+      }
+    }
+    return hits.sort((a, b) => b.message.timestampMs - a.message.timestampMs).slice(0, 200);
+  }
+
+  /** At most 2 pages of 100 per space, kept in memory only. */
+  private async loadChatSearchHistory(
+    spaces: ChatSpace[],
+    onProgress?: (done: number, total: number, failed: number) => void,
+  ): Promise<void> {
+    const byAccount = new Map<string, ChatSpace[]>();
+    for (const space of [...spaces].sort((a, b) => b.lastMessageTimeMs - a.lastMessageTimeMs)) {
+      const list = byAccount.get(space.accountId) || [];
+      if (list.length < 10) byAccount.set(space.accountId, [...list, space]);
+    }
+    const total = Array.from(byAccount.values()).reduce((n, list) => n + list.length, 0);
+    let done = 0;
+    let failed = 0;
+    onProgress?.(0, total, 0);
+    const load = async (space: ChatSpace): Promise<boolean> => {
+      const session = this.chatSession(space.id);
+      if (!session) return false;
+      try {
+        const raws: RemoteChatMessage[] = [];
+        let pageToken: string | undefined;
+        for (let n = 0; n < 2; n += 1) {
+          const page = await fetchChatSpaceMessagesPageRemote(session.token, session.spaceName, 100, pageToken);
+          raws.push(...page.messages);
+          pageToken = page.nextPageToken;
+          if (!pageToken) break;
+        }
+        const found = await this.normalizeChatMessages(
+          session.accountId,
+          session.token,
+          space.id,
+          session.spaceName,
+          raws,
+        );
+        if (isAccountRemoved(session.accountId)) return false;
+        this.chatSearchMessages.set(space.id, found);
+        return true;
+      } catch {
+        return false; // the loaded messages of this space are still searched
+      }
+    };
+    await Promise.all(
+      Array.from(byAccount.values()).map((list) =>
+        mapWithConcurrency(list, 4, async (space) => {
+          if (!this.chatSearchMessages.has(space.id)) {
+            let running = this.chatSearchLoading.get(space.id);
+            if (!running) {
+              running = load(space).finally(() => this.chatSearchLoading.delete(space.id));
+              this.chatSearchLoading.set(space.id, running);
+            }
+            if (!(await running)) failed += 1;
+          }
+          done += 1;
+          onProgress?.(done, total, failed);
+        }),
+      ),
+    );
+  }
+
+  async downloadChatAttachment(spaceId: string, messageId: string, attachmentName: string): Promise<Blob> {
+    const { accountId } = parseNamespacedChatSpaceId(spaceId);
+    const session = this.chatSession(spaceId);
+    if (!session) throw this.reconnectError(this.resolveAccountEmail(accountId) || accountId);
+    const message =
+      (this.getStoredChatMessagesMap()[spaceId] || []).find((m) => m.id === messageId) ||
+      this.chatSearchMessages.get(spaceId)?.find((m) => m.id === messageId);
+    const attachment = message?.attachments?.find(
+      (a) => a.resourceName === attachmentName || a.name === attachmentName,
+    );
+    if (attachment?.driveFileId) return downloadChatDriveFileRemote(session.token, attachment.driveFileId);
+    if (!attachment?.mediaResourceName) throw new Error('Anexo indisponível. Abra a conversa de novo e repita.');
+    try {
+      return await downloadChatMediaRemote(session.token, attachment.mediaResourceName);
+    } catch (err) {
+      throw this.chatActionError(err, this.resolveAccountEmail(accountId) || accountId);
+    }
+  }
+
+  async syncChatNow(
+    targetAccountId?: string,
+    opts?: { full?: boolean },
+  ): Promise<{
     spaces: ChatSpace[];
     messagesBySpace: Record<string, GoogleChatMessage[]>;
     meta: ChatSyncMeta;
+    syncedAccounts?: string[];
+    failedAccounts?: string[];
   }> {
     const connectedIds = getConnectedAccountIds();
     const normTarget = targetAccountId && targetAccountId !== 'all' ? normalizeAccountId(targetAccountId) : '';
@@ -2821,280 +3800,299 @@ class GASBridge {
         : []
       : connectedIds;
 
-    if (accountsToSync.length === 0) {
-      const spaces = await this.getChatSpaces();
-      const messagesBySpace = this.getStoredChatMessagesMap();
-      return { spaces, messagesBySpace, meta: this.getChatSyncMeta() };
-    }
-
-    const storedAccounts = this.getConnectedAccounts({ capability: 'chat' });
-    const existingSpaces = this.readStore<ChatSpace[]>('workspace_chat_spaces_v1', []).filter((s) => !s.isDemo);
-    const existingById = new Map(existingSpaces.map((s) => [s.id, s]));
-    const messagesMap: Record<string, GoogleChatMessage[]> = {
-      ...this.readStore<Record<string, GoogleChatMessage[]>>('workspace_chat_messages_v1', {}),
-    };
-    const freshSpaces: ChatSpace[] = [];
-    const syncedSet = new Set<string>();
-
-    for (const accId of accountsToSync) {
-      const token = getWorkspaceAccessToken(accId);
-      const rec = storedAccounts.find((a) => a.id === accId);
-      const accountEmail = rec?.email || accId;
-      const accountColor = rec?.color || pickAccountColor(accId, storedAccounts);
-      const currentUserAvatar = isSafeImageUrl(rec?.avatar) ? rec?.avatar : undefined;
-      if (!token) continue;
-
-      if (isConsumerGmailAddress(accountEmail)) {
-        this.chatAccountDiagnostics.set(accId, {
-          accountId: accId,
-          accountEmail,
-          status: 'consumer_account_unsupported',
-          message: 'Contas pessoais @gmail.com não têm acesso à API do Google Chat. Conecte uma conta corporativa do Google Workspace para sincronizar o Chat.',
-        });
-        continue;
-      }
-
-      try {
-        const [remoteSpaces, avatarMap] = await Promise.all([
-          fetchChatSpacesRemote(token, 50),
-          this.ensureChatAvatarMap(accId, token),
-        ]);
-
-        const sortedRemoteSpaces = [...remoteSpaces]
-          .sort((a, b) => {
-            const ta = a.lastActiveTime ? Date.parse(a.lastActiveTime) : 0;
-            const tb = b.lastActiveTime ? Date.parse(b.lastActiveTime) : 0;
-            return tb - ta;
-          })
-          .slice(0, 35);
-
-        let readStatePermissionDenied = false;
-
-        const hydratedSpaces = await mapWithConcurrency(
-          sortedRemoteSpaces.map((rawSpace, idx) => ({ rawSpace, idx })),
-          4,
-          async ({ rawSpace, idx }) => {
-            let fallbackName: string | undefined;
-            let dmPeerAvatar: string | undefined;
-            const memberNameByUserId = new Map<string, string>();
-            const isDm = (rawSpace.spaceType || rawSpace.type || '').toUpperCase().includes('DIRECT');
-
-            if ((!rawSpace.displayName || isDm || idx < 20) && rawSpace.name) {
-              const members = await fetchChatMembersRemote(token, rawSpace.name, 10).catch(() => []);
-              const otherNames: string[] = [];
-              for (const m of members) {
-                const userId = m.member?.name?.trim();
-                const displayName = m.member?.displayName?.trim();
-                if (userId && displayName) memberNameByUserId.set(userId, displayName);
-                if (displayName && displayName.toLowerCase() !== (rec?.name || '').toLowerCase()) {
-                  otherNames.push(displayName);
-                  if (!dmPeerAvatar) {
-                    dmPeerAvatar = avatarMap.get(displayName.toLowerCase());
-                  }
-                }
-              }
-              if (!rawSpace.displayName && otherNames.length > 0) {
-                fallbackName = otherNames.slice(0, 2).join(', ');
-              }
-            }
-
-            const space = normalizeGoogleChatSpace(
-              rawSpace,
-              { accountId: accId, accountEmail, accountColor },
-              fallbackName,
-            );
-            const prevSpace = existingById.get(space.id);
-            if (!dmPeerAvatar && space.spaceType === 'DIRECT_MESSAGE' && space.displayName) {
-              dmPeerAvatar = avatarMap.get(space.displayName.toLowerCase());
-            }
-            if (dmPeerAvatar || prevSpace?.avatar) {
-              space.avatar = dmPeerAvatar || prevSpace?.avatar;
-            }
-
-            let hasRemoteReadState = false;
-            let remoteLastReadTimeIso: string | null | undefined;
-            if (rawSpace.name) {
-              try {
-                const readState = await fetchChatSpaceReadStateRemote(token, rawSpace.name);
-                if (readState) {
-                  hasRemoteReadState = true;
-                  remoteLastReadTimeIso = readState.lastReadTime ?? null;
-                }
-              } catch (err) {
-                if (err instanceof GoogleChatPermissionError) {
-                  readStatePermissionDenied = true;
-                }
-              }
-            }
-
-            if (rawSpace.name && idx < 25) {
-              const rawMsgs = await fetchChatSpaceMessagesRemote(token, rawSpace.name, 15).catch(() => []);
-              if (rawMsgs.length > 0) {
-                const normalizedMsgs = rawMsgs.map((m) =>
-                  normalizeGoogleChatMessage(m, space.id, space.spaceName, {
-                    accountId: accId,
-                    accountEmail,
-                    accountColor,
-                    currentUserName: rec?.name,
-                    currentUserAvatar,
-                    memberNameByUserId,
-                    avatarLookup: (nameOrId) =>
-                      nameOrId ? avatarMap.get(nameOrId.trim().toLowerCase()) : undefined,
-                  }),
-                );
-                const mergedMsgs = mergeChatMessages(messagesMap[space.id] || [], normalizedMsgs);
-                messagesMap[space.id] = mergedMsgs;
-                const latest = mergedMsgs[mergedMsgs.length - 1];
-                if (latest) {
-                  space.lastMessageText = latest.text;
-                  space.lastMessageSender = latest.isFromMe ? 'Você' : latest.senderName;
-                  space.lastMessageTimeMs = latest.timestampMs;
-                }
-              }
-            } else if (prevSpace?.lastMessageText && !space.lastMessageText) {
-              space.lastMessageText = prevSpace.lastMessageText;
-              space.lastMessageSender = prevSpace.lastMessageSender;
-              space.lastMessageTimeMs = Math.max(space.lastMessageTimeMs, prevSpace.lastMessageTimeMs);
-            }
-
-            const unreadResult = computeChatSpaceUnreadCount({
-              messages: messagesMap[space.id] || [],
-              spaceLastActiveMs: space.lastMessageTimeMs,
-              remoteLastReadTimeIso,
-              hasRemoteReadState,
-              existingUnreadCount: prevSpace?.unreadCount ?? 0,
-              existingLastMessageMs: prevSpace?.lastMessageTimeMs ?? 0,
-            });
-            space.unreadCount = unreadResult.unreadCount;
-            if (unreadResult.lastReadTimeMs !== undefined) {
-              space.lastReadTimeMs = unreadResult.lastReadTimeMs;
-            } else if (prevSpace?.lastReadTimeMs !== undefined) {
-              space.lastReadTimeMs = prevSpace.lastReadTimeMs;
-            }
-
-            return space;
-          },
-        );
-
-        this.chatAccountDiagnostics.set(
-          accId,
-          readStatePermissionDenied
-            ? {
-                accountId: accId,
-                accountEmail,
-                status: 'needs_readstate_permission',
-                message:
-                  'Autorize o acesso ao status de leitura para sincronizar conversas não lidas direto do Google Chat.',
-              }
-            : {
-                accountId: accId,
-                accountEmail,
-                status: 'connected',
-              },
-        );
-        freshSpaces.push(...hydratedSpaces);
-        syncedSet.add(accId);
-      } catch (err) {
-        if (err instanceof GoogleChatSetupError) {
-          this.chatAccountDiagnostics.set(accId, {
-            accountId: accId,
-            accountEmail,
-            status: 'needs_chat_config',
-            message: err.message,
-            setupUrl: err.setupUrl || GOOGLE_CHAT_CONSOLE_CONFIG_URL,
-          });
-        } else if (err instanceof GoogleChatPermissionError) {
-          this.chatAccountDiagnostics.set(accId, {
-            accountId: accId,
-            accountEmail,
-            status: 'needs_chat_permission',
-            message: err.message,
-            setupUrl: err.setupUrl || GOOGLE_CHAT_CONSOLE_CONFIG_URL,
-          });
-        } else if (err instanceof GoogleChatUnsupportedAccountError) {
-          this.chatAccountDiagnostics.set(accId, {
-            accountId: accId,
-            accountEmail,
-            status: 'consumer_account_unsupported',
-            message: err.message,
-          });
-        } else {
-          this.chatAccountDiagnostics.set(accId, {
-            accountId: accId,
-            accountEmail,
-            status: 'disconnected',
-            message: err instanceof Error ? err.message : 'Falha ao sincronizar Google Chat.',
-          });
+    const outcomes = await Promise.all(
+      accountsToSync.map((accId) => {
+        let running = this.chatSyncInFlight.get(accId);
+        if (!running) {
+          running = this.syncChatAccount(accId, Boolean(opts?.full)).finally(() => this.chatSyncInFlight.delete(accId));
+          this.chatSyncInFlight.set(accId, running);
         }
-      }
-    }
+        return running;
+      }),
+    );
+    return {
+      spaces: await this.getChatSpaces(),
+      messagesBySpace: this.getStoredChatMessagesMap(),
+      meta: this.getChatSyncMeta(),
+      syncedAccounts: accountsToSync.filter((_, i) => outcomes[i]),
+      failedAccounts: accountsToSync.filter((_, i) => !outcomes[i]),
+    };
+  }
 
-    const currentMessages = this.readStore<Record<string, GoogleChatMessage[]>>('workspace_chat_messages_v1', {});
-    for (const [spaceId, list] of Object.entries(currentMessages)) {
-      messagesMap[spaceId] = mergeChatMessages(messagesMap[spaceId] || [], list);
+  /** True when the account was read (or the Google account simply has no Chat). */
+  private async syncChatAccount(accId: string, full: boolean): Promise<boolean> {
+    const token = getWorkspaceAccessToken(accId);
+    if (!token) return false;
+    const storedAccounts = this.getConnectedAccounts({ capability: 'chat' });
+    const rec = storedAccounts.find((a) => a.id === accId);
+    const accountEmail = rec?.email || accId;
+    const accountColor = rec?.color || pickAccountColor(accId, storedAccounts);
+    const diagnose = (status: ChatAccountDiagnostics['status'], message?: string, setupUrl?: string) =>
+      this.chatAccountDiagnostics.set(accId, {
+        accountId: accId,
+        accountEmail,
+        status,
+        ...(message ? { message } : {}),
+        ...(setupUrl ? { setupUrl } : {}),
+      });
+
+    if ((this.chatBackoffUntil.get(accId) || 0) > Date.now()) return false;
+
+    try {
+      const { spaces: remoteSpaces, truncated } = await fetchChatSpacesRemote(token);
+      const avatarMap = await this.ensureChatAvatarMap(accId, token);
+      const existing = new Map(
+        this.readStore<ChatSpace[]>('workspace_chat_spaces_v1', [])
+          .filter((s) => !s.isDemo && normalizeAccountId(s.accountId) === accId)
+          .map((s) => [s.id, s]),
+      );
+      const cachedMessages = this.getStoredChatMessagesMap();
+      const sorted = [...remoteSpaces].sort(
+        (a, b) => (Date.parse(b.lastActiveTime || '') || 0) - (Date.parse(a.lastActiveTime || '') || 0),
+      );
+
+      let budget = 60;
+      let quotaHit: GoogleApiQuotaError | null = null;
+      let permissionError: GoogleChatPermissionError | null = null;
+      const fetched = new Map<string, { messages: GoogleChatMessage[]; replace: boolean }>();
+
+      // At most 10 read states per account per cycle: changed spaces, then the longest unchecked ones.
+      const idOf = (raw: (typeof sorted)[number]) =>
+        normalizeGoogleChatSpace(raw, { accountId: accId, accountEmail, accountColor }).id;
+      const isChanged = (id: string, activity?: string) =>
+        full || !existing.has(id) || !cachedMessages[id] || existing.get(id)!.lastActiveTime !== activity;
+      const changedIds = sorted.filter((raw) => isChanged(idOf(raw), raw.lastActiveTime)).map(idOf);
+      const changedSet = new Set(changedIds);
+      const waitingIds = sorted
+        .map(idOf)
+        .filter((id) => !changedSet.has(id))
+        .filter((id) => (existing.get(id)?.unreadCount || 0) > 0 || !this.chatReadStateCheckedAt.has(id))
+        .sort((a, b) => (this.chatReadStateCheckedAt.get(a) || 0) - (this.chatReadStateCheckedAt.get(b) || 0));
+      const readTargets = new Set([...changedIds, ...waitingIds].slice(0, 10));
+
+      const hydrated = await mapWithConcurrency(sorted, 4, async (raw) => {
+        const space = normalizeGoogleChatSpace(raw, { accountId: accId, accountEmail, accountColor });
+        const prev = existing.get(space.id);
+        const cached = cachedMessages[space.id];
+        const hydrate = changedSet.has(space.id) && !quotaHit && budget > 0;
+        if (hydrate) budget -= 1;
+
+        space.lastMessageTimeMs = Math.max(
+          Date.parse(raw.lastActiveTime || '') || 0,
+          prev?.lastMessageTimeMs || 0,
+        );
+        space.lastMessageText = prev?.lastMessageText;
+        space.lastMessageSender = prev?.lastMessageSender;
+        space.lastActiveTime = prev?.lastActiveTime;
+        space.avatar = prev?.avatar;
+        const unnamed = !raw.displayName;
+        if (unnamed && prev?.displayName) space.displayName = prev.displayName;
+        let remoteLastReadTimeIso: string | null | undefined;
+        let hasRemoteReadState = false;
+
+        const readState = async () => {
+          if (!readTargets.has(space.id) || quotaHit) return;
+          try {
+            const state = await fetchChatSpaceReadStateRemote(token, space.spaceName);
+            this.chatReadStateCheckedAt.set(space.id, Date.now());
+            if (state) {
+              hasRemoteReadState = true;
+              remoteLastReadTimeIso = state.lastReadTime ?? null;
+            }
+          } catch (err) {
+            if (err instanceof GoogleApiQuotaError) quotaHit = err;
+            else if (err instanceof GoogleChatPermissionError) this.markChatFeatureMissing(accId, 'readState');
+          }
+        };
+
+        if (hydrate) {
+          try {
+            if (unnamed && (!prev || !prev.lastActiveTime || prev.displayName.includes(UNNAMED_CHAT_PERSON))) {
+              const members = await this.chatSpaceMembersRaw(space.id, token, space.spaceName);
+              const userId = await this.chatUserId(accId, token, space.spaceName);
+              const others = members.filter((m) => m.member?.name && m.member.name !== `users/${userId}`);
+              const people = await this.resolveChatPeople(accId, token, others.map((m) => m.member!.name!));
+              const named = others.map((m) => ({
+                name: m.member?.displayName?.trim() || people.get(m.member!.name!)?.name || UNNAMED_CHAT_PERSON,
+                avatar: people.get(m.member!.name!)?.avatar,
+              }));
+              const visible = userId ? named : named.filter((n) => n.name !== rec?.name);
+              if (visible.length > 0) {
+                space.displayName = visible.slice(0, 3).map((n) => n.name).join(', ');
+                space.avatar = visible[0].avatar || avatarMap.get(visible[0].name.toLowerCase()) || space.avatar;
+              }
+            }
+
+            // From the activity already loaded, not the last cached message: an own send would skip older replies.
+            const seenMs = Date.parse(prev?.lastActiveTime || '');
+            const since = cached?.length && seenMs ? new Date(seenMs - 60_000).toISOString() : undefined;
+            let raws: RemoteChatMessage[] = [];
+            // Without a known starting point the cache cannot be joined to the newest page.
+            let replace = Boolean(cached?.length) && !since;
+            if (since) {
+              let pageToken: string | undefined;
+              for (let n = 0; n < 5; n += 1) {
+                const page = await fetchChatSpaceMessagesPageRemote(token, space.spaceName, 100, pageToken, {
+                  createdAfter: since,
+                });
+                raws.push(...page.messages);
+                pageToken = page.nextPageToken;
+                if (!pageToken) break;
+              }
+              // Gap too large: drop the cache so older pages refill it from the newest message.
+              replace = Boolean(pageToken);
+            }
+            if (!since || replace) {
+              const page = await fetchChatSpaceMessagesPageRemote(token, space.spaceName, 30);
+              raws = page.messages;
+              this.chatNextPageTokens.set(space.id, page.nextPageToken);
+            }
+            const messages = await this.normalizeChatMessages(accId, token, space.id, space.spaceName, raws);
+            fetched.set(space.id, { messages, replace });
+            space.lastActiveTime = raw.lastActiveTime;
+            await readState();
+          } catch (err) {
+            if (err instanceof GoogleApiQuotaError) quotaHit = err;
+            else if (err instanceof GoogleChatPermissionError) permissionError = err;
+          }
+        } else {
+          // Read elsewhere does not move lastActiveTime.
+          await readState();
+        }
+
+        const next = fetched.get(space.id);
+        const messages = next
+          ? next.replace
+            ? next.messages
+            : mergeChatMessages(cached || [], next.messages)
+          : cached || [];
+        const latest = messages[messages.length - 1];
+        if (latest) {
+          space.lastMessageText = latest.text || latest.attachments?.[0]?.name || '';
+          space.lastMessageSender = latest.isFromMe ? 'Você' : latest.senderName;
+          space.lastMessageTimeMs = latest.timestampMs;
+        }
+        const unread = computeChatSpaceUnreadCount({
+          messages,
+          spaceLastActiveMs: space.lastMessageTimeMs,
+          remoteLastReadTimeIso,
+          hasRemoteReadState,
+          existingUnreadCount: prev?.unreadCount ?? 0,
+          existingLastMessageMs: prev?.lastMessageTimeMs ?? 0,
+        });
+        space.unreadCount = unread.unreadCount;
+        space.lastReadTimeMs = unread.lastReadTimeMs ?? prev?.lastReadTimeMs;
+        return space;
+      });
+
+      if (isAccountRemoved(accId)) return false;
+
+      // Re-read after the requests: the user may have sent or read something meanwhile.
+      const messagesMap = this.getStoredChatMessagesMap();
+      for (const [spaceId, next] of fetched) {
+        messagesMap[spaceId] = next.replace ? next.messages : mergeChatMessages(messagesMap[spaceId] || [], next.messages);
+      }
+      const current = this.readStore<ChatSpace[]>('workspace_chat_spaces_v1', []).filter((s) => !s.isDemo);
+      const currentById = new Map(current.map((s) => [s.id, s]));
+      const freshIds = new Set(hydrated.map((s) => s.id));
+      const merged = hydrated.map((s) => {
+        const now = currentById.get(s.id);
+        return now?.lastReadTimeMs && now.lastReadTimeMs > (s.lastReadTimeMs || 0) && now.lastReadTimeMs >= s.lastMessageTimeMs
+          ? { ...s, lastReadTimeMs: now.lastReadTimeMs, unreadCount: 0 }
+          : s;
+      });
+      const others = current.filter(
+        (s) => !isAccountRemoved(s.accountId) && (normalizeAccountId(s.accountId) !== accId || (truncated && !freshIds.has(s.id))),
+      );
+      merged.forEach((s, idx) => {
+        if (idx >= 40 && (messagesMap[s.id]?.length || 0) > 30) messagesMap[s.id] = messagesMap[s.id].slice(-30);
+      });
+      const saved = this.writeStoreLocalOnly('workspace_chat_messages_v1', messagesMap);
+      // Activity may only advance for messages that really reached the device.
+      const coherent = saved
+        ? merged
+        : merged.map((s) => (fetched.has(s.id) ? { ...s, lastActiveTime: existing.get(s.id)?.lastActiveTime } : s));
+      this.writeStoreLocalOnly('workspace_chat_spaces_v1', deduplicateChatSpaces([...coherent, ...others]));
+      this.writeStoreLocalOnly('workspace_chat_last_sync_v1', Date.now());
+
+      const denied = permissionError as GoogleChatPermissionError | null;
+      const limited = quotaHit as GoogleApiQuotaError | null;
+      if (limited) this.chatBackoffUntil.set(accId, Date.now() + (limited.retryAfterSec || 30) * 1000);
+      if (denied) {
+        diagnose('needs_chat_permission', denied.message, denied.setupUrl);
+      } else if (this.chatMissingFeatures.get(accId)?.has('readState')) {
+        diagnose('needs_readstate_permission', 'Autorize novamente para sincronizar as conversas não lidas.');
+      } else {
+        diagnose('connected', limited ? 'O Google limitou as consultas. O restante chega em instantes.' : undefined);
+      }
+      return !denied;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Falha ao sincronizar o Google Chat.';
+      if (err instanceof GoogleChatSetupError) {
+        diagnose('needs_chat_config', message, err.setupUrl);
+      } else if (err instanceof GoogleChatPermissionError) {
+        diagnose('needs_chat_permission', message, err.setupUrl);
+      } else if (err instanceof GoogleChatUnsupportedAccountError) {
+        diagnose('consumer_account_unsupported', `O Google não liberou o Chat para esta conta: ${message}`);
+      } else if (err instanceof GoogleApiAuthError) {
+        diagnose('disconnected', 'Reconecte esta conta Google para atualizar conversas.');
+      } else {
+        if (err instanceof GoogleApiQuotaError) {
+          this.chatBackoffUntil.set(accId, Date.now() + (err.retryAfterSec || 30) * 1000);
+        }
+        diagnose(
+          'network_error',
+          err instanceof GoogleChatApiError || err instanceof GoogleApiQuotaError
+            ? message
+            : 'Sem conexão com o Google. Nova tentativa em instantes.',
+        );
+      }
+      return err instanceof GoogleChatUnsupportedAccountError;
     }
-    const preservedSpaces = this.readStore<ChatSpace[]>('workspace_chat_spaces_v1', []).filter((s) => {
-      const acc = normalizeAccountId(s.accountId);
-      return !s.isDemo && !syncedSet.has(acc) && !isAccountRemoved(acc);
-    });
-    const mergedSpaces = deduplicateChatSpaces([
-      ...freshSpaces.filter((s) => !isAccountRemoved(s.accountId)),
-      ...preservedSpaces,
-    ]);
-    for (const spaceId of Object.keys(messagesMap)) {
-      const { accountId } = parseNamespacedChatSpaceId(spaceId);
-      if (accountId && isAccountRemoved(accountId)) delete messagesMap[spaceId];
-    }
-    this.writeStoreLocalOnly('workspace_chat_spaces_v1', mergedSpaces);
-    this.writeStoreLocalOnly('workspace_chat_messages_v1', messagesMap);
-    this.writeStoreLocalOnly('workspace_chat_last_sync_v1', Date.now());
-    return { spaces: mergedSpaces, messagesBySpace: messagesMap, meta: this.getChatSyncMeta() };
   }
 
   async sendChatMessage(
     spaceId: string,
     text: string,
-    options?: { threadName?: string },
+    options?: { threadName?: string; attachments?: File[]; requestId?: string },
   ): Promise<{ success: boolean; message?: GoogleChatMessage; spaces: ChatSpace[]; messages: GoogleChatMessage[] }> {
     const cleanText = (text || '').trim();
+    const files = options?.attachments || [];
     const spaces = await this.getChatSpaces();
-    const messagesMap = this.getStoredChatMessagesMap();
-    const existingList = messagesMap[spaceId] || [];
+    const existingList = this.getStoredChatMessagesMap()[spaceId] || [];
     const targetSpace = spaces.find((s) => s.id === spaceId);
-    if (!cleanText || !targetSpace) {
-      return { success: false, spaces, messages: existingList };
-    }
+    if (!cleanText && files.length === 0) return { success: false, spaces, messages: existingList };
+    if (!targetSpace) throw new Error('Conversa não encontrada. Atualize o Chat.');
 
-    const parsed = parseNamespacedChatSpaceId(spaceId);
-    const token =
-      !targetSpace.isDemo && parsed.accountId ? getWorkspaceAccessToken(parsed.accountId) : null;
-    if (!targetSpace.isDemo && !token) {
-      throw this.reconnectError(targetSpace.accountEmail || parsed.accountId || '');
-    }
-
-    let createdMessage: GoogleChatMessage;
-    if (token && !targetSpace.isDemo) {
-      const ok = await confirmWorkspaceAction({
-        title: 'Enviar mensagem no Google Chat?',
-        description: `A mensagem será enviada no espaço "${targetSpace.displayName}" pela conta ${targetSpace.accountEmail}.`,
-        confirmLabel: 'Enviar mensagem',
-      });
-      if (!ok) {
-        return { success: false, spaces, messages: existingList };
+    const created: GoogleChatMessage[] = [];
+    const persist = async (): Promise<{ spaces: ChatSpace[]; messages: GoogleChatMessage[] }> => {
+      // The account may have been removed while the message was on its way.
+      const owner = normalizeAccountId(targetSpace.accountId);
+      if (owner && !targetSpace.isDemo && isAccountRemoved(owner)) {
+        return { spaces: await this.getChatSpaces(), messages: [] };
       }
-      const remote = await sendChatMessageRemote(token, targetSpace.spaceName, cleanText, {
-        threadName: options?.threadName,
-      });
-      createdMessage = normalizeGoogleChatMessage(remote, spaceId, targetSpace.spaceName, {
-        accountId: targetSpace.accountId,
-        accountEmail: targetSpace.accountEmail,
-        accountColor: targetSpace.accountColor,
-        currentUserName: 'Você',
-      });
-      createdMessage.isFromMe = true;
-    } else {
+      const map = this.getStoredChatMessagesMap();
+      map[spaceId] = mergeChatMessages(map[spaceId] || [], created);
+      this.writeStoreLocalOnly('workspace_chat_messages_v1', map);
+      const last = created[created.length - 1];
+      const next = (await this.getChatSpaces()).map((sp) =>
+        sp.id === spaceId && last
+          ? {
+              ...sp,
+              lastMessageText: last.text || last.attachments?.[0]?.name || '',
+              lastMessageSender: 'Você',
+              lastMessageTimeMs: last.timestampMs,
+              unreadCount: 0,
+            }
+          : sp,
+      );
+      this.writeStoreLocalOnly('workspace_chat_spaces_v1', next);
+      return { spaces: next, messages: map[spaceId] };
+    };
+
+    if (targetSpace.isDemo) {
       const now = Date.now();
-      createdMessage = {
+      created.push({
         id: `local_chat_${now}_${Math.random().toString(36).slice(2, 6)}`,
         spaceId,
         spaceName: targetSpace.spaceName,
@@ -3109,29 +4107,44 @@ class GASBridge {
         ...(options?.threadName ? { threadName: options.threadName } : {}),
         createTimeIso: new Date(now).toISOString(),
         timestampMs: now,
-        isDemo: targetSpace.isDemo,
-      };
+        isDemo: true,
+      });
+    } else {
+      const session = this.chatSession(spaceId);
+      if (!session) throw this.reconnectError(targetSpace.accountEmail);
+      const big = files.find((f) => f.size > CHAT_ATTACHMENT_MAX_BYTES);
+      if (big) throw new Error(`"${big.name}" passa do limite de 200 MB.`);
+      try {
+        const uploaded = [];
+        for (const file of files) uploaded.push(await uploadChatAttachmentRemote(session.token, session.spaceName, file));
+        // Google Chat takes one file per message.
+        for (let i = 0; i < Math.max(1, uploaded.length); i += 1) {
+          const remote = await sendChatMessageRemote(session.token, session.spaceName, i === 0 ? cleanText : '', {
+            threadName: options?.threadName,
+            attachment: uploaded[i],
+            requestId: options?.requestId && (i ? `${options.requestId}-${i}` : options.requestId),
+          });
+          this.confirmChatUserId(session.accountId, remote.sender?.name || '');
+          const [message] = await this.normalizeChatMessages(
+            session.accountId,
+            session.token,
+            spaceId,
+            session.spaceName,
+            [remote],
+          );
+          message.isFromMe = true;
+          created.push(message);
+        }
+      } catch (err) {
+        const failure = this.chatActionError(err, targetSpace.accountEmail);
+        if (created.length === 0) throw failure;
+        await persist();
+        throw new Error(`Só ${created.length} de ${files.length} anexos foram enviados. ${failure.message}`);
+      }
     }
 
-    const latestMap = this.getStoredChatMessagesMap();
-    const nextMessages = mergeChatMessages(latestMap[spaceId] || [], [createdMessage]);
-    latestMap[spaceId] = nextMessages;
-    const nextSpaces = deduplicateChatSpaces(
-      (await this.getChatSpaces()).map((sp) =>
-        sp.id === spaceId
-          ? {
-              ...sp,
-              lastMessageText: createdMessage.text,
-              lastMessageSender: 'Você',
-              lastMessageTimeMs: createdMessage.timestampMs,
-              unreadCount: 0,
-            }
-          : sp,
-      ),
-    );
-    this.writeStoreLocalOnly('workspace_chat_messages_v1', latestMap);
-    this.writeStoreLocalOnly('workspace_chat_spaces_v1', nextSpaces);
-    return { success: true, message: createdMessage, spaces: nextSpaces, messages: nextMessages };
+    const saved = await persist();
+    return { success: true, message: created[0], ...saved };
   }
 
   /** Token for a write on a real Google Chat message; null for demo and local-only messages. */
@@ -3152,12 +4165,34 @@ class GASBridge {
     emoji: string,
   ): Promise<GoogleChatMessage[]> {
     const token = await this.chatWriteToken(spaceId, messageId);
-    if (token) await createChatReactionRemote(token, messageId, emoji);
-    const messagesMap = this.getStoredChatMessagesMap();
-    const next = toggleChatMessageReaction(messagesMap[spaceId] || [], messageId, emoji);
-    messagesMap[spaceId] = next;
-    this.writeStoreLocalOnly('workspace_chat_messages_v1', messagesMap);
-    return next;
+    if (!token) {
+      const map = this.getStoredChatMessagesMap();
+      map[spaceId] = toggleChatMessageReaction(map[spaceId] || [], messageId, emoji);
+      this.writeStoreLocalOnly('workspace_chat_messages_v1', map);
+      return map[spaceId];
+    }
+    const { accountId } = parseNamespacedChatSpaceId(spaceId);
+    const accountEmail = this.resolveAccountEmail(accountId) || accountId;
+    let added: boolean;
+    try {
+      const { spaceName } = parseNamespacedChatSpaceId(spaceId);
+      let userId = await this.chatUserId(accountId, token, spaceName);
+      if (!userId) {
+        await this.chatSpaceMembersRaw(spaceId, token, spaceName);
+        userId = await this.chatUserId(accountId, token, spaceName);
+      }
+      if (!userId) throw new Error(`Não foi possível identificar a conta ${accountEmail} no Chat. Autorize novamente.`);
+      const own = await listOwnChatReactionsRemote(token, messageId, userId, emoji);
+      added = own.length === 0;
+      if (added) await createChatReactionRemote(token, messageId, emoji);
+      else for (const name of own) await deleteChatReactionRemote(token, name);
+    } catch (err) {
+      throw this.chatActionError(err, accountEmail);
+    }
+    const map = this.getStoredChatMessagesMap();
+    map[spaceId] = setOwnChatReaction(map[spaceId] || [], messageId, emoji, added);
+    this.writeStoreLocalOnly('workspace_chat_messages_v1', map);
+    return map[spaceId];
   }
 
   async editChatMessage(
@@ -3717,7 +4752,7 @@ class GASBridge {
       manualRetry?: boolean;
       refreshLabels?: boolean;
     },
-  ): Promise<{ changed: boolean; paused: boolean }> {
+  ): Promise<{ changed: boolean; paused: boolean; failed?: boolean }> {
     const norm = normalizeAccountId(accountId);
     if (!norm || !token) return { changed: false, paused: false };
     const st = this.getOrCreateAccountState(norm, this.resolveAccountEmail(norm));
@@ -4085,12 +5120,12 @@ class GASBridge {
       }
       if (err instanceof GoogleApiAuthError) {
         this.recordGmailDiagnostic(norm, { lastError: 'auth_expired' });
-        return { changed: queueFlushed, paused: false };
+        return { changed: queueFlushed, paused: false, failed: true };
       }
       this.recordGmailDiagnostic(norm, {
         lastError: err instanceof Error ? err.message.slice(0, 120) : 'sync_error',
       });
-      return { changed: queueFlushed, paused: false };
+      return { changed: queueFlushed, paused: false, failed: true };
     }
   }
 
@@ -4143,9 +5178,15 @@ class GASBridge {
       const storedReal = this.readStore<EmailItem[]>('workspace_emails_v2', []).filter((e) => !e.isDemo);
       let anyChanged = false;
       let anyPaused = false;
+      const syncedAccounts: string[] = [];
+      const failedAccounts: string[] = [];
+      const pausedAccounts: string[] = [];
       for (const accId of targetIds) {
         const token = getWorkspaceAccessToken(accId);
-        if (!token) continue;
+        if (!token) {
+          failedAccounts.push(accId);
+          continue;
+        }
         const st = this.gmailAccountStates.get(accId);
         const accInboxCount = storedReal.filter((e) => {
           const eAcc = normalizeAccountId(e.accountId || e.accountEmail || '');
@@ -4165,6 +5206,7 @@ class GASBridge {
           recentlyFullSynced &&
           (!wantsForceFull || awaitedHydrate)
         ) {
+          syncedAccounts.push(accId);
           continue;
         }
         const res = await this.syncAccountGmail(accId, token, {
@@ -4173,7 +5215,11 @@ class GASBridge {
           manualRetry: options?.manualRetry,
         });
         if (res.changed) anyChanged = true;
-        if (res.paused) anyPaused = true;
+        if (res.paused) {
+          anyPaused = true;
+          pausedAccounts.push(accId);
+        } else if (res.failed) failedAccounts.push(accId);
+        else syncedAccounts.push(accId);
       }
 
       const [emails, labels] = await Promise.all([this.getEmails(), this.getLabels()]);
@@ -4183,6 +5229,9 @@ class GASBridge {
         meta: this.getGmailSyncMeta(options?.targetAccountId),
         changed: anyChanged,
         paused: anyPaused,
+        syncedAccounts,
+        failedAccounts,
+        pausedAccounts,
       };
     })();
 
@@ -7285,7 +8334,13 @@ class GASBridge {
   }
 
   // --- TASKS (Unified Multi-Account) ---
-  async syncTasksNow(): Promise<{ lists: TaskList[]; tasks: TaskItem[]; syncedRemote: boolean }> {
+  async syncTasksNow(): Promise<{
+    lists: TaskList[];
+    tasks: TaskItem[];
+    syncedRemote: boolean;
+    syncedAccounts?: string[];
+    failedAccounts?: string[];
+  }> {
     const connectedTokens = getAllConnectedGoogleTokens();
     const fallback = this.strictToken();
     if (connectedTokens.length === 0 && !fallback.token) {
@@ -7385,7 +8440,9 @@ class GASBridge {
     const finalTasks = [...merged, ...keptTasks];
     this.writeStoreLocalOnly('workspace_task_lists_v2', finalLists);
     this.writeStoreLocalOnly('workspace_tasks_v2', finalTasks);
-    return { lists: finalLists, tasks: finalTasks, syncedRemote: true };
+    return { lists: finalLists, tasks: finalTasks, syncedRemote: true,
+      syncedAccounts: Array.from(synced),
+      failedAccounts: entries.map((e) => e.accountId).filter((id) => !synced.has(id)) };
   }
   async getTaskLists(): Promise<TaskList[]> {
     if (this.hasStoreKey('workspace_task_lists_v2')) {
@@ -7721,11 +8778,15 @@ class GASBridge {
       return fallback;
     }
   }
-  private writeStoreLocalOnly<T>(key: string, value: T): void {
+  /** false when nothing could be written to the device. */
+  private writeStoreLocalOnly<T>(key: string, value: T): boolean {
     this.storeCache.set(key, value);
     try {
       localStorage.setItem(key, JSON.stringify(value));
     } catch {
+      if (key === 'workspace_chat_messages_v1') {
+        return this.writeTrimmedChatMessages(value as unknown as Record<string, GoogleChatMessage[]>);
+      }
       // Recover gracefully from QuotaExceededError when email bodies bloat localStorage
       if (key === 'workspace_emails_v2' && Array.isArray(value)) {
         const compacted = compactEmailsForLocalStorage(value as unknown as EmailItem[], {
@@ -7745,11 +8806,31 @@ class GASBridge {
             });
             localStorage.setItem(key, JSON.stringify(ultraCompact));
           } catch {
-            /* storage indisponível */
+            return false;
           }
         }
+        return true;
       }
+      return false;
     }
+    return true;
+  }
+  /** Keeps the newest messages of each conversation; older ones are read again on demand. */
+  private writeTrimmedChatMessages(all: Record<string, GoogleChatMessage[]>): boolean {
+    for (const keep of [50, 20, 5, 1]) {
+      const trimmed = Object.fromEntries(Object.entries(all).map(([id, list]) => [id, list.slice(-keep)]));
+      try {
+        localStorage.setItem('workspace_chat_messages_v1', JSON.stringify(trimmed));
+      } catch {
+        continue;
+      }
+      this.storeCache.set('workspace_chat_messages_v1', trimmed);
+      for (const [id, list] of Object.entries(all)) {
+        if (list.length > keep) this.chatNextPageTokens.delete(id);
+      }
+      return true;
+    }
+    return false;
   }
   private writeStore<T>(key: string, value: T): void {
     this.writeStoreLocalOnly(key, value);

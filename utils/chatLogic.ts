@@ -8,6 +8,7 @@ export type ChatAccountStatusKind =
   | 'needs_chat_permission'
   | 'needs_readstate_permission'
   | 'consumer_account_unsupported'
+  | 'network_error'
   | 'disconnected';
 
 export interface ChatSpace {
@@ -23,6 +24,8 @@ export interface ChatSpace {
   lastMessageText?: string;
   lastMessageSender?: string;
   lastMessageTimeMs: number;
+  /** Google's lastActiveTime at the last message fetch: unchanged means nothing new to load. */
+  lastActiveTime?: string;
   lastReadTimeMs?: number;
   unreadCount: number;
   isDemo?: boolean;
@@ -34,6 +37,8 @@ export interface ChatAttachmentItem {
   driveFileId?: string;
   thumbnailUri?: string;
   downloadUri?: string;
+  resourceName?: string;
+  mediaResourceName?: string;
 }
 
 export interface ChatReactionSummary {
@@ -47,6 +52,7 @@ export interface ChatSpaceMember {
   avatar?: string;
   type?: string;
   role?: string;
+  email?: string;
 }
 
 export interface ChatMessage {
@@ -79,6 +85,8 @@ export interface ChatAccountDiagnostics {
   status: ChatAccountStatusKind;
   message?: string;
   setupUrl?: string;
+  /** Features that need "Autorize novamente"; the rest of the Chat keeps working. */
+  missingFeatures?: string[];
 }
 
 export interface ChatSyncMeta {
@@ -108,6 +116,8 @@ export interface RawGoogleChatMessage {
   text?: string;
   formattedText?: string;
   createTime?: string;
+  lastUpdateTime?: string;
+  deleteTime?: string;
   thread?: {
     name?: string;
   };
@@ -122,6 +132,7 @@ export interface RawGoogleChatMessage {
     thumbnailUri?: string;
     downloadUri?: string;
     driveDataRef?: { driveFileId?: string };
+    attachmentDataRef?: { resourceName?: string };
   }>;
   sender?: {
     name?: string;
@@ -151,6 +162,8 @@ export function parseNamespacedChatSpaceId(spaceId: string): {
     spaceName: spaceId.slice(idx + 2),
   };
 }
+
+export const UNNAMED_CHAT_PERSON = 'Pessoa sem nome visível';
 
 export function isConsumerGmailAddress(email?: string | null): boolean {
   const norm = normalizeAccountId(email);
@@ -220,6 +233,8 @@ export function normalizeGoogleChatMessage(
     accountEmail: string;
     accountColor: string;
     currentUserName?: string;
+    /** Google account id: the same number Chat uses in users/{id}. */
+    currentUserId?: string;
     currentUserAvatar?: string;
     memberNameByUserId?: Map<string, string>;
     avatarLookup?: (nameOrId?: string) => string | undefined;
@@ -229,14 +244,17 @@ export function normalizeGoogleChatMessage(
   const senderName =
     raw.sender?.displayName?.trim() ||
     (senderUserId ? account.memberNameByUserId?.get(senderUserId)?.trim() : undefined) ||
-    'Participante';
+    UNNAMED_CHAT_PERSON;
   const createTimeIso = raw.createTime || new Date().toISOString();
   const parsedMs = Date.parse(createTimeIso);
   const timestampMs = Number.isFinite(parsedMs) ? parsedMs : Date.now();
   const text = (raw.text || raw.formattedText || '').trim();
   const lowerSender = senderName.toLowerCase();
   const lowerMe = (account.currentUserName || '').trim().toLowerCase();
-  const isFromMe = Boolean(lowerMe && lowerSender === lowerMe);
+  const isFromMe =
+    account.currentUserId && senderUserId
+      ? senderUserId === `users/${account.currentUserId}`
+      : Boolean(lowerMe && lowerSender === lowerMe);
   const senderAvatar = isFromMe
     ? account.currentUserAvatar || account.avatarLookup?.(senderName) || account.avatarLookup?.(account.accountEmail)
     : account.avatarLookup?.(senderName) || account.avatarLookup?.(senderUserId);
@@ -259,6 +277,8 @@ export function normalizeGoogleChatMessage(
             driveFileId: att.driveDataRef?.driveFileId?.trim() || undefined,
             thumbnailUri: att.thumbnailUri?.trim() || undefined,
             downloadUri: att.downloadUri?.trim() || undefined,
+            resourceName: att.name?.trim() || undefined,
+            mediaResourceName: att.attachmentDataRef?.resourceName?.trim() || undefined,
           }))
       : undefined;
 
@@ -278,6 +298,7 @@ export function normalizeGoogleChatMessage(
     ...(threadName ? { threadName } : {}),
     ...(reactions && reactions.length > 0 ? { reactions } : {}),
     ...(attachments && attachments.length > 0 ? { attachments } : {}),
+    ...(raw.lastUpdateTime && raw.lastUpdateTime !== createTimeIso ? { edited: true } : {}),
     createTimeIso,
     timestampMs,
     isDemo: false,
@@ -360,7 +381,9 @@ export function mergeChatMessages(existing: ChatMessage[], incoming: ChatMessage
     if (msg?.id) byId.set(msg.id, msg);
   }
   for (const msg of incoming) {
-    if (msg?.id) byId.set(msg.id, msg);
+    if (!msg?.id) continue;
+    const mine = msg.myReactions || byId.get(msg.id)?.myReactions;
+    byId.set(msg.id, mine ? { ...msg, myReactions: mine } : msg);
   }
   return Array.from(byId.values()).sort((a, b) => a.timestampMs - b.timestampMs);
 }
@@ -638,6 +661,22 @@ export function createDemoChatBundle(
   ];
 
   return { spaces, messagesBySpace };
+}
+
+/** Applies what Google confirmed about the user's own reaction. */
+export function setOwnChatReaction(messages: ChatMessage[], messageId: string, emoji: string, added: boolean): ChatMessage[] {
+  return messages.map((msg) => {
+    if (msg.id !== messageId) return msg;
+    const reactions = [...(msg.reactions || [])];
+    const idx = reactions.findIndex((r) => r.emoji === emoji);
+    if (idx === -1) {
+      if (added) reactions.push({ emoji, count: 1 });
+    } else {
+      reactions[idx] = { ...reactions[idx], count: reactions[idx].count + (added ? 1 : -1) };
+    }
+    const mine = (msg.myReactions || []).filter((e) => e !== emoji);
+    return { ...msg, reactions: reactions.filter((r) => r.count > 0), myReactions: added ? [...mine, emoji] : mine };
+  });
 }
 
 export function toggleChatMessageReaction(

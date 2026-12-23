@@ -296,6 +296,7 @@ export default defineConfig(({ mode }) => {
             ],
           },
           workbox: {
+            importScripts: ['notification-click.js'],
             navigateFallbackDenylist: [/^\/api\//],
             globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
             maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,

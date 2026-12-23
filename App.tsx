@@ -3,7 +3,7 @@ import {
   Search, Plus, X, ArrowRight, Home, Calendar, LogOut, Info, Bell, Trash2,
   ExternalLink, Globe, MapPin, Sun, Moon, AlertCircle,
   GripVertical, ChevronLeft, ChevronRight, Maximize2, Star,
-  SlidersHorizontal, RotateCcw, Check, RefreshCw
+  SlidersHorizontal, RotateCcw, Check, RefreshCw, Command
 } from 'lucide-react';
 import WeatherWidget from './components/WeatherWidget';
 import AppViewer from './components/AppViewer';
@@ -76,6 +76,16 @@ import { clearOfflineCache } from './utils/offlineCache';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAStatusBar';
 import { WorkspaceConfirmDialog } from './components/WorkspaceConfirmDialog';
 import { confirmWorkspaceAction } from './utils/workspaceConfirm';
+import AccountSwitcherBar from './components/AccountSwitcherBar';
+import CommandPalette from './components/hub/CommandPalette';
+import NotificationCenter from './components/hub/NotificationCenter';
+import QuickCreate, { type QuickCreateMode } from './components/hub/QuickCreate';
+import { useBackgroundSync } from './components/hub/useBackgroundSync';
+import { useNotifications } from './components/hub/useNotifications';
+import { openTarget, type InitialTarget } from './components/hub/openTarget';
+import { clearHubStorage, parseMutedChatIds, publishAccountBadges, readChatPrefsRaw, setHubFilter, useHubFilter } from './components/hub/hubStore';
+import { buildActivityFeed, countBadges, eventAccountId, resolveAccountFilter, type NotificationEntry, type SyncChannel } from './utils/activityFeed';
+import { isPaletteShortcut } from './utils/commandPalette';
 
 type HomeModuleId = 'agenda' | 'tasks' | 'inbox' | 'postits';
 type ModuleSpan = 3 | 4 | 5 | 6 | 7 | 8 | 9 | 12;
@@ -136,7 +146,10 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [isInputFocused, setIsInputFocused] = useState(false); 
   const [chatHistory, setChatHistory] = useState<Array<{role: 'user' | 'assistant', text: string, sources?: GroundingSource[]}>>([]);
-  const [activeApp, setActiveApp] = useState<{type: string, data?: AppOpenPayload} | null>(null);
+  const [activeApp, setActiveApp] = useState<{type: string, data?: AppOpenPayload, target?: InitialTarget, nonce?: number} | null>(null);
+  const [showPalette, setShowPalette] = useState(false);
+  const [quickCreate, setQuickCreate] = useState<{ mode: QuickCreateMode; accountId?: string; email?: string } | null>(null);
+  const openSeqRef = useRef(0);
   const [cloudUser, setCloudUser] = useState<CloudUserProfile | null>(null);
   const cloudUserRef = useRef<CloudUserProfile | null>(null);
   cloudUserRef.current = cloudUser;
@@ -156,7 +169,8 @@ export default function App() {
   const [connectedAccounts, setConnectedAccounts] = useState<ConnectedAccountRecord[]>(() =>
     bridge.getConnectedAccounts({ provider: 'google' }),
   );
-  const [selectedOrgId, setSelectedOrgId] = useState<'all' | string>('all');
+  const hubFilter = useHubFilter();
+  const selectedOrgId = hubFilter.orgId;
   const [widgetTransitionTick, setWidgetTransitionTick] = useState(0);
 
   const organizations = useMemo(
@@ -165,14 +179,29 @@ export default function App() {
   );
 
   useEffect(() => {
-    if (selectedOrgId === 'all') return;
+    if (selectedOrgId === 'all' || organizations.length === 0) return;
     if (!organizations.some((org) => org.id === selectedOrgId)) {
-      setSelectedOrgId('all');
+      setHubFilter({ orgId: 'all' });
     }
   }, [organizations, selectedOrgId]);
 
+  useEffect(() => {
+    if (loading) return;
+    const ids = connectedAccounts.map((a) => normalizeAccountId(a.id || a.email));
+    const accountId = resolveAccountFilter(hubFilter.accountId, ids);
+    if (accountId !== hubFilter.accountId) setHubFilter({ accountId });
+  }, [loading, hubFilter.accountId, connectedAccounts]);
+
+  const hubScope = useMemo<ReadonlySet<string> | null>(() => {
+    if (hubFilter.accountId !== 'all') return new Set([hubFilter.accountId]);
+    if (selectedOrgId === 'all') return null;
+    return new Set(
+      filterAccountsByOrganization(connectedAccounts, selectedOrgId).map((a) => normalizeAccountId(a.id || a.email)),
+    );
+  }, [hubFilter.accountId, selectedOrgId, connectedAccounts]);
+
   const handleSelectOrganization = (nextOrgId: 'all' | string) => {
-    setSelectedOrgId(nextOrgId);
+    setHubFilter({ orgId: nextOrgId, accountId: 'all' });
     setWidgetTransitionTick((prev) => prev + 1);
   };
 
@@ -344,6 +373,7 @@ export default function App() {
           const switchedFrom = cloudUserRef.current?.uid;
           if (switchedFrom && !switchedFrom.startsWith('byok:') && switchedFrom !== firebaseUser.uid) {
             bridge.clearWorkspaceSessionData();
+            clearHubStorage();
             setConnectedAccounts([]);
             setData(await bridge.getInitialData());
           }
@@ -400,6 +430,7 @@ export default function App() {
           bridge.setCloudUser(null);
           if (previousUser && !previousUser.uid.startsWith('byok:')) {
             bridge.clearWorkspaceSessionData();
+            clearHubStorage();
             setConnectedAccounts([]);
             setData(await bridge.getInitialData());
           }
@@ -575,6 +606,7 @@ export default function App() {
         // ignore storage errors
       }
       bridge.clearWorkspaceSessionData();
+      clearHubStorage();
       await clearOfflineCache().catch(() => {});
       // A full reload stops in-flight syncs from writing the previous user's data back.
       window.location.reload();
@@ -634,6 +666,77 @@ export default function App() {
       }, 4000);
       toastTimersRef.current.add(timerId);
       setNotifications(prev => [{ id, title: 'Sistema', text: message, time: 'Agora', read: false }, ...prev].slice(0, 50));
+  };
+
+  const syncSkip = new Set<SyncChannel>(
+    activeApp && (activeApp.type === 'mail' || activeApp.type === 'chat' || activeApp.type === 'tasks')
+      ? [activeApp.type]
+      : [],
+  );
+  const syncReady = useBackgroundSync({
+    enabled: Boolean(cloudUser) && hasWorkspaceToken,
+    skip: syncSkip,
+    onData: (patch) => setData((prev) => (prev ? { ...prev, ...patch } : prev)),
+  });
+
+  const chatPrefsRaw = readChatPrefsRaw();
+  const mutedChatIds = useMemo(() => parseMutedChatIds(chatPrefsRaw), [chatPrefsRaw]);
+  const activityFeed = useMemo(
+    () =>
+      buildActivityFeed(
+        { emails: data?.emails, chatSpaces: data?.chatSpaces, events: data?.events, tasks: data?.tasks, mutedChatIds },
+        connectedAccounts,
+      ),
+    [data?.emails, data?.chatSpaces, data?.events, data?.tasks, mutedChatIds, connectedAccounts],
+  );
+  const badges = useMemo(() => countBadges(activityFeed), [activityFeed]);
+
+  useEffect(() => {
+    publishAccountBadges(badges.byAccount);
+    document.title = badges.total > 0 ? `(${badges.total}) Google OS` : 'Google OS';
+  }, [badges]);
+
+  const openFromHub = (type: string, payload?: AppOpenPayload, target?: InitialTarget) => {
+    openSeqRef.current += 1;
+    openApp(type, payload, target, openSeqRef.current);
+  };
+
+  const openNotification = (entry: NotificationEntry) => {
+    setShowNotifications(false);
+    void openTarget({ kind: entry.kind, id: entry.refId, accountId: entry.accountId }, openFromHub);
+  };
+
+  const notificationsApi = useNotifications(
+    activityFeed,
+    cloudUser ? connectedAccounts.map((a) => normalizeAccountId(a.id || a.email)) : [],
+    syncReady,
+    openNotification,
+  );
+
+  const canUsePalette = Boolean(cloudUser) || guestBypass;
+  const activeAppType = activeApp?.type;
+  useEffect(() => {
+    if (!canUsePalette) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      // Docs and rich text fields use Ctrl+K to insert links.
+      if (!isPaletteShortcut(e) || activeAppType === 'doc' || (e.target as HTMLElement | null)?.isContentEditable) return;
+      e.preventDefault();
+      setShowPalette(true);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [canUsePalette, activeAppType]);
+
+  const startCreate = (mode: QuickCreateMode, accountId?: string, email?: string) => {
+    if ((mode === 'mail' || mode === 'chat') && connectedAccounts.length === 0) {
+      addToast('Conecte uma conta Google.');
+      return;
+    }
+    setQuickCreate({
+      mode,
+      accountId: accountId || (hubFilter.accountId !== 'all' ? hubFilter.accountId : undefined),
+      email,
+    });
   };
 
   const updateTasks = (newTasks: TaskItem[]) => {
@@ -949,10 +1052,10 @@ export default function App() {
               title,
               start: start.toISOString(),
               end: end.toISOString(),
-              description: 'Compromisso adicionado pelo Calendário estendido da Home.',
               color: '#3B82F6',
-              accountId:
-                  selectedOrgId === 'all'
+              accountId: hubFilter.accountId !== 'all'
+                  ? hubFilter.accountId
+                  : selectedOrgId === 'all'
                       ? undefined
                       : filterAccountsByOrganization(connectedAccounts, selectedOrgId)[0]?.id,
           });
@@ -1195,9 +1298,9 @@ export default function App() {
     return 'Boa noite';
   };
 
-  const openApp = (type: string, fileData?: AppOpenPayload) => {
+  const openApp = (type: string, fileData?: AppOpenPayload, target?: InitialTarget, nonce?: number) => {
     setAiMode(false);
-    setActiveApp({ type, data: fileData });
+    setActiveApp({ type, data: fileData, target, nonce });
     setActiveTab(type);
     setShowAppLauncher(false);
   };
@@ -1294,6 +1397,35 @@ export default function App() {
       { id: 'settings', label: 'Configurações', icon: <GoogleIcons.Settings className="w-8 h-8 glass-icon-svg"/> },
   ];
 
+  const inSelectedAccount = (item: { accountId?: string; accountEmail?: string }) =>
+    hubFilter.accountId === 'all' || normalizeAccountId(item.accountId || item.accountEmail) === hubFilter.accountId;
+
+  const eventMeta = (ev: CalendarEvent) => {
+    const calendar = (data.calendars || []).find((c) => c.id === ev.calendarId)?.name;
+    const guestCount = ev.guests?.length || 0;
+    return [
+      ev.accountEmail,
+      calendar !== ev.accountEmail ? calendar : '',
+      ev.location,
+      guestCount > 0 ? `${guestCount} ${guestCount === 1 ? 'convidado' : 'convidados'}` : '',
+    ]
+      .filter(Boolean)
+      .join(' · ');
+  };
+
+  const dockBadge = (appId: string) => {
+    const count = badges.apps[appId] || 0;
+    return count > 0 ? (
+      <span
+        data-testid={`dock-badge-${appId}`}
+        className="absolute top-0 right-0 min-w-[16px] h-4 px-1 rounded-full bg-[#d93025] text-white text-[10px] font-semibold leading-4 text-center pointer-events-none"
+      >
+        {count > 99 ? '99+' : count}
+        <span className="sr-only"> pendentes</span>
+      </span>
+    ) : null;
+  };
+
   const filteredQuickCreateApps = filterLauncherAppsByOrganization(
       pinnedDockApps,
       selectedOrgId,
@@ -1360,6 +1492,36 @@ export default function App() {
       </div>
 
       <WorkspaceConfirmDialog isDarkMode={darkMode} />
+      {canUsePalette && showPalette && (
+        <CommandPalette
+          data={data}
+          accounts={connectedAccounts}
+          apps={launcherApps}
+          scope={hubScope}
+          openApp={openFromHub}
+          onClose={() => setShowPalette(false)}
+          onCreate={startCreate}
+          onAddAccount={() => void handleAddGoogleAccount()}
+          onToggleTheme={handleToggleTheme}
+        />
+      )}
+      {canUsePalette && quickCreate && (
+        <QuickCreate
+          mode={quickCreate.mode}
+          accountId={quickCreate.accountId}
+          initialEmail={quickCreate.email}
+          accounts={connectedAccounts}
+          calendars={data.calendars || []}
+          showToast={addToast}
+          onClose={() => setQuickCreate(null)}
+          onDone={(message, chatId, accountId) => {
+            setQuickCreate(null);
+            addToast(message);
+            void refreshDashboardData();
+            if (chatId) void openTarget({ kind: 'chat', id: chatId, accountId }, openFromHub);
+          }}
+        />
+      )}
       <OfflineIndicator />
 
       {!cloudUser && !guestBypass ? (
@@ -1382,6 +1544,8 @@ export default function App() {
       <>
       {activeApp && (
           <AppViewer
+              key={activeApp.nonce ?? 'app'}
+              initialTarget={activeApp.target}
               type={activeApp.type}
               onClose={closeActiveApp}
               data={
@@ -1549,7 +1713,7 @@ export default function App() {
                                 key={app.id} 
                                 type="button"
                                 data-testid={`dock-app-${app.id}`}
-                                aria-label={app.label}
+                                aria-label={badges.apps[app.id] ? `${app.label}, ${badges.apps[app.id]} pendentes` : app.label}
                                 onClick={() => app.id === 'search' ? toggleSearch() : openApp(app.id)}
                                 className={`group relative flex items-center justify-center w-10 h-10 sm:w-11 sm:h-11 rounded-full shrink-0 transition-all duration-300 ease-[cubic-bezier(0.16,1,0.3,1)] active:scale-90 ${
                                     isActive 
@@ -1568,6 +1732,7 @@ export default function App() {
                                 {isActive && (
                                     <div className={`w-1 h-1 rounded-full absolute bottom-1 left-1/2 -translate-x-1/2 ${darkMode ? 'bg-white' : 'bg-[#0071E3]'}`}></div>
                                 )}
+                                {dockBadge(app.id)}
                                 <span className={`hidden sm:block absolute -top-9 left-1/2 -translate-x-1/2 opacity-0 group-hover:opacity-100 group-hover:-translate-y-0.5 pointer-events-none px-2.5 py-1 rounded-xl text-[11px] font-medium tracking-[-0.01em] transition-all duration-200 backdrop-blur-xl border shadow-lg whitespace-nowrap z-50 ${darkMode ? 'bg-[#1D1D1F]/90 text-white border-white/15' : 'bg-[#1D1D1F]/90 text-white border-black/10'}`}>
                                     {app.label}
                                 </span>
@@ -1601,6 +1766,16 @@ export default function App() {
                           </>
                       )}
                       <div className={`w-[1px] h-5 mx-0.5 shrink-0 ${darkMode ? 'bg-white/15' : 'bg-black/12'}`} aria-hidden="true" />
+                      <button
+                          type="button"
+                          data-testid="dock-palette-btn"
+                          aria-label="Buscar em todas as contas (Ctrl+K)"
+                          title="Buscar em todas as contas (Ctrl+K)"
+                          onClick={() => setShowPalette(true)}
+                          className={`flex items-center justify-center w-9 h-9 sm:w-10 sm:h-10 rounded-full shrink-0 cursor-pointer ${darkMode ? 'text-white/65 hover:text-white hover:bg-white/[0.09]' : 'text-black/55 hover:text-black hover:bg-black/[0.05]'}`}
+                      >
+                          <Command size={16} />
+                      </button>
                       <button
                           type="button"
                           data-testid="dock-customize-btn"
@@ -1755,8 +1930,8 @@ export default function App() {
         inert={isAppOpen || undefined}
         className={`max-w-7xl mx-auto p-3 sm:p-4 md:px-8 md:pt-5 md:pb-24 flex flex-col min-h-screen md:h-screen relative z-10 pb-28 ${isAppOpen ? 'pointer-events-none invisible' : ''}`}
       >
-        <header className={`relative z-40 mb-3 sm:mb-4 min-h-14 sm:h-16 shrink-0 flex items-center px-1 sm:px-2 justify-between gap-2 transition-all duration-700 ${aiMode ? 'opacity-0 -translate-y-10 pointer-events-none' : 'opacity-100 translate-y-0'}`}>
-            <div className="flex flex-col justify-center animate-in fade-in duration-300 relative z-10 min-w-0">
+        <header className={`relative z-40 mb-3 sm:mb-4 min-h-14 sm:min-h-16 shrink-0 flex flex-wrap sm:flex-nowrap items-center px-1 sm:px-2 justify-between gap-2 transition-all duration-700 ${aiMode ? 'opacity-0 -translate-y-10 pointer-events-none' : 'opacity-100 translate-y-0'}`}>
+            <div className="flex flex-col justify-center animate-in fade-in duration-300 relative z-20 min-w-0 basis-full sm:basis-auto">
                 <h1
                   className={`text-2xl sm:text-3xl md:text-[34px] font-semibold tracking-[-0.03em] leading-tight truncate ${
                     darkMode
@@ -1766,10 +1941,35 @@ export default function App() {
                 >
                    {getGreeting()}{(nickname || cloudUser?.name) ? <>, <span className="font-semibold">{nickname || cloudUser!.name.split(' ')[0]}</span></> : null}
                 </h1>
+                {connectedAccounts.length > 1 && (
+                  <div className="mt-1">
+                    <AccountSwitcherBar
+                      compact
+                      accounts={connectedAccounts}
+                      selectedAccountId={hubFilter.accountId}
+                      onSelectAccount={(accountId) => setHubFilter({ orgId: 'all', accountId })}
+                      onAddAccount={() => handleAddGoogleAccount()}
+                      onReconnectAccount={(account) => handleAddGoogleAccount(account.email)}
+                      isDarkMode={darkMode}
+                      busy={authBusy}
+                    />
+                  </div>
+                )}
             </div>
-            <div className="flex items-center gap-1.5 sm:gap-3 animate-in fade-in duration-300 relative z-10 shrink-0">
+            <div className="flex items-center gap-1.5 sm:gap-3 animate-in fade-in duration-300 relative z-10 shrink-0 ml-auto">
                 <PWAInstallButton compact isDarkMode={darkMode} />
                 <WeatherWidget darkMode={darkMode} textColor={textColor} fallbackTemp={data.weather.temp} />
+
+                <button
+                    type="button"
+                    data-testid="header-palette-btn"
+                    onClick={() => setShowPalette(true)}
+                    className={`w-10 h-10 shrink-0 rounded-full flex items-center justify-center glass-control ${darkMode ? 'text-white/80 hover:text-white' : 'text-gray-700 hover:text-black'}`}
+                    title="Buscar em todas as contas (Ctrl+K)"
+                    aria-label="Buscar em todas as contas"
+                >
+                    <Search size={18} />
+                </button>
 
                 <button
                     type="button"
@@ -1805,27 +2005,21 @@ export default function App() {
                          aria-label="Notificações"
                      >
                          <Bell size={18} />
-                         {notifications.some(n => !n.read) && <span className={`absolute top-2 right-2 w-2 h-2 bg-[#EA4335] rounded-full ring-2 ${darkMode ? 'ring-[#050505]' : 'ring-white'}`}></span>}
+                         {(notifications.some(n => !n.read) || notificationsApi.items.some(n => !n.read)) && <span className={`absolute top-2 right-2 w-2 h-2 bg-[#EA4335] rounded-full ring-2 ${darkMode ? 'ring-[#050505]' : 'ring-white'}`}></span>}
                      </button>
                      {showNotifications && (
-                         <div className="absolute top-14 right-0 w-[360px] max-w-[calc(100vw-24px)] glass-popover rounded-3xl p-0 z-50 animate-in fade-in zoom-in duration-200 overflow-hidden flex flex-col">
-                            <div className={`p-4 border-b ${cardHeaderBorder} flex justify-between items-center`}>
-                                <span className={`text-sm font-medium ${textColor}`}>Notificações</span>
-                                <button type="button" className={`min-h-[24px] px-2 text-xs ${subTextColor} hover:text-blue-500`} onClick={() => setNotifications([])}>Limpar tudo</button>
-                            </div>
-                            <div className="max-h-[300px] overflow-y-auto custom-scrollbar p-2 space-y-1.5">
-                                {notifications.length === 0 ? <div className={`p-6 text-center text-xs ${subTextColor}`}>Nenhuma notificação nova</div> : notifications.map(n => (
-                                    <div key={n.id} className="p-3 rounded-xl flex items-start gap-3 glass-item transition-all relative group">
-                                        <div className="p-2 bg-[#4E79F3]/15 rounded-full text-[#4E79F3]"><Info size={16}/></div>
-                                        <div className="flex-1 min-w-0 pr-5">
-                                            <div className="flex justify-between items-baseline gap-2"><h4 className={`text-sm font-medium ${textColor} truncate`}>{n.title}</h4><span className={`text-[10px] ${subTextColor} shrink-0`}>{n.time}</span></div>
-                                            <p className={`text-xs ${subTextColor} mt-0.5 leading-relaxed`}>{n.text}</p>
-                                        </div>
-                                        <button type="button" aria-label="Dispensar notificação" onClick={(e) => { e.stopPropagation(); setNotifications(prev => prev.filter(item => item.id !== n.id)); }} className={`absolute top-2 right-2 w-6 h-6 flex items-center justify-center rounded-md ${darkMode ? 'text-white/40 hover:text-white' : 'text-black/40 hover:text-black'} opacity-0 group-hover:opacity-100 transition-all`}><X size={12}/></button>
-                                    </div>
-                                ))}
-                            </div>
-                         </div>
+                         <NotificationCenter
+                             api={notificationsApi}
+                             system={notifications}
+                             accounts={connectedAccounts}
+                             onOpen={openNotification}
+                             onDismissSystem={(id) => setNotifications(prev => prev.filter(item => item.id !== id))}
+                             onClearSystem={() => setNotifications([])}
+                             onMarkAllRead={() => {
+                                 notificationsApi.patchItems((list) => list.map((n) => ({ ...n, read: true })));
+                                 setNotifications(prev => prev.map(n => ({ ...n, read: true })));
+                             }}
+                         />
                      )}
                 </div>
 
@@ -2092,13 +2286,13 @@ export default function App() {
                         normalizeAccountId(acc.email),
                     ]),
                 );
-                const allTasks = (data.tasks || []).filter(
+                const allTasks = (data.tasks || []).filter(inSelectedAccount).filter(
                     (t: TaskItem) =>
                         selectedOrgId === 'all' || orgAccountRefs.has(normalizeAccountId(t.accountId || t.accountEmail || '')),
                 );
 
                 const scopedHomeEvents = filterEventsByOrganization(
-                    deduplicateUnifiedCalendarEvents(data.events || []),
+                    deduplicateUnifiedCalendarEvents((data.events || []).filter((ev) => !hubScope || hubScope.has(eventAccountId(ev)))),
                     selectedOrgId,
                 );
                 const sortedEvents = [...scopedHomeEvents]
@@ -2153,7 +2347,7 @@ export default function App() {
                     : new Intl.DateTimeFormat('pt-BR', { day: 'numeric', month: 'short', year: 'numeric' }).format(selectedAgendaDate);
 
                 const allEmails = filterEmailsByOrganization(
-                    deduplicateAndGroupEmailsByThread(data.emails || []),
+                    deduplicateAndGroupEmailsByThread((data.emails || []).filter(inSelectedAccount)),
                     selectedOrgId,
                 ).filter(
                     (e: EmailItem) => emailBelongsToFolder(e, 'inbox') && !e.isMuted,
@@ -2168,7 +2362,7 @@ export default function App() {
                 const overdueTasksCount = allTasks.filter((t: TaskItem) => isTaskOverdue(t.date, t.completed)).length;
                 const dueTodayTasksCount = pendingTasks.filter((t: TaskItem) => isTaskDueToday(t.date)).length;
 
-                const allChatSpaces: ChatSpace[] = filterChatSpacesByOrganization(data.chatSpaces || [], selectedOrgId);
+                const allChatSpaces: ChatSpace[] = filterChatSpacesByOrganization((data.chatSpaces || []).filter((sp) => inSelectedAccount(sp) && !mutedChatIds.has(sp.id)), selectedOrgId);
                 const unreadChatsCount = allChatSpaces.reduce((acc, s) => acc + Math.max(0, s.unreadCount || 0), 0);
                 const latestChatSpace =
                     allChatSpaces.find((s) => (s.unreadCount || 0) > 0) || allChatSpaces[0] || null;
@@ -2672,9 +2866,10 @@ export default function App() {
                                                                     {startTimeStr}
                                                                 </span>
                                                             </div>
-                                                            <p className="text-[11px] text-white/85 leading-relaxed mt-1 line-clamp-2">
-                                                                {ev.description || ev.location || 'Reunião sincronizada com a equipe'}
-                                                            </p>
+                                                            {ev.description && (
+                                                                <p className="text-[11px] text-white/85 leading-relaxed mt-1 line-clamp-2">{ev.description}</p>
+                                                            )}
+                                                            <p className="text-[11px] text-white/85 leading-relaxed mt-1 line-clamp-2 break-words">{eventMeta(ev)}</p>
                                                             <div className="flex items-center justify-between mt-2.5 gap-2">
                                                                 <div className="flex items-center -space-x-2 overflow-hidden">
                                                                     {guests.slice(0, 4).map((g: EventGuest, gIdx: number) => {
@@ -2749,8 +2944,7 @@ export default function App() {
                                                             </div>
                                                             <div className="flex items-center justify-between gap-2 mt-0.5 min-w-0">
                                                                 <p className={`text-[11px] ${subTextColor} truncate`}>
-                                                                    {ev.accountEmail ? `${ev.accountEmail} · ` : ''}
-                                                                    {ev.description || ev.location || 'Calendário Principal'}
+                                                                    {eventMeta(ev)}
                                                                 </p>
                                                                 {guests.length > 0 && (
                                                                     <div className="flex items-center -space-x-1.5 shrink-0 opacity-80 group-hover:opacity-100 transition-opacity">

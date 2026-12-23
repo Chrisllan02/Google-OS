@@ -28,6 +28,7 @@ export interface EmailAttachmentItem {
 }
 
 export interface EmailThreadMessage {
+  replyTo?: string;
   id: string;
   threadId?: string;
   messageIdHeader?: string;
