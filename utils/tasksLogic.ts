@@ -25,6 +25,34 @@ export function isGoogleTask(task: Pick<TaskItem, 'id' | 'accountId'>): boolean 
   return Boolean(task.accountId) && !/^(tk_|sub_)/.test(String(task.id));
 }
 
+export function flattenTasks(tasks: TaskItem[]): TaskItem[] {
+  return tasks.flatMap((t) => [t, ...flattenTasks(t.subtasks || [])]);
+}
+
+/** Estrela, hora, repetição, origem e subtarefas locais só existem neste aparelho: a sincronização não pode apagar. */
+export function keepLocalTaskFields(
+  remote: TaskItem[],
+  cached: TaskItem[],
+  keyOf: (task: TaskItem) => string,
+): TaskItem[] {
+  const cachedByKey = new Map(flattenTasks(cached).map((t) => [keyOf(t), t]));
+  const merge = (t: TaskItem): TaskItem => {
+    const own = cachedByKey.get(keyOf(t));
+    const subtasks = [
+      ...(t.subtasks || []).map(merge),
+      ...(own?.subtasks || []).filter((s) => String(s.id).startsWith('tk_')),
+    ];
+    return {
+      ...t,
+      ...(own
+        ? { starred: own.starred, time: own.time, recurrence: own.recurrence, linkedSource: own.linkedSource }
+        : {}),
+      ...(subtasks.length > 0 ? { subtasks } : {}),
+    };
+  };
+  return remote.map(merge);
+}
+
 export function findTaskById(tasks: TaskItem[], id: string): TaskItem | undefined {
   for (const t of tasks) {
     if (t.id === id) return t;
@@ -229,9 +257,15 @@ export function filterTasksByQuery(
   now = new Date()
 ): TaskItem[] {
   const q = query.trim().toLowerCase();
+  const matchesDue = (t: TaskItem) =>
+    dueFilter === 'today'
+      ? isTaskDueToday(t.date, now)
+      : dueFilter === 'overdue'
+        ? isTaskOverdue(t.date, t.completed, now)
+        : true;
   return tasks.filter((t) => {
-    if (dueFilter === 'today' && !isTaskDueToday(t.date, now)) return false;
-    if (dueFilter === 'overdue' && !isTaskOverdue(t.date, t.completed, now)) return false;
+    // A subtask only shows inside its parent, so its deadline brings the parent along.
+    if (!matchesDue(t) && !(t.subtasks || []).some(matchesDue)) return false;
     if (!q) return true;
     const inTitle = t.title.toLowerCase().includes(q);
     const inDetails = (t.details || '').toLowerCase().includes(q);

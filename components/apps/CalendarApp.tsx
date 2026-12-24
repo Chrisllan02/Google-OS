@@ -734,7 +734,7 @@ export default function CalendarApp({
   // keep the occurrence's own times for locally expanded recurrences
   const cardEvent =
     selectedEvent && liveSelected
-      ? selectedEvent.id !== liveSelected.id
+      ? selectedEvent.id.includes('_occ_')
         ? selectedEvent
         : liveSelected
       : null;

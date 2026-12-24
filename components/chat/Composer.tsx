@@ -389,7 +389,7 @@ export default function Composer({
             <IconButton label="Anexar arquivo" onClick={() => fileRef.current?.click()}>
               <Paperclip className="w-4 h-4" />
             </IconButton>
-            <IconButton data-testid="chat-format-toggle" label="Barra de formatação" active={showToolbar} onClick={() => setShowToolbar((v) => !v)}>
+            <IconButton data-testid="chat-format-toggle" label="Barra de formatação" active={showToolbar} onClick={() => { setShowToolbar((v) => !v); setPreview(false); }}>
               <span className="text-xs font-semibold">Aa</span>
             </IconButton>
             <IconButton label="Inserir emoji" active={popover === 'emoji'} onClick={() => toggle('emoji')}>

@@ -26,6 +26,7 @@ import {
   toTaskDay,
   isGoogleTask,
   findTaskById,
+  flattenTasks,
   patchTaskById,
   toRemoteTaskPatch,
 } from '../../utils/tasksLogic';
@@ -742,12 +743,12 @@ export default function TasksApp({
   );
 
   const overdueCount = useMemo(
-    () => tasks.filter((t) => isTaskOverdue(t.date, t.completed)).length,
+    () => flattenTasks(tasks).filter((t) => isTaskOverdue(t.date, t.completed)).length,
     [tasks]
   );
 
   const todayCount = useMemo(
-    () => tasks.filter((t) => !t.completed && isTaskDueToday(t.date)).length,
+    () => flattenTasks(tasks).filter((t) => !t.completed && isTaskDueToday(t.date)).length,
     [tasks]
   );
 
@@ -1717,8 +1718,9 @@ export default function TasksApp({
               selectedAccountId === 'all' ||
               normalizeAccountId(l.accountId || l.accountEmail || '') === normalizeAccountId(selectedAccountId),
           ).length <= 2 && (() => {
-            const totalCnt = tasks.length;
-            const doneCnt = tasks.filter((t) => t.completed).length;
+            const everyTask = flattenTasks(tasks);
+            const totalCnt = everyTask.length;
+            const doneCnt = everyTask.filter((t) => t.completed).length;
             const pendingCnt = totalCnt - doneCnt;
             const pct = totalCnt > 0 ? Math.round((doneCnt / totalCnt) * 100) : 0;
             const r = 26;

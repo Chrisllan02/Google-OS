@@ -15,6 +15,7 @@ import {
   toTaskDay,
   toRemoteTaskPatch,
   patchTaskById,
+  keepLocalTaskFields,
 } from './tasksLogic';
 import { TaskItem, TaskList } from './GASBridge';
 
@@ -131,6 +132,10 @@ test('isTaskDueToday, isTaskOverdue, and filterTasksByQuery classify and filter 
   assert.deepEqual(filterTasksByQuery(list, '', 'overdue', now).map((t) => t.id), ['a']);
   assert.deepEqual(filterTasksByQuery(list, '', 'today', now).map((t) => t.id), ['b']);
   assert.deepEqual(filterTasksByQuery(list, 'slides', 'all', now).map((t) => t.id), ['b']);
+
+  const nested = [{ ...list[0], id: 'parent', date: undefined, subtasks: [{ ...list[0], id: 'child' }] }];
+  assert.deepEqual(filterTasksByQuery(nested, '', 'overdue', now).map((t) => t.id), ['parent']);
+  assert.deepEqual(filterTasksByQuery(nested, '', 'today', now), []);
 });
 
 test('deleteSubtaskFromTask, updateSubtaskTitle, and moveTaskToTopOfList mutate cleanly without side effects', () => {
@@ -215,4 +220,21 @@ test('Google task patches send local days and reach nested subtasks', () => {
   );
   assert.equal(patched[0].subtasks?.[0].completed, true);
   assert.equal(patched[0].completed, false);
+});
+
+test('keepLocalTaskFields mantém estrela, hora e repetição da tarefa que virou subtarefa', () => {
+  const task = (id: string, extra: Partial<TaskItem> = {}) =>
+    ({ id, listId: 'l1', title: id, completed: false, accountId: 'a@x.com', ...extra }) as TaskItem;
+  const cached = [
+    task('mae', { starred: true, subtasks: [task('tk_local')] }),
+    task('filha', { starred: true, time: '09:00', recurrence: 'daily' }),
+  ];
+  const remote = [task('mae', { title: 'Mãe nova', subtasks: [task('filha', { title: 'Filha nova' })] }), task('nova')];
+  const [mae, nova] = keepLocalTaskFields(remote, cached, (t) => `${t.accountId}:${t.id}`);
+  assert.equal(mae.title, 'Mãe nova');
+  assert.equal(mae.starred, true);
+  assert.deepEqual((mae.subtasks || []).map((s) => s.id), ['filha', 'tk_local']);
+  const filha = (mae.subtasks || [])[0];
+  assert.deepEqual([filha.title, filha.starred, filha.time, filha.recurrence], ['Filha nova', true, '09:00', 'daily']);
+  assert.equal(nova.starred, undefined);
 });

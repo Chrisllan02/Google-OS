@@ -243,13 +243,13 @@ export default function EventForm({
       if (entryType === 'task' && !editingId) {
         const recurrence: TaskRecurrence =
           evRecurrence === 'weekdays' ? 'daily' : evRecurrence === 'biweekly' ? 'weekly' : (evRecurrence as TaskRecurrence);
-        const res = await bridge.createTask(title, evDesc, 'default', toTaskDay(times.start.toISOString()), undefined, {
+        const res = await bridge.createTask(title, evDesc, '@default', toTaskDay(times.start.toISOString()), undefined, {
           time: evIsAllDay ? undefined : evStartTime,
           recurrence,
         });
         if (!res.success) return;
         onTasksChanged(await bridge.getTasks('all'));
-        showToast?.('Tarefa criada no Google Tarefas.');
+        showToast?.(res.task.accountId ? 'Tarefa criada no Google Tarefas.' : 'Tarefa salva somente neste dispositivo.');
         onClose();
         return;
       }

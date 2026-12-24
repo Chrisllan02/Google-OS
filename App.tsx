@@ -42,7 +42,7 @@ import {
 } from './utils/multiAccountLogic';
 import { deduplicateUnifiedCalendarEvents, getCalendarEventKey } from './utils/calendarLogic';
 import { deduplicateAndGroupEmailsByThread, emailBelongsToFolder } from './utils/mailLogic';
-import { isTaskDueToday, isTaskOverdue } from './utils/tasksLogic';
+import { flattenTasks, isTaskDueToday, isTaskOverdue } from './utils/tasksLogic';
 import {
   DOCK_STORAGE_KEY,
   loadDockAppIds,
@@ -432,8 +432,10 @@ export default function App() {
           if (previousUser && !previousUser.uid.startsWith('byok:')) {
             bridge.clearWorkspaceSessionData();
             clearHubStorage();
-            setConnectedAccounts([]);
-            setData(await bridge.getInitialData());
+            await clearOfflineCache().catch(() => {});
+            // Saída feita em outra aba: recarregar encerra os pedidos em andamento, como na saída pelo menu.
+            window.location.reload();
+            return;
           }
         }
       } finally {
@@ -625,8 +627,9 @@ export default function App() {
     if (!data?.events?.length) return;
     const checkUpcomingEvents = () => {
         const now = Date.now();
-        data.events.forEach((ev: CalendarEvent) => {
-            if (notifiedEventsRef.current.has(ev.id)) return;
+        // A mesma reunião em duas contas avisa uma vez só.
+        deduplicateUnifiedCalendarEvents(data.events).forEach((ev: CalendarEvent) => {
+            if (ev.isAllDay || notifiedEventsRef.current.has(ev.id)) return;
             const start = new Date(ev.start).getTime();
             const diffMins = Math.floor((start - now) / 60000);
             if (diffMins >= 0 && diffMins <= 15) {
@@ -1547,7 +1550,8 @@ export default function App() {
       <>
       {activeApp && (
           <AppViewer
-              key={activeApp.nonce ?? 'app'}
+              // Sessão nova abre a janela do zero: a tela de quem saiu não continua viva.
+              key={`${bridge.sessionEpoch}:${activeApp.nonce ?? 'app'}`}
               initialTarget={activeApp.target}
               type={activeApp.type}
               onClose={closeActiveApp}
@@ -2358,12 +2362,13 @@ export default function App() {
                 const unreadInboxCount = allEmails.filter((e: EmailItem) => !e.read).length;
                 const starredInboxCount = allEmails.filter((e: EmailItem) => e.isStarred).length;
 
-                const pendingTasks = allTasks.filter((t: TaskItem) => !t.completed);
+                const everyTask = flattenTasks(allTasks);
+                const pendingTasks = everyTask.filter((t) => !t.completed);
                 const pendingTasksCount = pendingTasks.length;
-                const completedTasksCount = allTasks.length - pendingTasksCount;
-                const completionPct = allTasks.length > 0 ? Math.round((completedTasksCount / allTasks.length) * 100) : 0;
-                const overdueTasksCount = allTasks.filter((t: TaskItem) => isTaskOverdue(t.date, t.completed)).length;
-                const dueTodayTasksCount = pendingTasks.filter((t: TaskItem) => isTaskDueToday(t.date)).length;
+                const completedTasksCount = everyTask.length - pendingTasksCount;
+                const completionPct = everyTask.length > 0 ? Math.round((completedTasksCount / everyTask.length) * 100) : 0;
+                const overdueTasksCount = everyTask.filter((t) => isTaskOverdue(t.date, t.completed)).length;
+                const dueTodayTasksCount = pendingTasks.filter((t) => isTaskDueToday(t.date)).length;
 
                 const allChatSpaces: ChatSpace[] = filterChatSpacesByOrganization((data.chatSpaces || []).filter((sp) => inSelectedAccount(sp) && !mutedChatIds.has(sp.id)), selectedOrgId);
                 const unreadChatsCount = allChatSpaces.reduce((acc, s) => acc + Math.max(0, s.unreadCount || 0), 0);
@@ -3058,7 +3063,7 @@ export default function App() {
                             <button
                                 type="button"
                                 data-testid="home-kpi-mail"
-                                onClick={() => openApp('mail', data)}
+                                onClick={() => openApp('mail')}
                                 className={`${glassCard} p-4 sm:p-5 text-left flex flex-col justify-between gap-3 cursor-pointer hover:scale-[1.01] transition-transform`}
                             >
                                 <div className="flex items-center justify-between gap-2">
@@ -3339,12 +3344,13 @@ export default function App() {
                     );
                 };
 
-                const dockedRightModule = homeModules.find((m) => m.dockRight);
+                // A Home mostra só os KPIs, as notas e a agenda, mesmo depois de trocar os cards de lugar.
+                const homeCards = homeModules.filter((m) => m.id === 'agenda' || m.id === 'postits');
+                const dockedRightModule = homeCards.find((m) => m.dockRight);
                 const isAnyDockedRight = Boolean(dockedRightModule);
                 const rightColSpan: ModuleSpan = isAnyDockedRight ? (dockedRightModule?.span || 4) : 4;
                 const leftColSpan = (12 - rightColSpan) as ModuleSpan;
-                const leftModules = homeModules.filter((m) => !m.dockRight);
-                const postItModule = leftModules.find((m) => m.id === 'postits');
+                const leftHomeModules = homeCards.filter((m) => m !== dockedRightModule);
 
                 return (
                     <div ref={homeGridRef} className="w-full flex-1 md:min-h-0 flex flex-col pb-2 gap-3">
@@ -3356,11 +3362,11 @@ export default function App() {
                                 {/* Left / Center Workspace Area (Day KPIs Bento + Floating Post-its filling 100% of left space) */}
                                 <div className={`col-span-12 ${getSpanClass(leftColSpan)} w-full md:min-h-0 flex flex-col gap-4 lg:gap-5`}>
                                     {renderHomeKpiGrid()}
-                                    {postItModule && (
-                                        <div className="w-full md:flex-1 min-h-[260px] flex flex-col">
-                                            {renderModuleById(postItModule, true)}
+                                    {leftHomeModules.map((mod) => (
+                                        <div key={mod.id} className="w-full md:flex-1 min-h-[260px] flex flex-col">
+                                            {renderModuleById(mod, true)}
                                         </div>
-                                    )}
+                                    ))}
                                 </div>
 
                                 {/* Right Extended Column: Docked Module filling 100% height */}
@@ -3374,7 +3380,7 @@ export default function App() {
                                 className={`w-full flex-1 md:min-h-0 flex flex-col md:grid md:grid-cols-12 gap-4 lg:gap-5 auto-rows-min transition-all duration-700 ease-[cubic-bezier(0.23,1,0.32,1)] ${widgetTransitionTick > 0 ? (widgetTransitionTick % 2 === 1 ? 'animate-widget-switch-a' : 'animate-widget-switch-b') : ''} ${aiMode ? 'opacity-30 scale-[0.98] blur-sm pointer-events-none' : 'opacity-100 scale-100 blur-0'}`}
                             >
                                 <div className="col-span-12">{renderHomeKpiGrid()}</div>
-                                {homeModules.map((mod) => renderModuleById(mod, false))}
+                                {leftHomeModules.map((mod) => renderModuleById(mod, false))}
                             </div>
                         )}
                     </div>

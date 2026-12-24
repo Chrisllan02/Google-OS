@@ -173,6 +173,7 @@ import {
   updateTaskRemote,
   uploadDriveFileMultipartRemote,
   createGoogleFormRemote,
+  fetchGoogleFormRemote,
   fetchGoogleFormResponsesRemote,
   fetchGoogleFormsListRemote,
   syncGoogleFormRemote,
@@ -183,6 +184,9 @@ import {
   type SheetTabSyncPayload,
 } from './googleWorkspaceApi';
 import {
+  pickSyncedForm,
+  restoreSyncedForm,
+  hasFormContentChanged,
   buildFormResponse,
   createEmptyForm,
   type FormResponseItem,
@@ -259,6 +263,8 @@ import {
   type ChatSpaceMember,
   type ChatSyncMeta,
 } from './chatLogic';
+import { applyChatMentions } from './chatFormat';
+import { flattenTasks, keepLocalTaskFields } from './tasksLogic';
 import {
   parseNamespacedCalendarId,
   tagCalendarWithAccount,
@@ -1625,7 +1631,11 @@ class GASBridge {
     }
   }
 
+  /** Muda a cada saída de conta: tela aberta antes disso não grava mais nada neste navegador. */
+  sessionEpoch = 0;
+
   clearWorkspaceSessionData(): void {
+    this.sessionEpoch += 1;
     this.cloudUser = null;
     this.mfaSecretInMemory = '';
     this.gmailAccountStates.clear();
@@ -3358,7 +3368,7 @@ class GASBridge {
     const people = await this.resolveChatPeople(
       accId,
       token,
-      raws.filter((m) => !m.sender?.displayName).map((m) => m.sender?.name || ''),
+      raws.map((m) => m.sender?.name || ''),
     );
     const memberNameByUserId = new Map<string, string>();
     for (const m of this.chatMembers.get(spaceId) || []) {
@@ -3582,10 +3592,20 @@ class GASBridge {
 
     const parsed = parseNamespacedChatSpaceId(spaceId);
     const token = parsed.accountId ? getWorkspaceAccessToken(parsed.accountId) : null;
-    if (token && parsed.spaceName && !target?.isDemo) {
-      void updateChatSpaceReadStateRemote(token, parsed.spaceName, new Date(nextReadMs).toISOString()).catch(() => undefined);
-    }
-    return next;
+    const local = !parsed.accountId || !parsed.spaceName || /demo_|local_/.test(parsed.spaceName);
+    if (!target || target.isDemo || local) return next;
+    const ok = token
+      ? await updateChatSpaceReadStateRemote(token, parsed.spaceName, new Date(nextReadMs).toISOString()).catch(() => false)
+      : false;
+    if (ok) return next;
+    this.writeStoreLocalOnly(
+      'workspace_chat_spaces_v1',
+      (await this.getChatSpaces()).map((sp) =>
+        sp.id === spaceId ? { ...sp, unreadCount: target.unreadCount, lastReadTimeMs: target.lastReadTimeMs } : sp,
+      ),
+    );
+    if (!token) throw this.reconnectError(target.accountEmail || parsed.accountId);
+    throw new Error('O Google não alterou o status de leitura. Tente novamente.');
   }
 
   /** pt-BR message for a failed Chat action, keeping Google's own text when it helps. */
@@ -3968,7 +3988,7 @@ class GASBridge {
           : cached || [];
         const latest = messages[messages.length - 1];
         if (latest) {
-          space.lastMessageText = latest.text || latest.attachments?.[0]?.name || '';
+          space.lastMessageText = latest.text || latest.attachments?.[0]?.name || (latest.gifUrls ? 'GIF' : '');
           space.lastMessageSender = latest.isFromMe ? 'Você' : latest.senderName;
           space.lastMessageTimeMs = latest.timestampMs;
         }
@@ -4117,9 +4137,10 @@ class GASBridge {
       try {
         const uploaded = [];
         for (const file of files) uploaded.push(await uploadChatAttachmentRemote(session.token, session.spaceName, file));
+        const outgoing = applyChatMentions(cleanText, this.mentionablePeople(spaceId, session.accountId));
         // Google Chat takes one file per message.
         for (let i = 0; i < Math.max(1, uploaded.length); i += 1) {
-          const remote = await sendChatMessageRemote(session.token, session.spaceName, i === 0 ? cleanText : '', {
+          const remote = await sendChatMessageRemote(session.token, session.spaceName, i === 0 ? outgoing : '', {
             threadName: options?.threadName,
             attachment: uploaded[i],
             requestId: options?.requestId && (i ? `${options.requestId}-${i}` : options.requestId),
@@ -4195,6 +4216,13 @@ class GASBridge {
     return map[spaceId];
   }
 
+  private mentionablePeople(spaceId: string, accountId: string): Array<{ userName: string; displayName: string }> {
+    return (this.chatMembers.get(spaceId) || []).map((m) => ({
+      userName: m.member?.name || '',
+      displayName: m.member?.displayName || this.chatPeople.get(accountId)?.get(m.member?.name || '')?.name || '',
+    }));
+  }
+
   async editChatMessage(
     spaceId: string,
     messageId: string,
@@ -4207,7 +4235,12 @@ class GASBridge {
     if (!cleanText) return { success: false, spaces, messages: current };
 
     const token = await this.chatWriteToken(spaceId, messageId);
-    if (token) await updateChatMessageRemote(token, messageId, cleanText);
+    if (token) {
+      const people = this.mentionablePeople(spaceId, this.chatSession(spaceId)?.accountId || '');
+      await updateChatMessageRemote(token, messageId, applyChatMentions(cleanText, people)).catch((err) => {
+        throw this.chatActionError(err, this.resolveAccountEmail(parseNamespacedChatSpaceId(spaceId).accountId));
+      });
+    }
 
     const nextMessages = editChatMessageInList(current, messageId, cleanText);
     messagesMap[spaceId] = nextMessages;
@@ -4238,7 +4271,9 @@ class GASBridge {
         confirmLabel: 'Excluir mensagem',
       });
       if (!ok) return { success: false, spaces, messages: current };
-      await deleteChatMessageRemote(token, messageId);
+      await deleteChatMessageRemote(token, messageId).catch((err) => {
+        throw this.chatActionError(err, this.resolveAccountEmail(parseNamespacedChatSpaceId(spaceId).accountId));
+      });
     }
 
     const nextMessages = deleteChatMessageFromList(current, messageId);
@@ -6902,7 +6937,7 @@ class GASBridge {
       messageCount: 1,
       sender: 'Rascunho',
       senderInit: 'R',
-      senderEmail,
+      senderEmail: meta?.fromAlias?.trim() || senderEmail,
       to,
       cc: meta?.cc?.trim() || undefined,
       bcc: meta?.bcc?.trim() || undefined,
@@ -8404,21 +8439,8 @@ class GASBridge {
 
     // Read after the requests, so edits made while syncing are not lost.
     const cachedTasks = await this.getTasks('all');
-    const cachedByKey = new Map(cachedTasks.map((t) => [`${accountOf(t)}:${t.id}`, t]));
-    const merged = allTasks.map((t) => {
-      const cached = cachedByKey.get(`${accountOf(t)}:${t.id}`);
-      if (!cached) return t;
-      const localSubtasks = (cached.subtasks || []).filter((s) => String(s.id).startsWith('tk_'));
-      return {
-        ...t,
-        starred: cached.starred,
-        time: cached.time,
-        recurrence: cached.recurrence,
-        linkedSource: cached.linkedSource,
-        ...(localSubtasks.length > 0 ? { subtasks: [...(t.subtasks || []), ...localSubtasks] } : {}),
-      };
-    });
-    const mergedIds = new Set(merged.map((t) => String(t.id)));
+    const merged = keepLocalTaskFields(allTasks, cachedTasks, (t) => `${accountOf(t)}:${t.id}`);
+    const mergedIds = new Set(flattenTasks(merged).map((t) => String(t.id)));
     const keptTasks = cachedTasks.filter((t) => {
       if (mergedIds.has(String(t.id))) return false;
       const acc = accountOf(t);
@@ -9013,10 +9035,7 @@ class GASBridge {
           return acc ? !synced.has(acc) && !isAccountRemoved(acc) : synced.size < entries.length;
         });
         // A form that could not be loaded keeps the complete cached copy.
-        const fresh = remoteAll.map((f) => {
-          const previous = cachedByKey.get(keyOf(f));
-          return f.incomplete && previous && !previous.incomplete ? previous : f;
-        });
+        const fresh = remoteAll.map((f) => pickSyncedForm(f, cachedByKey.get(keyOf(f))));
         const merged = Array.from(new Map([...fresh, ...kept].map((f) => [keyOf(f), f])).values());
         this.writeStore('workspace_forms_v1', merged);
         return merged;
@@ -9084,6 +9103,7 @@ class GASBridge {
       const synced = await syncGoogleFormRemote(resolved.token, updatedLocal);
       const taggedSynced: WorkspaceFormItem = {
         ...synced,
+        localPending: false,
         accountId: form.accountId || resolved.accountId || undefined,
         accountEmail: form.accountEmail || resolved.accountEmail || synced.accountEmail,
       };
@@ -9095,11 +9115,40 @@ class GASBridge {
 
     const current = this.readStore<WorkspaceFormItem[]>('workspace_forms_v1', []);
     const exists = current.some((f) => f.id === updatedLocal.id);
+    const stored = current.find((f) => f.id === updatedLocal.id);
+    if (updatedLocal.source === 'google' && stored && hasFormContentChanged(stored, updatedLocal)) {
+      updatedLocal.localPending = true;
+    }
     const next = exists
       ? current.map((f) => (f.id === updatedLocal.id ? updatedLocal : f))
       : [updatedLocal, ...current];
     this.writeStore('workspace_forms_v1', next);
     return { saved: updatedLocal, syncedRemote: false };
+  }
+
+  /** Troca as edições não enviadas pelo que está no Google Forms. Sem resposta do Google, nada muda aqui. */
+  async discardFormEdits(formId: string): Promise<WorkspaceFormItem | null> {
+    const readForms = () => this.readStore<WorkspaceFormItem[]>('workspace_forms_v1', []);
+    const target = readForms().find((f) => f.id === formId);
+    if (!target) return null;
+    const token = this.requireToken(target.accountId || target.accountEmail);
+    if (!token) throw new Error('Entre com a conta Google deste formulário para descartar as edições.');
+    const epoch = this.sessionEpoch;
+    const confirmed = await confirmWorkspaceAction({
+      title: 'Descartar as edições não enviadas?',
+      description: `"${target.title}" volta a ficar como está no Google Forms.`,
+      confirmLabel: 'Descartar edições',
+      cancelLabel: 'Cancelar',
+    });
+    if (!confirmed || epoch !== this.sessionEpoch) return null;
+    const remote = await fetchGoogleFormRemote(token, target.id, target.updatedAt, target.accountEmail);
+    if (epoch !== this.sessionEpoch) return null;
+    const restored = restoreSyncedForm(target, remote);
+    this.writeStore(
+      'workspace_forms_v1',
+      readForms().map((f) => (f.id === formId ? restored : f)),
+    );
+    return restored;
   }
 
   async deleteForm(formId: string): Promise<{ deleted: boolean; cancelled?: boolean }> {

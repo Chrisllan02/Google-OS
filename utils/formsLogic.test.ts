@@ -10,8 +10,11 @@ import {
   duplicateQuestionInForm,
   exportFormResponsesToCsv,
   filterForms,
+  hasFormContentChanged,
+  pickSyncedForm,
   removeQuestionFromForm,
   reorderQuestionsInForm,
+  restoreSyncedForm,
   updateQuestionInForm,
   validateFormSubmission,
 } from './formsLogic';
@@ -167,4 +170,24 @@ test('Forms sync diffs by itemId and never touches items the app does not model'
   }
   assert.deepEqual(items.filter((i) => i !== 'file'), ['c', 'a', 'new']);
   assert.ok(items.includes('file'));
+});
+
+test('sync keeps form edits that were saved locally and not sent to Google yet', () => {
+  const remote = { ...createEmptyForm('No Google'), source: 'google' as const };
+  const edited = { ...remote, title: 'Minha edição', localPending: true };
+  assert.equal(hasFormContentChanged(remote, edited), true);
+  assert.equal(pickSyncedForm(remote, edited).title, 'Minha edição');
+  assert.equal(pickSyncedForm(remote, { ...edited, localPending: false }).title, 'No Google');
+  assert.equal(pickSyncedForm({ ...remote, incomplete: true }, { ...remote, title: 'Completo' }).title, 'Completo');
+});
+
+test('restoreSyncedForm volta ao que está no Google e não perde conta nem respostas já baixadas', () => {
+  const base = createEmptyForm('No Google', '');
+  const answer = { id: 'r1', submittedAt: '2026-12-24T01:00:00.000Z', answers: {} };
+  const local = { ...base, title: 'Minha edição', accountId: 'a@x.com', localPending: true, responses: [answer] };
+  const restored = restoreSyncedForm(local, { ...base, responses: [] });
+  assert.equal(restored.title, 'No Google');
+  assert.equal(restored.localPending, false);
+  assert.equal(restored.accountId, 'a@x.com');
+  assert.equal(restored.responses.length, 1);
 });

@@ -21,6 +21,7 @@ import {
   fetchDriveFilesRemote,
   isScopeOrPermission401Error,
   rsvpCalendarEventRemote,
+  fetchTasksAndListsRemote,
 } from './googleWorkspaceApi';
 
 test('buildRfc2822Base64UrlEmail encodes UTF-8 headers safely without CRLF injection and supports multipart attachments', () => {
@@ -1564,6 +1565,32 @@ test('answering an invitation never adds an attendee who was not invited', async
     assert.equal(writes.length, 0);
     await rsvpCalendarEventRemote('t', 'primary', 'e1', 'ana@x.test', 'accepted');
     assert.equal(writes.length, 1);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('fetchTasksAndListsRemote reads every page and list and nests subtasks under the parent', async () => {
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    let body: unknown;
+    if (url.includes('/users/@me/lists')) {
+      body = { items: Array.from({ length: 9 }, (_, i) => ({ id: `l${i}`, title: `Lista ${i}` })) };
+    } else if (url.includes('/lists/l0/') && !url.includes('pageToken')) {
+      body = { items: [{ id: 'sub', title: 'Filha', parent: 'pai' }], nextPageToken: 'p2' };
+    } else if (url.includes('/lists/l0/')) {
+      body = { items: [{ id: 'pai', title: 'Mãe' }] };
+    } else {
+      body = { items: url.includes('/lists/l8/') ? [{ id: 'nona', title: 'Nona' }] : [] };
+    }
+    return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }) as typeof fetch;
+  try {
+    const res = await fetchTasksAndListsRemote('token');
+    assert.deepEqual(res.tasks.map((t) => t.id), ['pai', 'nona']);
+    assert.deepEqual(res.tasks[0].subtasks?.map((t) => t.id), ['sub']);
+    assert.deepEqual(res.failedListIds, []);
   } finally {
     globalThis.fetch = origFetch;
   }

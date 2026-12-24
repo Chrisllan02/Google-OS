@@ -833,3 +833,22 @@ export function extractChatRichPreviews(
 
   return { media, links, isMediaOnlyMessage };
 }
+
+/** Troca "@Nome.Sobrenome" e "@todos" pela menção que o Google Chat entende e notifica. */
+export function applyChatMentions(text: string, people: Array<{ userName: string; displayName: string }>): string {
+  const byHandle = new Map<string, string>([['todos', 'users/all']]);
+  const repeated = new Set<string>();
+  for (const p of people) {
+    const handle = p.displayName.split('·')[0].trim().replace(/\s+/g, '.').toLowerCase();
+    if (!handle || handle === 'todos' || !/^users\/\d+$/.test(p.userName)) continue;
+    if (byHandle.has(handle) && byHandle.get(handle) !== p.userName) repeated.add(handle);
+    byHandle.set(handle, p.userName);
+  }
+  // Duas pessoas com o mesmo nome: melhor não avisar ninguém do que avisar a errada.
+  repeated.forEach((handle) => byHandle.delete(handle));
+  return text.replace(/(^|\s)@([^\s@]+)/g, (full, before: string, typed: string) => {
+    const name = typed.replace(/[.,;:!?)]+$/, '');
+    const userName = byHandle.get(name.toLowerCase());
+    return userName ? `${before}<${userName}>${typed.slice(name.length)}` : full;
+  });
+}

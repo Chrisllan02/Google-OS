@@ -12,6 +12,7 @@ import {
   Sun,
   Upload,
 } from 'lucide-react';
+import firebaseConfig from '../firebase-applet-config.json';
 import { GoogleIcons } from './GoogleIcons';
 import {
   clearByokGoogleOAuthConfig,
@@ -30,8 +31,7 @@ interface LoginScreenProps {
   onContinueWithoutAccount: () => void;
 }
 
-const FIREBASE_AUTH_DOMAINS_URL =
-  'https://console.firebase.google.com/project/gen-lang-client-0911184903/authentication/settings';
+const FIREBASE_AUTH_DOMAINS_URL = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/authentication/settings`;
 
 function GoogleColorMark() {
   return (
