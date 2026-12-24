@@ -64,6 +64,10 @@ import {
   computeFolderCounts,
   deduplicateAndGroupEmailsByThread,
   detectLikelyPortuguese,
+  draftAttachmentsKey,
+  draftOpensAsCopy,
+  draftReplyThread,
+  draftFilesTooBig,
   emailBelongsToFolder,
   extractReadableEmailText,
   filterVisibleEmailLabels,
@@ -481,6 +485,19 @@ export default function MailApp({
   // O editor sai da tela ao minimizar ou trocar de painel: o texto fica guardado aqui.
   const bodyStashRef = useRef('');
   const bodyDirtyRef = useRef(false);
+  // O rascunho como estava ao ser aberto. Fica nulo quando o editor tem outra coisa.
+  const openedDraftRef = useRef<{
+    emailId: string;
+    /** Rascunho que já guarda estes anexos. Nulo na cópia, que ainda não guardou nada. */
+    draftId: string | null;
+    fields: string;
+    files: PendingSendPayload['composerAttachments'];
+  } | null>(null);
+  // Muda quando outra coisa ocupa o editor: um rascunho que demorou a carregar não entra por cima.
+  const draftReqSeqRef = useRef(0);
+  // Muda só quando o editor passa a ter outra mensagem.
+  const composerSeqRef = useRef(0);
+  const filesQueueRef = useRef<Promise<unknown>>(Promise.resolve());
   const sendingRef = useRef(false);
   const keepComposerRef = useRef<() => void>(() => undefined);
   const attachEditor = React.useCallback((node: HTMLDivElement | null) => {
@@ -1410,45 +1427,80 @@ export default function MailApp({
     }
   };
 
+  /** Um rascunho ainda carregando não pode entrar no meio de um envio ou fechamento. */
+  const cancelDraftLoad = () => {
+    draftReqSeqRef.current += 1;
+  };
+
   // --- EMAIL CLICK & THREAD LOADING ---
   const handleEmailClick = async (email: EmailItem) => {
+    const draftSeq = ++draftReqSeqRef.current;
     if (email.folder === 'drafts') {
       // O rascunho que já está aberto continua como está, sem recarregar a versão antiga.
       if (
         (isComposerMinimized || activePane === 'compose') &&
-        editingDraftId === String(email.draftId || email.id)
+        editingDraftId !== null &&
+        (editingDraftId === String(email.draftId || email.id) ||
+          (openedDraftRef.current?.draftId === editingDraftId && openedDraftRef.current.emailId === String(email.id)))
       ) {
         setIsComposerMinimized(false);
         setActivePane('compose');
         setMobileView('detail');
         return;
       }
+      let draft: EmailItem;
+      let files: PendingSendPayload['composerAttachments'] | null;
+      try {
+        draft = await bridge.loadFullDraft(email);
+        files = await loadDraftAttachments(draft);
+      } catch (err) {
+        if (draftSeq === draftReqSeqRef.current) {
+          toast(errorText(err, 'Não foi possível abrir o rascunho inteiro. Tente novamente.'));
+        }
+        return;
+      }
+      if (draftSeq !== draftReqSeqRef.current || !sameSession()) return;
+      const listed = await bridge.getEmails();
+      if (draftSeq !== draftReqSeqRef.current || !sameSession()) return;
+      setEmails(listed);
+      if (onUpdateEmails) onUpdateEmails(listed);
       keepComposerRef.current();
+      const isCopy = draftOpensAsCopy(draft, files);
+      if (isCopy) {
+        toast('Os anexos deste rascunho não estão todos aqui. O original fica como está e suas mudanças vão para um rascunho novo, fora da conversa.');
+      }
+      const subject = draft.subject === '(Sem assunto)' ? '' : draft.subject;
+      const openedFiles = files || [];
+      openedDraftRef.current = {
+        emailId: String(draft.id),
+        draftId: isCopy ? null : String(draft.draftId || draft.id),
+        fields: draftFields(draft.to, draft.cc, draft.bcc, subject),
+        files: openedFiles,
+      };
       bodyStashRef.current = '';
+      // Com anexos grandes ele só chega ao Gmail ao fechar no X, mesmo sem mudança.
+      bodyDirtyRef.current = Boolean(draft.localPendingSync) && draftFilesTooBig(openedFiles);
       setIsComposerMinimized(false);
-      const draftSeq = ++threadReqSeqRef.current;
-      setComposeAttachments([]);
-      void restoreDraftAttachments(email, draftSeq).catch(() => toast('Não foi possível recuperar os anexos.'));
-      setEditingDraftId(String(email.draftId || email.id));
-      setReplyThreadMeta(email.threadId ? { threadId: email.threadId } : null);
-      const draftAcc = normalizeAccountId(email.accountId || email.accountEmail || '') || resolveDefaultComposeAccountId();
+      setComposeAttachments(openedFiles);
+      setEditingDraftId(isCopy ? null : String(draft.draftId || draft.id));
+      setReplyThreadMeta(draftReplyThread(draft, isCopy));
+      const draftAcc = normalizeAccountId(draft.accountId || draft.accountEmail || '') || resolveDefaultComposeAccountId();
       setComposeAccountId(draftAcc);
-      const draftSender = (email.senderEmail || '').toLowerCase();
+      const draftSender = (draft.senderEmail || '').toLowerCase();
       setComposeFromAlias(
         getSendAsAliasesForAccount(draftAcc).find((a) => a.sendAsEmail.toLowerCase() === draftSender)?.sendAsEmail || '',
       );
-      setComposeAccountLocked(Boolean(email.threadId && (email.accountId || email.accountEmail)));
-      setComposeTo(email.to || '');
-      setComposeCc(email.cc || '');
-      setComposeBcc(email.bcc || '');
-      setShowCcBcc(Boolean(email.cc || email.bcc));
-      setComposeSubject(email.subject === '(Sem assunto)' ? '' : email.subject);
+      setComposeAccountLocked(Boolean(draft.threadId && (draft.accountId || draft.accountEmail)));
+      setComposeTo(draft.to || '');
+      setComposeCc(draft.cc || '');
+      setComposeBcc(draft.bcc || '');
+      setShowCcBcc(Boolean(draft.cc || draft.bcc));
+      setComposeSubject(subject);
       setActivePane('compose');
       setMobileView('detail');
-      setIsComposerMinimized(false);
       setTimeout(() => {
         if (editorRef.current) {
-          editorRef.current.innerHTML = sanitizeHtml(email.body || `<p>${escapeHtml(email.preview || '')}</p>`);
+          editorRef.current.innerHTML = sanitizeHtml(draft.body || `<p>${escapeHtml(draft.preview || '')}</p>`);
         }
       }, 60);
       return;
@@ -1720,6 +1772,8 @@ export default function MailApp({
     await syncEmails(updated);
     // Reabre como qualquer rascunho: mesma conta, mesma conversa e sem perder o que estava sendo escrito.
     await handleEmailClick({ ...email, folder: 'drafts', scheduledFor: undefined });
+    // Sem envio marcado, ele precisa ser regravado como rascunho mesmo sem mudança.
+    bodyDirtyRef.current = true;
     toast('Envio agendado cancelado — mensagem reaberta como Rascunho');
   };
 
@@ -1878,6 +1932,8 @@ export default function MailApp({
     if (editorRef.current) editorRef.current.innerHTML = '';
     bodyStashRef.current = '';
     bodyDirtyRef.current = false;
+    openedDraftRef.current = null;
+    composerSeqRef.current += 1;
     setComposeTo('');
     setComposeCc('');
     setComposeBcc('');
@@ -1911,6 +1967,12 @@ export default function MailApp({
     }, 50);
   };
 
+  /** Toda mudança feita no texto, digitada ou não, passa por aqui para ser salva. */
+  const markBodyChanged = () => {
+    bodyDirtyRef.current = true;
+    setComposeBodyTick((t) => t + 1);
+  };
+
   const handleApplyTemplate = (tpl: (typeof EMAIL_TEMPLATES)[0]) => {
     if (!composeSubject) setComposeSubject(tpl.subject);
     if (editorRef.current) {
@@ -1921,6 +1983,7 @@ export default function MailApp({
           )}</div>`
         : '';
       editorRef.current.innerHTML = sanitizeHtml(`${tpl.body}${sig}`);
+      markBodyChanged();
     }
     setShowTemplateMenu(false);
     toast(`Modelo "${tpl.title}" aplicado!`);
@@ -2024,7 +2087,7 @@ export default function MailApp({
         if (target === 'quickReply') {
           setQuickReplyText(targetEl.innerText || 'Arquivo do Google Drive');
         } else {
-          setComposeBodyTick((t) => t + 1);
+          markBodyChanged();
         }
       }
       toast(
@@ -2068,9 +2131,24 @@ export default function MailApp({
     }, 60);
   };
 
-  const draftAttachmentsKey = (draftId: string) => `mail_draft_att_${draftId}`;
+  /** Uma gravação por vez: a lista mais nova é sempre a última a ficar. */
+  const persistDraftAttachments = (
+    draftId: string,
+    items: PendingSendPayload['composerAttachments'],
+  ): Promise<boolean> => {
+    const run = filesQueueRef.current.then(() => (sameSession() ? writeDraftAttachments(draftId, items) : false));
+    filesQueueRef.current = run.catch(() => undefined);
+    return run;
+  };
 
-  const persistDraftAttachments = async (
+  /** Entra na mesma fila, para uma gravação em curso não trazer os anexos de volta. */
+  const dropDraftAttachments = (draftId: string) => {
+    filesQueueRef.current = filesQueueRef.current
+      .then(() => removeOfflineFile(draftAttachmentsKey(draftId)))
+      .catch(() => undefined);
+  };
+
+  const writeDraftAttachments = async (
     draftId: string,
     items: PendingSendPayload['composerAttachments'],
   ): Promise<boolean> => {
@@ -2080,28 +2158,40 @@ export default function MailApp({
       return true;
     }
     if (typeof indexedDB === 'undefined') return false;
-    const processed = await serializeAttachmentItems(items);
-    if (processed.length !== items.length) return false;
+    // Um arquivo que não abre mais não pode manter a lista antiga: guarda os outros e avisa.
+    const kept: (EmailAttachment & { size: string })[] = [];
+    for (const item of items) {
+      const [att] = await serializeAttachmentItems([item]).catch(() => []);
+      if (att) kept.push({ ...att, size: item.size });
+    }
+    if (!sameSession()) return false;
     await removeOfflineFile(key);
+    if (kept.length === 0 || !sameSession()) return false;
     await saveOfflineFile({
       id: key,
       name: 'anexos',
       mimeType: 'application/json',
-      content: JSON.stringify(processed.map((att, i) => ({ ...att, size: items[i].size }))),
+      content: JSON.stringify(kept),
     });
     // saveOfflineFile resolves even when the write fails, so confirm it reached the database
-    return (await listOfflineFileIds()).includes(key);
+    return kept.length === items.length && (await listOfflineFileIds()).includes(key);
   };
 
-  const restoreDraftAttachments = async (email: EmailItem, reqSeq: number) => {
-    const cached = await getOfflineFile(draftAttachmentsKey(String(email.draftId || email.id)));
-    if (reqSeq !== threadReqSeqRef.current) return;
-    if (cached) {
-      setComposeAttachments(JSON.parse(cached.content));
-    } else if (email.hasAttachment) {
-      toast('Os anexos deste rascunho não estão neste dispositivo. Anexe novamente.');
-    }
+  const loadDraftAttachments = async (email: EmailItem): Promise<PendingSendPayload['composerAttachments'] | null> => {
+    const cached = await getOfflineFile(draftAttachmentsKey(String(email.draftId || email.id)), { fresh: true });
+    return cached ? JSON.parse(cached.content) : null;
   };
+
+  const draftFields = (to = '', cc = '', bcc = '', subject = '') => JSON.stringify([to, cc, bcc, subject]);
+  const BIG_FILES_NOTICE =
+    'Rascunho salvo só neste aparelho: os anexos são grandes. Para mandar ao Gmail, abra e feche no X com a conta conectada.';
+
+  /** Só abrir um rascunho não pode regravá-lo. */
+  const isDraftUntouched = () =>
+    openedDraftRef.current !== null &&
+    !bodyDirtyRef.current &&
+    openedDraftRef.current.fields === draftFields(composeTo, composeCc, composeBcc, composeSubject) &&
+    openedDraftRef.current.files === composeAttachments;
 
   const keepUnsentMail = async (payload: PendingSendPayload, reason: string, isUnmount: boolean) => {
     if (!sameSession()) {
@@ -2167,7 +2257,7 @@ export default function MailApp({
       await keepUnsentMail(payload, 'E-mail não enviado.', isUnmount);
       return;
     }
-    if (payload.draftId) void removeOfflineFile(draftAttachmentsKey(payload.draftId));
+    if (payload.draftId) dropDraftAttachments(payload.draftId);
     if (isUnmount) return;
 
     const updatedEmails = await bridge.getEmails();
@@ -2208,6 +2298,7 @@ export default function MailApp({
 
   const handleSendEmail = async () => {
     if (sendingRef.current) return;
+    cancelDraftLoad();
     if (!composeTo.trim() && !composeSubject.trim()) {
       toast('Preencha o destinatário ou assunto para enviar.');
       return;
@@ -2293,6 +2384,7 @@ export default function MailApp({
   };
 
   const handleScheduleSend = async (time: string) => {
+    cancelDraftLoad();
     const recipient = composeTo.trim();
     if (!recipient) {
       toast('Informe um destinatário para agendar o envio.');
@@ -2330,7 +2422,7 @@ export default function MailApp({
 
   // Debounced silent local draft autosave while composing (never creates duplicate drafts or interrupts user)
   useEffect(() => {
-    if (activePane !== 'compose') {
+    if (activePane !== 'compose' || isDraftUntouched()) {
       setDraftAutoSavedLabel('');
       return;
     }
@@ -2339,6 +2431,9 @@ export default function MailApp({
       return;
     }
     const timer = setTimeout(async () => {
+      // Já regravado, voltar ao texto original também é mudança.
+      if (openedDraftRef.current) bodyDirtyRef.current = true;
+      const composerSeq = composerSeqRef.current;
       try {
         const html = sanitizeHtml(editorRef.current?.innerHTML || '');
         const targetAccId = composeAccountId || resolveDefaultComposeAccountId() || undefined;
@@ -2351,28 +2446,56 @@ export default function MailApp({
           accountId: targetAccId,
           silentLocal: true,
         });
+        if (!sameSession()) return;
         if (saved.success && saved.email) {
-          if (!editingDraftId) setEditingDraftId(String(saved.email.draftId || saved.email.id));
+          if (!editingDraftId && composerSeq === composerSeqRef.current) setEditingDraftId(String(saved.email.draftId || saved.email.id));
           const refreshed = await bridge.getEmails();
           setEmails(refreshed);
           if (onUpdateEmails) onUpdateEmails(refreshed);
-          setDraftAutoSavedLabel(`Rascunho salvo às ${new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}`);
+          setDraftAutoSavedLabel(`${draftFilesTooBig(composeAttachments) ? 'Salvo só neste aparelho' : 'Rascunho salvo'} às ${new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}`);
         }
       } catch (err) {
         toast(errorText(err, 'Não foi possível salvar o rascunho.'));
       }
     }, 6000);
     return () => clearTimeout(timer);
-  }, [activePane, composeTo, composeCc, composeBcc, composeSubject, composeBodyTick]);
+  }, [activePane, composeTo, composeCc, composeBcc, composeSubject, composeBodyTick, composeAttachments]);
+
+  // Anexo posto ou tirado vale na hora: a sincronização lê esta lista para montar o que vai ao Gmail.
+  useEffect(() => {
+    const opened = openedDraftRef.current;
+    if (!editingDraftId || !sameSession()) return;
+    if (opened?.draftId === editingDraftId && opened.files === composeAttachments) return;
+    persistDraftAttachments(editingDraftId, composeAttachments)
+      .catch(() => false)
+      .then((kept) => {
+        if (!kept && sameSession()) toast('Nem todos os anexos foram guardados neste aparelho. Envie ou feche no X para não perdê-los.');
+      });
+  }, [composeAttachments, editingDraftId]);
+
+  // Enquanto o rascunho está aberto, a sincronização não o manda para o Gmail.
+  const composerOpen = activePane === 'compose' || isComposerMinimized;
+  useEffect(() => {
+    bridge.openDraftId = composerOpen ? editingDraftId : null;
+    return () => {
+      bridge.openDraftId = null;
+    };
+  }, [composerOpen, editingDraftId]);
 
   const hasUnsavedComposer = () =>
-    (activePane === 'compose' || isComposerMinimized || bodyStashRef.current !== '') &&
-    (bodyDirtyRef.current ||
-      composeAttachments.length > 0 ||
-      (!replyThreadMeta && Boolean(composeTo.trim() || composeSubject.trim())));
+    (composerOpen || bodyStashRef.current !== '') &&
+    (openedDraftRef.current
+      ? !isDraftUntouched()
+      : bodyDirtyRef.current ||
+        composeAttachments.length > 0 ||
+        (!replyThreadMeta && Boolean(composeTo.trim() || composeSubject.trim())));
 
   keepComposerRef.current = () => {
-    if (!hasUnsavedComposer()) return;
+    draftReqSeqRef.current += 1;
+    const unsaved = hasUnsavedComposer();
+    openedDraftRef.current = null;
+    composerSeqRef.current += 1;
+    if (!unsaved) return;
     bodyDirtyRef.current = false;
     const items = [...composeAttachments];
     const html = sanitizeHtml(composerHtml());
@@ -2388,11 +2511,18 @@ export default function MailApp({
     void (async () => {
       try {
         const saved = await bridge.saveDraft(composeTo, composeSubject, html, [], meta);
-        if (items.length) await persistDraftAttachments(String(saved.email.draftId || saved.email.id), items);
+        if (!sameSession()) return;
+        const kept = await persistDraftAttachments(String(saved.email.draftId || saved.email.id), items).catch(() => false);
         const updated = await bridge.getEmails();
         setEmails(updated);
         onUpdateEmailsRef.current?.(updated);
-        toast('A mensagem anterior foi salva em Rascunhos.');
+        toast(
+          kept && draftFilesTooBig(items)
+            ? BIG_FILES_NOTICE
+            : kept
+            ? 'A mensagem anterior foi salva em Rascunhos.'
+            : 'Texto salvo em Rascunhos, mas os anexos não couberam. Anexe novamente.',
+        );
       } catch (err) {
         toast(errorText(err, 'Não foi possível salvar o rascunho.'));
       }
@@ -2418,10 +2548,11 @@ export default function MailApp({
   }, [activePane]);
 
   const handleCloseComposer = async () => {
+    cancelDraftLoad();
     try {
       const html = composerHtml();
       const content = editorRef.current?.innerText.trim() ?? html.replace(/<[^>]+>/g, ' ').trim();
-      if (content.length > 5 || composeSubject.trim() || composeTo.trim()) {
+      if (!isDraftUntouched() && (content.length > 5 || composeSubject.trim() || composeTo.trim())) {
         const targetAccId = composeAccountId || resolveDefaultComposeAccountId() || undefined;
         const files = await serializeAttachmentItems(composeAttachments);
         const saved = await bridge.saveDraft(composeTo, composeSubject, sanitizeHtml(html), files, {
@@ -2432,7 +2563,7 @@ export default function MailApp({
           threadId: replyThreadMeta?.threadId,
           accountId: targetAccId,
         });
-        if (!saved.success) return;
+        if (!saved.success || !sameSession()) return;
         const kept = await persistDraftAttachments(
           String(saved.email.draftId || saved.email.id),
           composeAttachments,
@@ -2447,6 +2578,8 @@ export default function MailApp({
               ? 'Texto salvo, mas os anexos não couberam. Anexe novamente.'
               : saved.syncedRemote
               ? 'Rascunho salvo automaticamente'
+              : draftFilesTooBig(composeAttachments)
+              ? BIG_FILES_NOTICE
               : 'Rascunho salvo localmente. Sincroniza ao conectar.',
           );
         }
@@ -2460,13 +2593,18 @@ export default function MailApp({
   };
 
   const handleDiscardDraft = async () => {
+    cancelDraftLoad();
     try {
-      if (editingDraftId) {
-        const target = emails.find((e) => String(e.id) === String(editingDraftId) || e.draftId === editingDraftId);
+      const opened = openedDraftRef.current;
+      const isCopy = opened !== null && opened.draftId === null;
+      const discardOriginal = isCopy && !editingDraftId && isDraftUntouched();
+      const discardId = discardOriginal ? opened.emailId : editingDraftId;
+      if (discardId) {
+        const target = emails.find((e) => String(e.id) === discardId || e.draftId === discardId);
         if (target) {
           const ok = await bridge.discardDraft(target);
           if (!ok) return;
-          void removeOfflineFile(draftAttachmentsKey(editingDraftId));
+          dropDraftAttachments(String(target.draftId || target.id));
           const refreshed = await bridge.getEmails();
           setEmails(refreshed);
           if (onUpdateEmails) onUpdateEmails(refreshed);
@@ -2477,7 +2615,11 @@ export default function MailApp({
       setActivePane('email');
       setMobileView('list');
       resetComposerFields();
-      toast('Rascunho descartado');
+      toast(
+        isCopy && !discardOriginal
+          ? 'Suas mudanças foram descartadas. O original continua em Rascunhos.'
+          : 'Rascunho descartado',
+      );
     } catch (err) {
       toast(errorText(err, 'Não foi possível descartar o rascunho.'));
     }
@@ -2554,6 +2696,9 @@ export default function MailApp({
   const handleForward = async () => {
     if (!activeEmail) return;
     keepComposerRef.current();
+    const composerSeq = composerSeqRef.current;
+    // Os anexos da mensagem anterior não podem ficar enquanto os desta baixam.
+    setComposeAttachments([]);
     bodyStashRef.current = '';
     setEditingDraftId(null);
     setReplyThreadMeta(null);
@@ -2596,6 +2741,8 @@ export default function MailApp({
         }
       }
     }
+    // Outra mensagem ocupou o editor enquanto os anexos baixavam.
+    if (composerSeq !== composerSeqRef.current || !sameSession()) return;
     setComposeAttachments(forwardedAtts);
     if (forwardedAtts.length < sourceAtts.length) {
       toast('Alguns anexos não vieram. Anexe novamente antes de enviar.');
@@ -2697,6 +2844,7 @@ export default function MailApp({
       });
       if (editorRef.current) {
         editorRef.current.innerHTML = sanitizeHtml(escapeHtml(response.text).replace(/\n/g, '<br/>'));
+        markBodyChanged();
       }
       setShowAiWriter(false);
       setAiWritePrompt('');
@@ -2704,6 +2852,7 @@ export default function MailApp({
       if (editorRef.current) {
         const signOff = data?.user?.name ? `<p>Atenciosamente,<br/>${escapeHtml(data.user.name)}</p>` : '<p>Atenciosamente,</p>';
         editorRef.current.innerHTML = sanitizeHtml(`<p>Olá,</p><p>${escapeHtml(aiWritePrompt)}</p><p>Fico à disposição para alinharmos os próximos passos.</p>${signOff}`);
+        markBodyChanged();
       }
       setShowAiWriter(false);
       setAiWritePrompt('');
@@ -5267,6 +5416,7 @@ export default function MailApp({
                               const nextAlias = resolveDefaultAliasForAccount(nextAccId);
                               setComposeAccountId(nextAccId);
                               setComposeFromAlias(nextAlias);
+                              markBodyChanged();
                               if (editorRef.current) {
                                 const nextSig = resolveAccountSignature(nextAccId, nextAlias);
                                 editorRef.current.innerHTML = sanitizeHtml(
@@ -5300,6 +5450,7 @@ export default function MailApp({
                             onChange={(e) => {
                               const nextAlias = e.target.value;
                               setComposeFromAlias(nextAlias);
+                              markBodyChanged();
                               if (editorRef.current) {
                                 const nextSig = resolveAccountSignature(activeComposeId, nextAlias);
                                 editorRef.current.innerHTML = sanitizeHtml(
@@ -5543,6 +5694,7 @@ export default function MailApp({
                           onClick={() => {
                             if (editorRef.current) {
                               editorRef.current.innerHTML += ` ${emo} `;
+                              markBodyChanged();
                             }
                             setShowEmojiPicker(false);
                           }}
@@ -5630,8 +5782,7 @@ export default function MailApp({
                 ref={attachEditor}
                 contentEditable
                 onInput={() => {
-                  bodyDirtyRef.current = true;
-                  setComposeBodyTick((t) => t + 1);
+                  markBodyChanged();
                 }}
                 className={`flex-1 min-h-[160px] w-full outline-none text-xs leading-relaxed p-3 rounded-xl border ${
                   isDarkMode ? 'bg-black/20 border-white/10 text-white/90' : 'bg-gray-50 border-gray-200 text-gray-800'

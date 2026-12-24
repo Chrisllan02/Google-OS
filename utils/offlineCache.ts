@@ -10,6 +10,8 @@ export interface OfflineCachedFile {
 const DB_NAME = 'workspace_os_offline_v1';
 const STORE_NAME = 'files';
 const memoryFallback = new Map<string, OfflineCachedFile>();
+// O que não chegou ao banco e só existe nesta aba.
+const memoryOnly = new Set<string>();
 
 function openOfflineDb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
@@ -38,6 +40,7 @@ export async function saveOfflineFile(entry: Omit<OfflineCachedFile, 'cachedAt' 
     sizeBytes,
   };
   memoryFallback.set(record.id, record);
+  memoryOnly.add(record.id);
 
   const db = await openOfflineDb();
   if (!db) return record;
@@ -47,6 +50,12 @@ export async function saveOfflineFile(entry: Omit<OfflineCachedFile, 'cachedAt' 
       const tx = db.transaction(STORE_NAME, 'readwrite');
       tx.objectStore(STORE_NAME).put(record);
       tx.oncomplete = () => {
+        memoryOnly.delete(record.id);
+        db.close();
+        resolve(record);
+      };
+      // Sem espaço, o navegador só avisa por aqui.
+      tx.onabort = () => {
         db.close();
         resolve(record);
       };
@@ -61,12 +70,13 @@ export async function saveOfflineFile(entry: Omit<OfflineCachedFile, 'cachedAt' 
   });
 }
 
-export async function getOfflineFile(id: string): Promise<OfflineCachedFile | null> {
-  if (memoryFallback.has(id)) {
+/** `fresh` lê do banco, e não da memória desta aba: outra aba pode ter mudado o arquivo. */
+export async function getOfflineFile(id: string, options?: { fresh?: boolean }): Promise<OfflineCachedFile | null> {
+  if (memoryFallback.has(id) && (!options?.fresh || memoryOnly.has(id))) {
     return memoryFallback.get(id) || null;
   }
   const db = await openOfflineDb();
-  if (!db) return null;
+  if (!db) return memoryFallback.get(id) || null;
 
   return new Promise((resolve) => {
     try {
@@ -75,6 +85,7 @@ export async function getOfflineFile(id: string): Promise<OfflineCachedFile | nu
       req.onsuccess = () => {
         const res = (req.result as OfflineCachedFile | undefined) || null;
         if (res) memoryFallback.set(id, res);
+        else memoryFallback.delete(id);
         db.close();
         resolve(res);
       };
@@ -91,6 +102,7 @@ export async function getOfflineFile(id: string): Promise<OfflineCachedFile | nu
 
 export async function removeOfflineFile(id: string): Promise<void> {
   memoryFallback.delete(id);
+  memoryOnly.delete(id);
   const db = await openOfflineDb();
   if (!db) return;
 
@@ -139,6 +151,7 @@ export async function listOfflineFileIds(): Promise<string[]> {
 
 export async function clearOfflineCache(): Promise<void> {
   memoryFallback.clear();
+  memoryOnly.clear();
   const db = await openOfflineDb();
   if (!db) return;
 

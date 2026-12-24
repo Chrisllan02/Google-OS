@@ -38,6 +38,7 @@ export interface EmailThreadMessage {
   senderInit?: string;
   to: string;
   cc?: string;
+  bcc?: string;
   date: string;
   timestampMs?: number;
   body: string;
@@ -664,6 +665,51 @@ function toThreadMessageFromItem(item: EmailItem, referenceNowMs = Date.now()): 
   };
 }
 
+/** Onde os anexos de um rascunho ficam guardados neste dispositivo. */
+export const draftAttachmentsKey = (draftId: string): string => `mail_draft_att_${draftId}`;
+
+/** Acima disso os anexos ficam só neste dispositivo: uma recusa do Gmail repetiria o envio a cada sincronização. */
+const DRAFT_SYNC_FILES_MAX_BYTES = 5_000_000;
+
+/** Na mesma conversa, a cópia esconderia o original na lista. */
+export function draftReplyThread(draft: EmailItem, isCopy: boolean): { threadId: string } | null {
+  return !isCopy && draft.threadId ? { threadId: draft.threadId } : null;
+}
+
+/** A sincronização nem sempre traz o código do rascunho: o que já se sabia continua valendo para a mesma mensagem. */
+export function keepKnownDraftIds(next: EmailItem[], previous: EmailItem[]): EmailItem[] {
+  const known = new Map(previous.flatMap((e) => (e.draftId ? [[String(e.id), e.draftId] as const] : [])));
+  return next.map((e) =>
+    !e.draftId && e.rawLabelIds?.includes('DRAFT') && known.has(String(e.id))
+      ? { ...e, draftId: known.get(String(e.id)) }
+      : e,
+  );
+}
+
+/** A mesma conta para a tela e para a sincronização: o que o anexo ocupa em base64. */
+export function draftFilesTooBig(items: { file?: { size: number }; data?: string }[]): boolean {
+  const bytes = items.reduce((sum, item) => sum + (item.file ? Math.ceil(item.file.size / 3) * 4 : item.data?.length || 0), 0);
+  return bytes > DRAFT_SYNC_FILES_MAX_BYTES;
+}
+
+/** Nome com que o anexo segue para o Gmail. */
+export function sanitizeMimeFilename(name: string): string {
+  return (name || 'anexo.bin').replace(/[\r\n"\\]/g, '_').trim() || 'anexo.bin';
+}
+
+/** Regravar um rascunho sem tudo o que está no Gmail apagaria o que falta: nesses casos a edição vira um rascunho novo. */
+export function draftOpensAsCopy(draft: EmailItem, files: { name: string }[] | null): boolean {
+  if (draft.bodyLoaded && !draft.localPendingSync && !draft.draftId) return true;
+  if (!files) return Boolean(draft.hasAttachment);
+  const sentName = (name: string) => sanitizeMimeFilename(name).normalize('NFC');
+  const here = files.map((file) => sentName(file.name));
+  return (draft.attachments || []).some((att) => {
+    const at = here.indexOf(sentName(att.name));
+    if (at >= 0) here.splice(at, 1);
+    return at < 0;
+  });
+}
+
 /**
  * Deduplicates emails strictly by unique message ID, groups messages sharing the same threadId
  * (or identical normalized subject + sender within 24h such as duplicate GitHub workflow runs)
@@ -717,6 +763,7 @@ export function deduplicateAndGroupEmailsByThread(
         preview: richestPreview,
         bodyLoaded: Boolean(existing.bodyLoaded || item.bodyLoaded),
         threadHistoryId: item.threadHistoryId || existing.threadHistoryId,
+        draftId: winner.draftId || existing.draftId || item.draftId,
         accountId: winner.accountId || existing.accountId,
         accountEmail: winner.accountEmail || existing.accountEmail,
         rawLabelIds: mergedRawLabels.length > 0 ? mergedRawLabels : winner.rawLabelIds,

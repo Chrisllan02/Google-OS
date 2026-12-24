@@ -13,6 +13,7 @@ import {
   type GmailRemoteFolderCounts,
   type MailAutoFilterRule,
   type MailLabel,
+  sanitizeMimeFilename,
 } from './mailLogic';
 import type { DriveCommentItem, EnrichedDriveItem, SharedDriveItem } from './driveLogic';
 import { deduplicateDriveItems } from './driveLogic';
@@ -141,10 +142,6 @@ export function base64UrlToStandardBase64(input: string): string {
 
 function sanitizeHeaderValue(value: string): string {
   return (value || '').replace(/[\r\n]+/g, ' ').trim();
-}
-
-function sanitizeMimeFilename(name: string): string {
-  return (name || 'anexo.bin').replace(/[\r\n"\\]/g, '_').trim() || 'anexo.bin';
 }
 
 function stripDataUrlPrefix(raw: string): string {
@@ -504,6 +501,7 @@ export function parseGmailMessageToThreadMessage(raw: RawGmailMessage): EmailThr
     senderInit: computeSenderInit(from.name),
     to: toHeader,
     cc: ccHeader || undefined,
+    bcc: getHeader('Bcc') || undefined,
     date: formatEmailFullDateTime(timestampMs),
     timestampMs,
     body,
@@ -2216,12 +2214,12 @@ export async function fetchGmailSystemLabelCountsRemote(
   };
 }
 
-async function fetchDraftIdMapRemote(accessToken: string): Promise<Map<string, string>> {
+export async function fetchDraftIdMapRemote(accessToken: string, maxResults = 25): Promise<Map<string, string>> {
   const map = new Map<string, string>();
   try {
     const res = await googleFetch<{ drafts?: Array<{ id: string; message?: { id?: string } }> }>(
       accessToken,
-      'https://gmail.googleapis.com/gmail/v1/users/me/drafts?maxResults=25&fields=drafts(id,message/id)',
+      `https://gmail.googleapis.com/gmail/v1/users/me/drafts?maxResults=${maxResults}&fields=drafts(id,message/id)`,
     );
     for (const d of res.drafts || []) {
       if (d.id && d.message?.id) {

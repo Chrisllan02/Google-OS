@@ -123,6 +123,7 @@ import {
   fetchGmailSystemLabelCountsRemote,
   type GmailSendAsAlias,
   fetchGmailThreadAsEmailItemRemote,
+  fetchDraftIdMapRemote,
   fetchGmailThreadFullEmailItemRemote,
   fetchGmailThreadRemote,
   fetchGmailVacationRemote,
@@ -206,6 +207,9 @@ import {
   compactEmailsForLocalStorage,
   computeGmailBackoffMs,
   deduplicateAndGroupEmailsByThread,
+  draftAttachmentsKey,
+  draftFilesTooBig,
+  keepKnownDraftIds,
   emailBelongsToFolder,
   formatEmailDateTime,
   formatEmailFullDateTime,
@@ -412,6 +416,8 @@ const VACATION_BY_ACCOUNT_KEY = 'workspace_mail_vacation_by_account_v1';
 const RULES_BY_ACCOUNT_KEY = 'workspace_mail_rules_by_account_v1';
 const SCHEDULED_QUEUE_KEY = 'workspace_mail_scheduled_queue_v1';
 const CLAIM_STALE_MS = 5 * 60_000;
+/** Rascunho mexido há menos que isso ainda pode estar sendo escrito, aqui ou em outra aba. */
+const DRAFT_QUIET_MS = 60_000;
 const GMAIL_OUTBOX_KEY = 'workspace_mail_outbox_v1';
 const GMAIL_DEMO_DISMISSED_KEY = 'workspace_mail_demo_dismissed_v1';
 const GMAIL_COUNTS_REFRESH_TTL_MS = 180_000;
@@ -1633,6 +1639,8 @@ class GASBridge {
 
   /** Muda a cada saída de conta: tela aberta antes disso não grava mais nada neste navegador. */
   sessionEpoch = 0;
+  /** Rascunho aberto no editor desta aba. */
+  openDraftId: string | null = null;
 
   clearWorkspaceSessionData(): void {
     this.sessionEpoch += 1;
@@ -4613,6 +4621,7 @@ class GASBridge {
 
   private async flushQueuedMail(norm: string, accountEmail: string, token: string): Promise<boolean> {
     let anySynced = false;
+    const epoch = this.sessionEpoch;
     // Entries with no account go out only through the default account.
     const isDefault = this.strictToken().accountId === norm;
     const belongs = (raw: string): boolean => {
@@ -4728,13 +4737,21 @@ class GASBridge {
       const storedEmails = this.readStore<EmailItem[]>('workspace_emails_v2', []);
       const pendingDrafts = storedEmails.filter((e) => {
         if (e.folder !== 'drafts' || !e.localPendingSync) return false;
+        if (Date.now() - (e.timestampMs || 0) < DRAFT_QUIET_MS) return false;
         const eAcc = normalizeAccountId(e.accountId || e.accountEmail || '');
         return belongs(eAcc);
       });
 
       if (pendingDrafts.length > 0) {
         for (const draft of pendingDrafts) {
+          const localId = String(draft.draftId || draft.id);
+          // O envio troca o código do rascunho: em edição, cada envio criaria outra cópia no Gmail.
+          if (this.openDraftId && [localId, String(draft.id)].includes(this.openDraftId)) continue;
           try {
+            const files = await getOfflineFile(draftAttachmentsKey(localId), { fresh: true });
+            if (epoch !== this.sessionEpoch) return anySynced;
+            const attachments = files ? (JSON.parse(files.content) as EmailAttachment[]) : undefined;
+            if (attachments && draftFilesTooBig(attachments)) continue;
             const remote = await saveGmailDraftRemote(token, {
               draftId: draft.draftId && this.isRemoteGoogleId(draft.draftId) ? draft.draftId : undefined,
               to: draft.to || '',
@@ -4743,7 +4760,9 @@ class GASBridge {
               cc: draft.cc,
               bcc: draft.bcc,
               threadId: draft.threadId && this.isRemoteGoogleId(draft.threadId) ? draft.threadId : undefined,
+              attachments,
             });
+            if (epoch !== this.sessionEpoch) return anySynced;
             const newDraftId = remote.id || draft.draftId || draft.id;
             const newMsgId = remote.message?.id || newDraftId;
             const newThreadId = remote.message?.threadId || draft.threadId || newDraftId;
@@ -4757,14 +4776,23 @@ class GASBridge {
                     messageIds: [newMsgId],
                     accountId: norm,
                     accountEmail,
-                    localPendingSync: false,
+                    // Texto salvo enquanto este envio corria ainda precisa ir.
+                    localPendingSync: em.timestampMs !== draft.timestampMs,
                     isDemo: false,
+                    hasAttachment: Boolean(files || em.hasAttachment),
                     rawLabelIds: ['DRAFT'],
                   }
                 : em,
             );
             this.writeStoreLocalOnly('workspace_emails_v2', deduplicateAndGroupEmailsByThread(nextEmails));
             anySynced = true;
+            if (files && newDraftId !== localId) {
+              // Relê: a lista pode ter mudado durante o envio.
+              const current = await getOfflineFile(draftAttachmentsKey(localId), { fresh: true });
+              if (epoch !== this.sessionEpoch) return anySynced;
+              if (current) await saveOfflineFile({ ...current, id: draftAttachmentsKey(newDraftId) });
+              await removeOfflineFile(draftAttachmentsKey(localId));
+            }
           } catch (err) {
             if (isGoogleApiQuotaError(err)) {
               this.recordGmailQuotaBackoff(norm, err);
@@ -4915,7 +4943,11 @@ class GASBridge {
 
             // MERGE deltas into existing cache — NEVER drop other threads or other accounts!
             const merged = this.applySnoozeMetadata(
-              deduplicateAndGroupEmailsByThread([...updatedThreads, ...keptThisAccount, ...current.others]),
+              deduplicateAndGroupEmailsByThread([
+                ...keepKnownDraftIds(updatedThreads, current.mine),
+                ...keptThisAccount,
+                ...current.others,
+              ]),
             );
             this.writeStoreLocalOnly('workspace_emails_v2', merged);
             st.historyId = history.historyId || st.historyId;
@@ -5082,8 +5114,7 @@ class GASBridge {
 
       const merged = this.applySnoozeMetadata(
         deduplicateAndGroupEmailsByThread([
-          ...extraEmails,
-          ...baseEmails,
+          ...keepKnownDraftIds([...extraEmails, ...baseEmails], current.mine),
           ...preservedAccountEmails,
           ...current.others,
         ]),
@@ -6372,11 +6403,13 @@ class GASBridge {
   async discardDraft(email: EmailItem): Promise<boolean> {
     const emailAcc = this.resolveEmailAccountId(email);
     const resolved = this.resolveAccountTokenStrict(emailAcc || undefined);
-    const remoteDraftId = email.draftId && this.isRemoteGoogleId(email.draftId) ? email.draftId : '';
-    const threadId = email.threadId || email.id;
-    if (!email.isDemo && (remoteDraftId || this.isRemoteGoogleId(threadId))) this.requireToken(emailAcc || undefined);
+    const knownDraftId = email.draftId && this.isRemoteGoogleId(email.draftId) ? email.draftId : '';
+    // Rascunho que só existe aqui pode ser resposta numa conversa do Gmail: a conversa não é dele.
+    const isRemote = !email.isDemo && (Boolean(knownDraftId) || (!email.draftId && this.isRemoteGoogleId(String(email.id))));
+    if (isRemote) this.requireToken(emailAcc || undefined);
 
-    if (resolved.token && !email.isDemo && (remoteDraftId || this.isRemoteGoogleId(threadId))) {
+    if (resolved.token && isRemote) {
+      const epoch = this.sessionEpoch;
       const ok = await confirmWorkspaceAction({
         title: 'Descartar rascunho no Gmail?',
         description: `O rascunho "${email.subject || '(Sem assunto)'}" será removido da conta ${resolved.accountEmail || 'Google'}.`,
@@ -6384,13 +6417,14 @@ class GASBridge {
         danger: true,
       });
       if (!ok) return false;
-      if (remoteDraftId) {
-        await deleteGmailDraftRemote(resolved.token, remoteDraftId).catch(() =>
-          trashGmailThreadRemote(resolved.token!, threadId),
-        );
-      } else {
-        await trashGmailThreadRemote(resolved.token, threadId);
-      }
+      const remoteDraftId = knownDraftId || (await fetchDraftIdMapRemote(resolved.token, 500)).get(String(email.id));
+      if (!remoteDraftId) throw new Error('Este rascunho não foi encontrado no Gmail. Sincronize e tente novamente.');
+      if (epoch !== this.sessionEpoch) return false;
+      await deleteGmailDraftRemote(resolved.token, remoteDraftId).catch((err) => {
+        // Já apagado no Gmail: falta só tirar daqui.
+        if (!/Google API \(404\)/.test(String(err))) throw err;
+      });
+      if (epoch !== this.sessionEpoch) return false;
       void this.refreshGmailCountsBackground(resolved.accountId, resolved.token);
     }
 
@@ -6621,7 +6655,9 @@ class GASBridge {
     if (!resolved.token) throw this.reconnectError(resolved.accountEmail);
 
     const all = await this.getEmails();
-    const cleaned = meta?.draftId ? all.filter((e) => String(e.id) !== String(meta.draftId)) : all;
+    const cleaned = meta?.draftId
+      ? all.filter((e) => String(e.id) !== String(meta.draftId) && e.draftId !== meta.draftId)
+      : all;
     const nowMs = Date.now();
     const scheduledFor = formatEmailFullDateTime(sendAtMs);
     const plainPreview = cleanEmailSnippet('', body, '');
@@ -6962,6 +6998,48 @@ class GASBridge {
     this.scheduleNeonMailMirror(targetAccountId !== 'local' ? targetAccountId : undefined);
     return Promise.resolve({ success: true, email: draftItem, syncedRemote });
   }
+
+  /**
+   * O que está no aparelho pode ser só um trecho, sem o Cco ou sem o código do rascunho. Regravar isso
+   * cortaria a mensagem no Gmail, então o rascunho já sincronizado é sempre buscado inteiro.
+   */
+  async loadFullDraft(draft: EmailItem): Promise<EmailItem> {
+    if (draft.localPendingSync || draft.isDemo || !this.isRemoteGoogleId(String(draft.id))) return draft;
+    const token = this.requireToken(draft.accountId || draft.accountEmail);
+    if (!token || !draft.threadId) throw new Error('Entre com a conta Google deste rascunho para abrir.');
+    const epoch = this.sessionEpoch;
+    const [full, draftIds] = await Promise.all([
+      fetchGmailThreadFullEmailItemRemote(token, draft.threadId),
+      fetchDraftIdMapRemote(token, 500),
+    ]);
+    if (epoch !== this.sessionEpoch) throw new Error('A sessão terminou. Entre novamente para abrir o rascunho.');
+    const drafts = (full?.messages || []).filter((m) => m.labelIds?.includes('DRAFT'));
+    const message = drafts.find((m) => String(m.id) === String(draft.id)) ?? (drafts.length === 1 ? drafts[0] : null);
+    if (!message) throw new Error('Este rascunho não foi encontrado no Gmail. Sincronize e tente novamente.');
+    // Há rascunho na conversa, então lista vazia é falha da busca.
+    if (draftIds.size === 0) throw new Error('O Gmail não respondeu. Tente abrir o rascunho novamente.');
+    const sameMessage = String(message.id) === String(draft.id);
+    const draftId = draftIds.get(String(message.id)) ?? (sameMessage ? draft.draftId : undefined);
+    // Sem o código na lista, salvar deixaria duas cópias e descartar não acharia o rascunho.
+    this.writeStoreLocalOnly(
+      'workspace_emails_v2',
+      this.readStore<EmailItem[]>('workspace_emails_v2', []).map((e) =>
+        String(e.id) === String(draft.id) && String(e.threadId) === String(draft.threadId) ? { ...e, draftId } : e,
+      ),
+    );
+    return {
+      ...draft,
+      draftId,
+      to: message.to,
+      cc: message.cc,
+      bcc: message.bcc,
+      body: message.body,
+      attachments: message.attachments,
+      hasAttachment: Boolean(message.attachments?.length),
+      bodyLoaded: true,
+    };
+  }
+
   async getThreadDetails(
     threadIdOrEmailId: string | number,
     accountIdHint?: string,

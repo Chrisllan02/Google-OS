@@ -47,6 +47,8 @@ const firebase = await import('./firebase');
 const accountsStore = await import('./accountsStore');
 const { registerWorkspaceConfirmHandler } = await import('./workspaceConfirm');
 const { bridge } = await import('./GASBridge');
+const { getOfflineFile, saveOfflineFile } = await import('./offlineCache');
+const { draftAttachmentsKey, draftFilesTooBig, draftOpensAsCopy, draftReplyThread, keepKnownDraftIds } = await import('./mailLogic');
 registerWorkspaceConfirmHandler(async () => true);
 
 for (const email of [A, B]) {
@@ -332,4 +334,167 @@ test('a removed account is not brought back by a sync that was in flight', async
   accountsStore.unmarkAccountRemoved(B);
   delete (globalThis as { window?: unknown }).window;
   assert.deepEqual(tasks.map((t) => t.id), ['task-token-a']);
+});
+
+test('a Gmail draft opens with the whole text and never with the list snippet', async () => {
+  const draft = {
+    id: '18dddddd01', threadId: '18dddddd01', draftId: 'r-1', accountId: B, folder: 'drafts', read: true,
+    subject: 's', body: '<p>começo</p>', bodyLoaded: false,
+  } as unknown as Parameters<typeof bridge.loadFullDraft>[0];
+  reset({ workspace_emails_v2: [draft] });
+  const payload = {
+    mimeType: 'text/html',
+    headers: [{ name: 'To', value: 'x@y.com' }, { name: 'Bcc', value: 'oculto@y.com' }],
+    body: { data: Buffer.from('<p>começo e o resto inteiro da mensagem</p>').toString('base64url') },
+  };
+  respond = ({ url }) =>
+    url.includes('/threads/18dddddd01')
+      ? { json: { id: '18dddddd01', messages: [{ id: '18dddddd01', labelIds: ['DRAFT'], snippet: 'começo', payload }] } }
+      : { json: url.includes('/drafts?') ? { drafts: [{ id: 'r-1', message: { id: '18dddddd01' } }] } : {} };
+
+  // A prévia da conversa marca o item como completo, mas perde o Cco e o código do rascunho.
+  await bridge.getThreadDetails('18dddddd01', B);
+  const previewed = (await bridge.getEmails())[0];
+  assert.equal(previewed.bodyLoaded, true);
+  assert.equal((await bridge.loadFullDraft(previewed)).bcc, 'oculto@y.com');
+  assert.equal((await bridge.loadFullDraft(previewed)).draftId, 'r-1');
+  // A lista também aprende o código, e a prévia seguinte não o apaga.
+  assert.equal((await bridge.getEmails())[0].draftId, 'r-1');
+  const { deduplicateAndGroupEmailsByThread } = await import('./mailLogic');
+  const known = (await bridge.getEmails())[0];
+  assert.equal(deduplicateAndGroupEmailsByThread([{ ...known, draftId: undefined }, known])[0].draftId, 'r-1');
+
+  const full = await bridge.loadFullDraft(draft);
+  assert.match(full.body || '', /o resto inteiro da mensagem/);
+  assert.equal(full.to, 'x@y.com');
+  assert.equal(full.bcc, 'oculto@y.com');
+  assert.equal(full.draftId, 'r-1');
+  assert.ok(calls.every((c) => c.method === 'GET' && c.token === 'token-b'));
+
+  const gmail = respond;
+  respond = (call) => (call.url.includes('/drafts?') ? { status: 500, json: {} } : gmail(call));
+  await assert.rejects(bridge.loadFullDraft(draft), /não respondeu/);
+
+  // Mensagem recebida na mesma conversa nunca entra no lugar do rascunho.
+  respond = () => ({ json: { id: '18dddddd01', messages: [{ id: '18dddddd01', labelIds: ['INBOX'], payload }] } });
+  await assert.rejects(bridge.loadFullDraft(draft), /não foi encontrado no Gmail/);
+  dropTokenB();
+  await assert.rejects(bridge.loadFullDraft(draft), new RegExp(`Reconecte a conta ${B}`));
+});
+
+test('discarding a draft never touches the rest of its conversation', async () => {
+  const inThread = { sender: 'Rascunho', subject: 'Re: Proposta', body: '<p>oi</p>', time: '10:00', timestampMs: 1, folder: 'drafts', accountId: B, accountEmail: B, threadId: '18cccccc01', rawLabelIds: ['DRAFT'] };
+  const copy = { ...inThread, id: 'draft_1', draftId: 'draft_1', localPendingSync: true };
+  const synced = { ...inThread, id: '18dddddd02', draftId: undefined };
+  reset({ workspace_emails_v2: [copy, synced] });
+  let known = [{ id: 'r-2', message: { id: '18dddddd02' } }];
+  respond = ({ url }) => ({ json: url.includes('/drafts?') ? { drafts: known } : {} });
+  const changes = () => calls.filter((c) => c.method !== 'GET' && c.url.includes('/me/')).map((c) => `${c.method} ${c.url.split('/me/')[1]}`);
+  type Draft = Parameters<typeof bridge.discardDraft>[0];
+
+  assert.equal(await bridge.discardDraft(copy as unknown as Draft), true);
+  assert.deepEqual(changes(), []);
+
+  assert.equal(await bridge.discardDraft(synced as unknown as Draft), true);
+  assert.deepEqual(changes(), ['DELETE drafts/r-2']);
+
+  known = [];
+  await assert.rejects(bridge.discardDraft(synced as unknown as Draft), /não foi encontrado/);
+  assert.equal(changes().length, 1);
+});
+
+test('a draft that is not whole on this device opens as a copy', () => {
+  const draft = { id: '18dddddd01', draftId: 'r-1', bodyLoaded: true } as Parameters<typeof draftOpensAsCopy>[0];
+  const withFiles = { ...draft, hasAttachment: true, attachments: [{ name: 'a.pdf' }, { name: 'b.pdf' }] } as typeof draft;
+  assert.equal(draftOpensAsCopy(draft, null), false);
+  assert.equal(draftOpensAsCopy({ ...draft, draftId: undefined }, null), true);
+  assert.equal(draftOpensAsCopy(withFiles, null), true);
+  assert.equal(draftOpensAsCopy(withFiles, [{ name: 'a.pdf' }]), true);
+  assert.equal(draftOpensAsCopy(withFiles, [{ name: 'a.pdf' }, { name: 'b.pdf' }]), false);
+  const renamed = { ...withFiles, attachments: [{ name: 'Plano _final_ a\u00e7\u00e3o.pdf' }] } as typeof draft;
+  assert.equal(draftOpensAsCopy(renamed, [{ name: 'Plano "final" ac\u0327a\u0303o.pdf' }]), false);
+  assert.equal(draftFilesTooBig([{ file: { size: 3_750_000 } }]), draftFilesTooBig([{ data: 'a'.repeat(5_000_000) }]));
+  assert.equal(draftFilesTooBig([{ file: { size: 3_750_001 } }]), true);
+  const twins = { ...withFiles, attachments: [{ name: 'image.png' }, { name: 'image.png' }] } as typeof draft;
+  assert.equal(draftOpensAsCopy(twins, [{ name: 'image.png' }]), true);
+});
+
+test('a copy synced to Gmail does not hide the original draft', async (t) => {
+  const original = { id: '18dddddd03', draftId: 'r-3', threadId: '18dddddd03', folder: 'drafts', accountId: B, accountEmail: B, sender: 'Rascunho', subject: 'Proposta', body: '<p>oi</p>', time: '10:00', timestampMs: 1, rawLabelIds: ['DRAFT'] };
+  reset({ workspace_emails_v2: [original] });
+  respond = ({ method }) => ({ json: method === 'POST' ? { id: 'r-4', message: { id: '18eeeeee04', threadId: '18eeeeee04' } } : {} });
+  await bridge.saveDraft('x@y.com', 'Proposta', '<p>oi, mudou</p>', [], {
+    accountId: B,
+    threadId: draftReplyThread(original as unknown as Parameters<typeof draftReplyThread>[0], true)?.threadId,
+    silentLocal: true,
+  });
+  const realNow = Date.now;
+  t.after(() => {
+    Date.now = realNow;
+  });
+  Date.now = () => realNow() + 61_000;
+  await (bridge as unknown as { flushPendingGmailQueue(a: string, t: string): Promise<boolean> }).flushPendingGmailQueue(B, 'token-b');
+  assert.deepEqual((await bridge.getEmails()).map((e) => e.draftId).sort(), ['r-3', 'r-4']);
+});
+
+test('syncing keeps the known draft id, only for the same message while it is a draft', () => {
+  const known = [{ id: 'm1', draftId: 'r-1' }] as Parameters<typeof keepKnownDraftIds>[1];
+  const synced = [
+    { id: 'm1', rawLabelIds: ['DRAFT'] },
+    { id: 'm2', rawLabelIds: ['DRAFT'] },
+  ] as typeof known;
+  assert.deepEqual(keepKnownDraftIds(synced, known).map((e) => e.draftId), ['r-1', undefined]);
+  assert.equal(keepKnownDraftIds([{ ...synced[0], rawLabelIds: ['SENT'] }], known)[0].draftId, undefined);
+});
+
+test('a draft being written goes to Gmail once, after the editor closes, with its attachments', async (t) => {
+  reset({ workspace_emails_v2: [] });
+  respond = ({ url, method }) =>
+    method === 'POST' && url.includes('/drafts')
+      ? { json: { id: `r-novo-${calls.length}`, message: { id: '18eeeeee01', threadId: '18eeeeee01' } } }
+      : { json: {} };
+  const flush = () =>
+    (bridge as unknown as { flushPendingGmailQueue(a: string, t: string): Promise<boolean> }).flushPendingGmailQueue(
+      B,
+      'token-b',
+    );
+  const sent = () => calls.filter((c) => c.method === 'POST' && c.url.includes('/drafts'));
+  const write = (body: string, draftId?: string) =>
+    bridge.saveDraft('x@y.com', 'Proposta', body, [], { accountId: B, draftId, silentLocal: true });
+
+  const localId = String((await write('<p>um</p>')).email.draftId);
+  await saveOfflineFile({
+    id: draftAttachmentsKey(localId),
+    name: 'anexos',
+    mimeType: 'application/json',
+    content: JSON.stringify([{ name: 'contrato.txt', mimeType: 'text/plain', data: Buffer.from('oi').toString('base64') }]),
+  });
+  await flush();
+  assert.equal(sent().length, 0, 'acabou de ser escrito');
+
+  const realNow = Date.now;
+  t.after(() => {
+    Date.now = realNow;
+    bridge.openDraftId = null;
+  });
+  Date.now = () => realNow() + 61_000;
+  bridge.openDraftId = localId;
+  await flush();
+  assert.equal(sent().length, 0, 'aberto no editor');
+  Date.now = realNow;
+  await write('<p>um e dois</p>', localId);
+
+  bridge.openDraftId = null;
+  Date.now = () => realNow() + 61_000;
+  await flush();
+  await flush();
+  assert.equal(sent().length, 1);
+  const raw = Buffer.from(JSON.parse(sent()[0].body).message.raw, 'base64url').toString('utf8');
+  assert.match(raw, /contrato\.txt/);
+
+  const [saved] = await bridge.getEmails();
+  assert.equal(saved.localPendingSync, false);
+  assert.equal(saved.hasAttachment, true);
+  assert.equal(await getOfflineFile(draftAttachmentsKey(localId)), null);
+  assert.ok(await getOfflineFile(draftAttachmentsKey(String(saved.draftId))));
 });
