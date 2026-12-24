@@ -695,3 +695,18 @@ test('isLocalCalendarId marks only calendars created on this device', () => {
   assert.equal(isLocalCalendarId('ana@example.com::primary'), false);
   assert.equal(isLocalCalendarId('medical_team@group.calendar.google.com'), false);
 });
+
+test('deduplicateUnifiedCalendarEvents keeps two all-day events of one account that only share the title', () => {
+  const day = { title: 'Férias', start: '2026-12-21T03:00:00.000Z', end: '2026-12-22T02:59:59.999Z', isAllDay: true, color: '#000' };
+  const out = deduplicateUnifiedCalendarEvents([
+    { ...day, id: 'a', iCalUID: 'a@google.com', calendarId: 'eu@x.com::ana', accountId: 'eu@x.com' },
+    { ...day, id: 'b', iCalUID: 'b@google.com', calendarId: 'eu@x.com::bia', accountId: 'eu@x.com' },
+  ]);
+  assert.equal(out.length, 2);
+});
+
+test('expandEventsForDay shows a subtask that has its own due date', () => {
+  const tasks = [{ id: 'pai', title: 'Mãe', completed: false, subtasks: [{ id: 'sub', title: 'Filha', completed: false, date: '2026-12-24' }] }];
+  const out = expandEventsForDay([], new Date(2026, 11, 24), tasks, true);
+  assert.deepEqual(out.map((e) => e.linkedTaskId), ['sub']);
+});

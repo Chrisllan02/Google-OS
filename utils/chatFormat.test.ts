@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  applyChatMentions,
   applyCodeBlock,
   applyInlineWrap,
   applyLinePrefix,
@@ -131,4 +132,22 @@ test('resolveDirectGifOrImageUrl and extractChatRichPreviews support GIFs, YouTu
   assert.equal(richLinks.links[0].provider, 'YouTube');
   assert.equal(richLinks.links[1].provider, 'Google Docs');
   assert.equal(richLinks.links[2].provider, 'GitHub');
+});
+
+test('applyChatMentions transforma o @ em menção real e deixa e-mail e desconhecido como estão', () => {
+  const people = [{ userName: 'users/42', displayName: 'Ana Lima' }];
+  assert.equal(
+    applyChatMentions('@Ana.Lima, veja com @todos e a@todos.com ou @Outro', people),
+    '<users/42>, veja com <users/all> e a@todos.com ou @Outro',
+  );
+});
+
+test('applyChatMentions não avisa ninguém quando duas pessoas têm o mesmo nome', () => {
+  const people = [
+    { userName: 'users/1', displayName: 'João Silva' },
+    { userName: 'users/2', displayName: 'João Silva' },
+    { userName: 'users/3', displayName: 'Todos' },
+    { userName: 'users/4', displayName: 'Ana' },
+  ];
+  assert.equal(applyChatMentions('@João.Silva @todos @Ana', people), '@João.Silva <users/all> <users/4>');
 });

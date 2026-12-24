@@ -3,7 +3,7 @@ import { normalizeAccountId } from './accountsStore';
 import { deduplicateUnifiedCalendarEvents, getBaseCalendarEventId } from './calendarLogic';
 import { emailBelongsToFolder, resolveReplyRecipients, type EmailThreadMessage } from './mailLogic';
 import { parseNamespacedCalendarId } from './multiAccountLogic';
-import { isTaskDueToday, isTaskOverdue } from './tasksLogic';
+import { flattenTasks, isTaskDueToday, isTaskOverdue } from './tasksLogic';
 import { conversationKey } from '../components/chat/model';
 
 export type FeedKind = 'mail' | 'chat' | 'invite' | 'event' | 'task';
@@ -108,9 +108,7 @@ export function resolveAccountFilter(selected: string, accountIds: string[]): st
   return selected === 'all' || accountIds.includes(selected) ? selected : 'all';
 }
 
-export function flattenTasks(tasks: TaskItem[]): TaskItem[] {
-  return tasks.flatMap((t) => [t, ...flattenTasks(t.subtasks || [])]);
-}
+export { flattenTasks };
 
 export function buildActivityFeed(sources: FeedSources, accounts: FeedAccount[], now = new Date()): FeedItem[] {
   const nowMs = now.getTime();
@@ -473,6 +471,15 @@ export function ingestNotifications(
     },
     fresh,
   };
+}
+
+/** An item that left the feed was read, answered or finished somewhere, so its notice stops counting. */
+export function resolveNotifications(state: NotificationState, before: FeedItem[], after: FeedItem[]): NotificationState {
+  const idOf = (i: { kind: FeedKind; accountId: string; refId: string }) => `${i.kind}:${i.accountId}:${i.refId}`;
+  const still = new Set(after.map(idOf));
+  const gone = new Set(before.map(idOf).filter((id) => !still.has(id)));
+  if (!state.items.some((n) => !n.read && gone.has(idOf(n)))) return state;
+  return { ...state, items: state.items.map((n) => (!n.read && gone.has(idOf(n)) ? { ...n, read: true } : n)) };
 }
 
 export interface NotificationPrefs {

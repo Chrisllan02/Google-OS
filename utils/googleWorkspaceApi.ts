@@ -26,6 +26,7 @@ import {
   parseRRuleToRecurrence,
   toGoogleAllDayDateRange,
 } from './calendarLogic';
+import firebaseConfig from '../firebase-applet-config.json';
 import { escapeHtml } from './sanitize';
 import { fetchWithTimeout, mapWithConcurrency } from './perfUtils';
 import {
@@ -4586,29 +4587,50 @@ export async function quickAddCalendarEventRemote(
 }
 
 // --- GOOGLE TASKS REST API ---
+/** Google returns subtasks flat, pointing at the parent. */
+function nestSubtasks(tasks: TaskItem[]): TaskItem[] {
+  const byId = new Map(tasks.map((t) => [t.id, t]));
+  return tasks.filter((t) => {
+    const parent = t.parent ? byId.get(t.parent) : undefined;
+    if (!parent) return true;
+    parent.subtasks = [...(parent.subtasks || []), t];
+    return false;
+  });
+}
+
 export async function fetchTasksAndListsRemote(
   accessToken: string,
 ): Promise<{ lists: TaskList[]; tasks: TaskItem[]; failedListIds?: string[] }> {
   const listRes = await googleFetch<{ items?: Array<{ id: string; title?: string }> }>(
     accessToken,
-    'https://tasks.googleapis.com/tasks/v1/users/@me/lists',
+    'https://tasks.googleapis.com/tasks/v1/users/@me/lists?maxResults=100',
   );
   const lists: TaskList[] = (listRes.items || []).map((l) => ({ id: l.id, title: l.title || 'Minhas tarefas' }));
   if (!lists.length) return { lists: [], tasks: [] };
 
-  const failedListIds: string[] = lists.slice(8).map((l) => l.id);
+  const failedListIds: string[] = [];
   const taskGroups = await mapWithConcurrency(
-    lists.slice(0, 8),
+    lists,
     GOOGLE_BATCH_CONCURRENCY,
     async (list) => {
-      const res = await googleFetch<{ items?: RawGoogleTask[] }>(
-        accessToken,
-        `https://tasks.googleapis.com/tasks/v1/lists/${encodeURIComponent(list.id)}/tasks?showCompleted=true&showHidden=true&maxResults=100`,
-      ).catch(() => {
-        failedListIds.push(list.id);
-        return { items: [] as RawGoogleTask[] };
-      });
-      return (res.items || []).map((t) => parseGoogleTaskToItem(t, list.id));
+      const items: RawGoogleTask[] = [];
+      let pageToken = '';
+      for (let page = 0; page < 20; page += 1) {
+        const res = await googleFetch<{ items?: RawGoogleTask[]; nextPageToken?: string }>(
+          accessToken,
+          `https://tasks.googleapis.com/tasks/v1/lists/${encodeURIComponent(list.id)}/tasks?showCompleted=true&showHidden=true&maxResults=100${pageToken}`,
+        ).catch(() => null);
+        // A list read only in part counts as failed so cached tasks survive.
+        if (!res) {
+          failedListIds.push(list.id);
+          break;
+        }
+        items.push(...(res.items || []));
+        if (!res.nextPageToken) break;
+        pageToken = `&pageToken=${encodeURIComponent(res.nextPageToken)}`;
+        if (page === 19) failedListIds.push(list.id);
+      }
+      return nestSubtasks(items.map((t) => parseGoogleTaskToItem(t, list.id)));
     },
   );
   return { lists, tasks: taskGroups.flat(), failedListIds };
@@ -4820,7 +4842,7 @@ export async function endActiveMeetConferenceRemote(
 
 // --- GOOGLE CHAT REST API ---
 export const GOOGLE_CHAT_CONSOLE_CONFIG_URL =
-  'https://console.cloud.google.com/apis/api/chat.googleapis.com/hangouts-chat?project=gen-lang-client-0911184903';
+  `https://console.cloud.google.com/apis/api/chat.googleapis.com/hangouts-chat?project=${firebaseConfig.projectId}`;
 
 export class GoogleChatSetupError extends Error {
   readonly status: number;
@@ -4956,6 +4978,7 @@ export interface RemoteChatSpace {
 
 export interface RemoteChatMessage {
   name?: string;
+  attachedGifs?: Array<{ uri?: string }>;
   text?: string;
   formattedText?: string;
   createTime?: string;

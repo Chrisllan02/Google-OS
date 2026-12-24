@@ -404,7 +404,10 @@ function areUnifiedCalendarEventsDuplicate(a: CalendarEvent, b: CalendarEvent): 
   const bEnd = new Date(b.end).getTime();
   if (!aTitle || aTitle !== bTitle || aEnd !== bEnd) return false;
 
-  if (a.isAllDay && b.isAllDay) return true;
+  // Two different all-day events of one account only share the name (e.g. two colleagues' "Férias").
+  if (a.isAllDay && b.isAllDay) {
+    return !(aUid && bUid && getUnifiedEventAccountEmail(a) === getUnifiedEventAccountEmail(b));
+  }
 
   const aMeet = (a.meetLink || '').trim().toLowerCase();
   const bMeet = (b.meetLink || '').trim().toLowerCase();
@@ -577,7 +580,7 @@ export function expandEventsForDay(
   }
 
   if (includeTasks && tasks.length > 0) {
-    for (const t of tasks) {
+    for (const t of tasks.flatMap((task) => [task, ...(task.subtasks || [])])) {
       if (!t.date) continue;
       const tDate = parseTaskDate(t.date);
       if (Number.isNaN(tDate.getTime()) || !isSameDay(tDate, targetDay)) continue;

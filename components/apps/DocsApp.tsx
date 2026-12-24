@@ -80,6 +80,7 @@ import {
   TaskItem,
   type RemoteBase,
 } from '../../utils/GASBridge';
+import { useSameSession } from '../../utils/useSameSession';
 import type { EnrichedDriveItem } from '../../utils/driveLogic';
 import {
   sanitizeHtml,
@@ -360,6 +361,11 @@ export default function DocsApp({
 
   const isDocReady = () => loadedDocIdRef.current === activeDocIdRef.current;
 
+  const sameSession = useSameSession();
+  // Toda gravação da tela passa por aqui: pedido que termina depois da saída não volta para este navegador.
+  const keepDoc: typeof writeStoredDoc = (...args) => {
+    if (sameSession()) writeStoredDoc(...args);
+  };
   const flushPendingPersist = useCallback(() => {
     if (saveTimerRef.current) {
       clearTimeout(saveTimerRef.current);
@@ -368,13 +374,14 @@ export default function DocsApp({
     const pending = pendingPersistRef.current;
     if (!pending) return;
     pendingPersistRef.current = null;
-    writeStoredDoc(pending.docId, pending.bundle);
+    if (!sameSession()) return;
+    keepDoc(pending.docId, pending.bundle);
     const main = findMainDocTab(pending.bundle.tabs) || pending.bundle.tabs[0];
     void bridge
       .saveFileContent(pending.docId, encodeBase64Utf8(main?.html || ''))
       .catch(() => undefined);
     setSaveState('saved');
-  }, []);
+  }, [sameSession]);
 
   useEffect(() => {
     return () => {
@@ -464,7 +471,7 @@ export default function DocsApp({
             updatedAt: matched?.modifiedIso || new Date().toISOString(),
             dirtyLocal: false,
           };
-          writeStoredDoc(docId, bundle);
+          keepDoc(docId, bundle);
         }
       } else if (remoteHtml) {
         bundle = {
@@ -637,7 +644,7 @@ export default function DocsApp({
         const stored = readStoredDoc(docId);
         if (stored) {
           const same = findMainDocTab(stored.tabs)?.html === html;
-          writeStoredDoc(docId, {
+          keepDoc(docId, {
             ...stored,
             dirtyLocal: !same,
             base: bridge.getRemoteBase(docId),
@@ -666,7 +673,7 @@ export default function DocsApp({
     if (!confirmed) return;
     flushPendingPersist();
     const stored = readStoredDoc(docId);
-    if (stored) writeStoredDoc(docId, { ...stored, dirtyLocal: false });
+    if (stored) keepDoc(docId, { ...stored, dirtyLocal: false });
     await loadDocumentById(docId, title);
   };
 
@@ -677,10 +684,11 @@ export default function DocsApp({
     const ok = await createDocFile(
       `Cópia de ${title}`,
       { tabs: tabsRef.current, comments, versions, pageSetup, showLiveWordCount, lineSpacing },
-      true
+      true,
+      activeDocId
     );
     const original = readStoredDoc(docId);
-    if (ok && original) writeStoredDoc(docId, { ...original, dirtyLocal: false });
+    if (ok && original) keepDoc(docId, { ...original, dirtyLocal: false });
   };
 
   // Live Document Stats & Outline (deferred so typing never stalls on large docs)
@@ -753,13 +761,13 @@ export default function DocsApp({
       const stored = readStoredDoc(docId);
       if (stored) {
         const after = bridge.getRemoteBase(docId);
-        writeStoredDoc(docId, {
+        keepDoc(docId, {
           ...stored,
           title: clean,
           base: before && stored.base?.modifiedTime === before ? after : stored.base,
         });
       } else if (activeDocIdRef.current === docId) {
-        writeStoredDoc(docId, {
+        keepDoc(docId, {
           title: clean,
           tabs: tabsRef.current,
           comments,
@@ -921,13 +929,16 @@ export default function DocsApp({
   };
 
   // Create New Document in Drive
-  const createDocFile = async (name: string, bundle: Omit<PersistedDocBundle, 'title'>, hasContent: boolean) => {
+  const createDocFile = async (name: string, bundle: Omit<PersistedDocBundle, 'title'>, hasContent: boolean, sourceId?: string) => {
     try {
       flushPendingPersist();
-      const created = await bridge.createDriveDocument('doc', name);
+      // A copy stays in the account of the original file.
+      const accountId = (await bridge.getAllDriveItems()).find((i) => i.id === sourceId)?.accountId;
+      const created = await bridge.createDriveDocument('doc', name, null, accountId);
       if (!created) return false;
       const remote = bridge.isRemoteDriveFile(created.id);
       if (remote) await bridge.getFileContent(created.id, { trackVersion: true }).catch(() => undefined);
+      if (!sameSession()) return false;
       const stored: PersistedDocBundle = {
         ...bundle,
         title: created.name || name,
@@ -935,7 +946,7 @@ export default function DocsApp({
         dirtyLocal: remote && hasContent,
       };
       markCreatedInApp(created.id);
-      writeStoredDoc(created.id, stored);
+      keepDoc(created.id, stored);
       setDriveDocs((prev) => [created, ...prev.filter((d) => d.id !== created.id)]);
       setShowTemplateModal(false);
       setOpenMenu(null);
@@ -965,7 +976,7 @@ export default function DocsApp({
         const latest = readStoredDoc(created.id);
         if (latest) {
           const clean = !partial && findMainDocTab(latest.tabs)?.html === html;
-          writeStoredDoc(created.id, { ...latest, dirtyLocal: !clean, base });
+          keepDoc(created.id, { ...latest, dirtyLocal: !clean, base });
           if (clean) setNotice({ id: created.id });
         }
       }
@@ -1016,7 +1027,8 @@ export default function DocsApp({
     await createDocFile(
       `Cópia de ${title}`,
       { tabs: tabsRef.current, comments, versions, pageSetup, showLiveWordCount, lineSpacing },
-      true
+      true,
+      activeDocId
     );
   };
 

@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { GoogleIcons } from '../GoogleIcons';
 import { bridge, Permission } from '../../utils/GASBridge';
+import { useSameSession } from '../../utils/useSameSession';
 import type { EnrichedDriveItem } from '../../utils/driveLogic';
 import { formatShortAccountTag, pickAccountColor } from '../../utils/accountsStore';
 import WorkspaceFileGallery, {
@@ -436,6 +437,11 @@ export default function SheetsApp({
     void loadDriveSheets();
   }, [loadDriveSheets]);
 
+  const sameSession = useSameSession();
+  // Toda gravação da tela passa por aqui: pedido que termina depois da saída não volta para este navegador.
+  const keepSheet: typeof writeStoredSheet = (...args) => {
+    if (sameSession()) writeStoredSheet(...args);
+  };
   const flushPendingSave = useCallback(() => {
     if (saveTimerRef.current) {
       clearTimeout(saveTimerRef.current);
@@ -444,7 +450,8 @@ export default function SheetsApp({
     const pending = pendingSaveRef.current;
     if (!pending) return;
     pendingSaveRef.current = null;
-    writeStoredSheet(
+    if (!sameSession()) return;
+    keepSheet(
       pending,
       Boolean(readStoredSheet(pending.id)?.dirtyLocal) || pending.sheets !== baseSheetsRef.current,
     );
@@ -456,7 +463,7 @@ export default function SheetsApp({
         modifiedIso: new Date().toISOString(),
       })
       ?.catch?.(() => undefined);
-  }, []);
+  }, [sameSession]);
 
   const showLoadedDoc = useCallback((next: SpreadsheetDocument, remoteLoaded: boolean) => {
     flushPendingSave();
@@ -561,7 +568,7 @@ export default function SheetsApp({
         const stored = readStoredSheet(doc.id);
         if (stored) {
           const same = JSON.stringify(stored.sheets) === JSON.stringify(syncedSheets);
-          writeStoredSheet(stripStored(stored), !same, base);
+          keepSheet(stripStored(stored), !same, base);
           if (same) baseSheetsRef.current = syncedSheets;
         }
         setNotice((prev) => ({ id: doc.id, truncated: prev.id === doc.id && prev.truncated }));
@@ -1288,7 +1295,7 @@ export default function SheetsApp({
     if (!confirmed) return;
     flushPendingSave();
     const stored = readStoredSheet(docId);
-    if (stored) writeStoredSheet(stripStored(stored), false);
+    if (stored) keepSheet(stripStored(stored), false);
     await openSpreadsheet(docId, doc.title, Boolean(doc.starred));
   };
 
@@ -1312,7 +1319,7 @@ export default function SheetsApp({
       }
       const stored = readStoredSheet(docId);
       if (stored?.dirtyLocal && before && stored.base?.modifiedTime === before) {
-        writeStoredSheet(stripStored(stored), true, bridge.getRemoteBase(docId));
+        keepSheet(stripStored(stored), true, bridge.getRemoteBase(docId));
       }
       if (isOurRemoteVersion(docId, before)) markOurRemoteVersion(docId, bridge.getRemoteBase(docId)?.modifiedTime);
       await loadDriveSheets();
@@ -1336,9 +1343,11 @@ export default function SheetsApp({
     }
   };
 
-  const createSheetFile = async (title: string, cells: Record<string, SheetCell>, tabs?: SheetTab[]) => {
+  const createSheetFile = async (title: string, cells: Record<string, SheetCell>, tabs?: SheetTab[], sourceId?: string) => {
     try {
-      const item = await bridge.createDriveDocument('sheet', title);
+      // A copy stays in the account of the original file.
+      const accountId = (await bridge.getAllDriveItems()).find((i) => i.id === sourceId)?.accountId;
+      const item = await bridge.createDriveDocument('sheet', title, null, accountId);
       if (!item) return false;
       switchReqIdRef.current += 1;
       flushPendingSave();
@@ -1351,7 +1360,7 @@ export default function SheetsApp({
         await bridge.getFileContent(item.id, { trackVersion: true }).catch(() => undefined);
         markOurRemoteVersion(item.id, bridge.getRemoteBase(item.id)?.modifiedTime);
       }
-      writeStoredSheet(next, remote && hasCells);
+      keepSheet(next, remote && hasCells);
       setNotice({ id: item.id });
       showLoadedDoc(next, remote);
       setShowTemplatesModal(false);
@@ -1380,7 +1389,7 @@ export default function SheetsApp({
           const latest = readStoredSheet(item.id);
           if (latest) {
             const same = JSON.stringify(latest.sheets) === JSON.stringify(next.sheets);
-            writeStoredSheet(stripStored(latest), !same, base);
+            keepSheet(stripStored(latest), !same, base);
           }
         }
         notify(
@@ -1400,9 +1409,9 @@ export default function SheetsApp({
   const saveAsNewSpreadsheet = async () => {
     const original = doc;
     flushPendingSave();
-    const ok = await createSheetFile(`Cópia de ${original.title}`, {}, original.sheets);
+    const ok = await createSheetFile(`Cópia de ${original.title}`, {}, original.sheets, original.id);
     const stored = readStoredSheet(original.id);
-    if (ok && stored) writeStoredSheet(stripStored(stored), false);
+    if (ok && stored) keepSheet(stripStored(stored), false);
   };
 
   const handleCreateNewSpreadsheet = async () => {
@@ -1590,7 +1599,8 @@ export default function SheetsApp({
     const fullHtml = `<h1>${escapeHtml(docTitle)}</h1><p>Tabela sincronizada a partir da planilha <strong>${escapeHtml(doc.title)}</strong> (${escapeHtml(selectedRangeString)}):</p>${tableHtml}`;
     setOpenMenu(null);
     try {
-      const newDriveDoc = await bridge.createDriveDocument('doc', docTitle);
+      const accountId = (await bridge.getAllDriveItems()).find((i) => i.id === doc.id)?.accountId;
+      const newDriveDoc = await bridge.createDriveDocument('doc', docTitle, null, accountId);
       if (!newDriveDoc) return;
       const bundleKey = `workspace_docs_bundle_v2_${newDriveDoc.id}`;
       const bundle = {
@@ -1605,6 +1615,7 @@ export default function SheetsApp({
       if (bridge.isRemoteDriveFile(newDriveDoc.id)) {
         await bridge.getFileContent(newDriveDoc.id, { trackVersion: true }).catch(() => undefined);
       }
+      if (!sameSession()) return;
       localStorage.setItem(bundleKey, JSON.stringify({ ...bundle, base: bridge.getRemoteBase(newDriveDoc.id) }));
       await bridge.saveFileContent(newDriveDoc.id, encodeBase64Utf8(fullHtml));
       if (!bridge.isRemoteDriveFile(newDriveDoc.id)) {
@@ -1615,7 +1626,7 @@ export default function SheetsApp({
           ok = await bridge.syncDocToGoogle(newDriveDoc.id, fullHtml, newDriveDoc.name);
           if (ok) {
             const base = bridge.getRemoteBase(newDriveDoc.id);
-            localStorage.setItem(bundleKey, JSON.stringify({ ...bundle, base }));
+            if (sameSession()) localStorage.setItem(bundleKey, JSON.stringify({ ...bundle, base }));
           }
           notify(
             ok

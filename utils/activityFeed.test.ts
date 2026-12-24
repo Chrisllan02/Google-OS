@@ -9,6 +9,7 @@ import {
   filterFeed,
   groupFeed,
   ingestNotifications,
+  resolveNotifications,
   isSilentTime,
   nextSyncDelay,
   pickDueChannel,
@@ -216,4 +217,15 @@ test('a hidden tab syncs only as leader, with notices on, and rarely', () => {
   const recent = 1e9 - HIDDEN_SYNC_INTERVAL + 1;
   assert.equal(pickBackgroundChannel({ ...base, lastRunAt: { mail: recent, chat: recent, calendar: recent } }), null);
   assert.equal(pickBackgroundChannel({ ...base, hidden: false }), 'chat');
+});
+
+test('a notice about something read elsewhere stops counting as new', () => {
+  const before = buildActivityFeed({ emails: [mail({ id: 'm1' }), mail({ id: 'm2' })] }, accounts, now);
+  const after = buildActivityFeed({ emails: [mail({ id: 'm1', read: true }), mail({ id: 'm2' })] }, accounts, now);
+  const entry = (i: (typeof before)[number]) => ({ key: i.notifyKey, kind: i.kind, accountId: i.accountId, refId: i.refId, title: i.title, from: i.from, timeMs: i.timeMs, read: false });
+  const state = { items: before.map(entry), seen: [], primed: [] };
+  const next = resolveNotifications(state, before, after);
+  assert.deepEqual(next.items.map((n) => [n.refId, n.read]).sort(), [['m1', true], ['m2', false]]);
+  // A tab that never saw the item cannot mark it.
+  assert.equal(resolveNotifications(state, [], after), state);
 });

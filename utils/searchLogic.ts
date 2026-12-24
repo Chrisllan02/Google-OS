@@ -1,3 +1,4 @@
+import { flattenTasks } from './tasksLogic';
 import type { CalendarEvent, DriveItem, EmailItem, NoteItem, TaskItem } from './GASBridge';
 import type { EnrichedDriveItem } from './driveLogic';
 
@@ -223,7 +224,7 @@ export function filterWorkspaceSearchResults(
 
   const tasks =
     allow('tasks') && !unreadOnly && !hasAttachmentOnly
-      ? (data.tasks || []).filter((t) => {
+      ? flattenTasks(data.tasks || []).filter((t) => {
           if (!matchText(t.title, t.details, t.linkedSource?.label)) return false;
           if (!matchSender(t.title, t.details)) return false;
           if (starredOnly && !t.starred) return false;

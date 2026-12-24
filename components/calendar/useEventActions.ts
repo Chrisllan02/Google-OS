@@ -327,7 +327,7 @@ export function useEventActions(options: Options) {
     try {
       if (ev.entryType === 'task' && ev.linkedTaskId) {
         if (!(await bridge.deleteTask(ev.linkedTaskId))) return false;
-        const next = ref.current.tasks.filter((t) => t.id !== ev.linkedTaskId);
+        const next = await bridge.getTasks('all');
         ref.current.setTasks(next);
         ref.current.onUpdateTasks?.(next);
         toast('Tarefa removida.');
@@ -479,7 +479,7 @@ export function useEventActions(options: Options) {
     if (!ev.linkedTaskId) return;
     try {
       if (!(await bridge.toggleTask(ev.linkedTaskId))) return;
-      const next = ref.current.tasks.map((t) => (t.id === ev.linkedTaskId ? { ...t, completed: !t.completed } : t));
+      const next = await bridge.getTasks('all');
       ref.current.setTasks(next);
       ref.current.onUpdateTasks?.(next);
       toast('Status da tarefa atualizado.');

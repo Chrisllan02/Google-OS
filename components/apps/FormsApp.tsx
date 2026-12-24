@@ -17,6 +17,7 @@ import {
   Menu,
   Plus,
   RefreshCw,
+  RotateCcw,
   Save,
   Search,
   Send,
@@ -28,6 +29,7 @@ import {
 import { GoogleIcons } from '../GoogleIcons';
 import MinimalSelect from '../MinimalSelect';
 import { bridge, type ConnectedAccountRecord } from '../../utils/GASBridge';
+import { useSameSession } from '../../utils/useSameSession';
 import { formatShortAccountTag, normalizeAccountId, pickAccountColor } from '../../utils/accountsStore';
 import {
   QUESTION_TYPE_LABELS,
@@ -131,6 +133,26 @@ export default function FormsApp({
     };
   }, []);
 
+  const formsRef = useRef(forms);
+  formsRef.current = forms;
+
+  // Closing the app must not drop edits that were never saved, but signing out must not write them back.
+  const sameSession = useSameSession();
+  useEffect(
+    () => () => {
+      if (!sameSession()) return;
+      for (const form of formsRef.current) {
+        if (dirtyFormIdsRef.current[form.id]) void bridge.saveForm(form, { syncRemote: false }).catch(() => undefined);
+      }
+    },
+    [],
+  );
+
+  const applyFreshForms = (fresh: WorkspaceFormItem[]) =>
+    setForms((prev) =>
+      fresh.map((f) => (dirtyFormIdsRef.current[f.id] ? prev.find((p) => p.id === f.id) ?? f : f)),
+    );
+
   const filteredForms = useMemo(() => {
     const queryFiltered = filterForms(forms, searchQuery);
     if (selectedAccountId === 'all') return queryFiltered;
@@ -206,7 +228,7 @@ export default function FormsApp({
     try {
       const res = await bridge.addGoogleAccount();
       const fresh = await bridge.getForms(true);
-      setForms(fresh);
+      applyFreshForms(fresh);
       toast(res.account?.email ? `Conta ${res.account.email} conectada.` : 'Conta Google conectada.');
     } catch (err) {
       const msg = err instanceof Error ? err.message : '';
@@ -222,7 +244,7 @@ export default function FormsApp({
     setIsSyncing(true);
     try {
       const fresh = await bridge.getForms(true);
-      setForms(fresh);
+      applyFreshForms(fresh);
       if (fresh.length > 0 && !fresh.some((f) => f.id === selectedFormId)) {
         setSelectedFormId(fresh[0].id);
       }
@@ -274,7 +296,9 @@ export default function FormsApp({
       toast(
         res.syncedRemote
           ? 'Alterações enviadas para o Google Forms.'
-          : 'Formulário salvo com sucesso.',
+          : res.saved.localPending
+            ? 'Salvo neste aparelho. Falta enviar ao Google Forms.'
+            : 'Formulário salvo com sucesso.',
       );
     } catch (err) {
       toast(err instanceof Error ? err.message : 'Erro ao salvar o formulário.');
@@ -283,8 +307,26 @@ export default function FormsApp({
     }
   };
 
+  const handleDiscardEdits = async (formId: string) => {
+    setIsSaving(true);
+    try {
+      const restored = await bridge.discardFormEdits(formId);
+      if (!restored) return;
+      setDirtyFormIds((prev) => ({ ...prev, [formId]: false }));
+      setForms((prev) => prev.map((f) => (f.id === formId ? restored : f)));
+      toast('Edições descartadas. O formulário está como no Google Forms.');
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Não foi possível descartar as edições.');
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
   const handleDeleteForm = async (formId: string) => {
-    const res = await bridge.deleteForm(formId);
+    const res = await bridge.deleteForm(formId).catch((err) => {
+      toast(err instanceof Error ? err.message : 'Não foi possível excluir o formulário.');
+      return { deleted: false, cancelled: true };
+    });
     if (res.cancelled || !res.deleted) return;
     setForms((prev) => {
       const next = prev.filter((f) => f.id !== formId);
@@ -355,6 +397,11 @@ export default function FormsApp({
       return;
     }
     setPreviewMissingIds([]);
+    // A preview answer is not a Google response and must not be mixed with the real ones.
+    if (activeForm.source === 'google') {
+      toast('Pré-visualização: a resposta não é enviada ao Google Forms.');
+      return;
+    }
     const res = await bridge.submitFormResponse(activeForm.id, previewAnswers, previewEmail);
     if (!res) return;
     setForms((prev) => prev.map((f) => (f.id === res.form.id ? res.form : f)));
@@ -853,6 +900,24 @@ export default function FormsApp({
             </button>
           )}
 
+          {activeForm?.localPending && hasWorkspaceToken && activeTab === 'questions' && (
+            <button
+              type="button"
+              onClick={() => void handleDiscardEdits(activeForm.id)}
+              disabled={isSaving}
+              aria-label="Descartar edições não enviadas"
+              title="Descartar edições não enviadas"
+              className={`inline-flex items-center gap-1.5 px-3 py-2 min-h-[38px] rounded-xl border text-xs font-medium cursor-pointer disabled:opacity-50 ${
+                isDarkMode
+                  ? 'border-white/15 bg-white/[0.05] hover:bg-white/[0.1] text-white'
+                  : 'border-black/10 bg-white hover:bg-black/[0.04] text-[#1f1f1f]'
+              }`}
+            >
+              <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+              <span className="hidden lg:inline">Descartar</span>
+            </button>
+          )}
+
           {activeForm && activeTab === 'questions' && (
             <button
               type="button"
@@ -862,7 +927,15 @@ export default function FormsApp({
               className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[38px] rounded-xl text-xs sm:text-sm font-medium bg-[#7248b9] hover:bg-[#5e37a3] text-white transition-colors cursor-pointer disabled:opacity-50"
             >
               <Save className="w-4 h-4" aria-hidden="true" />
-              <span>{isDirty ? 'Salvar' : 'Salvo'}</span>
+              <span>
+                {isDirty
+                  ? 'Salvar'
+                  : !activeForm.localPending
+                    ? 'Salvo'
+                    : hasWorkspaceToken
+                      ? 'Enviar ao Google'
+                      : 'Não enviado'}
+              </span>
             </button>
           )}
 

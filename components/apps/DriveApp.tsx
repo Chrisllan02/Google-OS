@@ -861,11 +861,13 @@ export default function DriveApp({
   });
 
   const handleCopyShareLink = async (item: EnrichedDriveItem) => {
-    const link = await bridge.getDriveShareLink(item.id);
+    let link = '';
     try {
+      link = await bridge.getDriveShareLink(item.id);
       await navigator.clipboard.writeText(link);
     } catch {
-      /* fallback */
+      toast(link ? `Não foi possível copiar. O link é ${link}` : 'Não foi possível gerar o link.');
+      return;
     }
     toast(`Link copiado: ${link}`);
   };
