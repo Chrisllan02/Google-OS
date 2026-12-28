@@ -57,6 +57,7 @@ import MinimalSelect from '../MinimalSelect';
 import { pluralizePt } from '../../utils/ptFormat';
 import { decodeBase64Utf8, encodeBase64Utf8 } from '../../utils/sanitize';
 import { bridge, Permission, type RemoteBase } from '../../utils/GASBridge';
+import { useSameSession } from '../../utils/useSameSession';
 import { formatShortAccountTag, pickAccountColor } from '../../utils/accountsStore';
 import WorkspaceFileGallery, {
   SyncNotice,
@@ -466,6 +467,11 @@ export default function SlidesApp({
     };
   }, [activeDeckId]);
 
+  const sameSession = useSameSession();
+  // Toda gravação da tela passa por aqui: pedido que termina depois da saída não volta para este navegador.
+  const keepDeck: typeof writeStoredDeck = (...args) => {
+    if (sameSession()) writeStoredDeck(...args);
+  };
   const flushPendingSave = useCallback(() => {
     if (saveTimeoutRef.current) {
       clearTimeout(saveTimeoutRef.current);
@@ -474,12 +480,13 @@ export default function SlidesApp({
     const pending = pendingSaveRef.current;
     if (!pending) return;
     pendingSaveRef.current = null;
-    writeStoredDeck(pending.deckId, pending.bundle, true);
+    if (!sameSession()) return;
+    keepDeck(pending.deckId, pending.bundle, true);
     void bridge
       .saveFileContent(pending.deckId, encodeBase64Utf8(JSON.stringify(pending.bundle)))
       .catch(() => undefined);
     setSaveState('saved');
-  }, []);
+  }, [sameSession]);
 
   useEffect(() => flushPendingSave, [flushPendingSave]);
 
@@ -575,7 +582,7 @@ export default function SlidesApp({
     if (!confirmed) return;
     flushPendingSave();
     const stored = readStoredDeck(deckId);
-    if (stored) writeStoredDeck(deckId, stored.bundle, false);
+    if (stored) keepDeck(deckId, stored.bundle, false);
     reloadDeck();
   };
 
@@ -597,7 +604,8 @@ export default function SlidesApp({
     if (!created) return;
     markCreatedInApp(created.id);
     await bridge.getFileContent(created.id, { trackVersion: true }).catch(() => undefined);
-    writeStoredDeck(created.id, deck, true);
+    if (!sameSession()) return;
+    keepDeck(created.id, deck, true);
     let ok = false;
     let failure = '';
     try {
@@ -612,7 +620,7 @@ export default function SlidesApp({
     const changed = JSON.stringify(latest.slides) !== synced;
     const base = bridge.getRemoteBase(created.id);
     if (ok) markOurRemoteVersion(created.id, base?.modifiedTime);
-    writeStoredDeck(created.id, latest, !ok || changed, base);
+    keepDeck(created.id, latest, !ok || changed, base);
     if (ok) localStorage.removeItem(deckStorageKey(deckId));
     setDriveDecks((prev) => [created, ...prev]);
     if (stillOpen) {
@@ -658,7 +666,7 @@ export default function SlidesApp({
           markOurRemoteVersion(deckId, base?.modifiedTime);
           const stored = readStoredDeck(deckId);
           if (stored) {
-            writeStoredDeck(deckId, stored.bundle, JSON.stringify(stored.bundle.slides) !== synced, base);
+            keepDeck(deckId, stored.bundle, JSON.stringify(stored.bundle.slides) !== synced, base);
           }
           setNotice({ id: deckId });
           showToast?.('Apresentação salva diretamente no Google Slides');
@@ -915,7 +923,7 @@ export default function SlidesApp({
       }
       const stored = readStoredDeck(deckId);
       if (stored?.dirtyLocal && before && stored.base?.modifiedTime === before) {
-        writeStoredDeck(deckId, stored.bundle, true, bridge.getRemoteBase(deckId));
+        keepDeck(deckId, stored.bundle, true, bridge.getRemoteBase(deckId));
       }
       if (isOurRemoteVersion(deckId, before)) markOurRemoteVersion(deckId, bridge.getRemoteBase(deckId)?.modifiedTime);
       setDriveDecks((prev) => prev.map((d) => (d.id === deckId ? { ...d, name: clean } : d)));
@@ -981,15 +989,18 @@ export default function SlidesApp({
     toast(target.skipped ? `Slide ${idx + 1} incluído na apresentação` : `Slide ${idx + 1} marcado para pular`);
   };
 
-  const createDeckFile = async (name: string, deck: SlideDeckBundle) => {
+  const createDeckFile = async (name: string, deck: SlideDeckBundle, sourceId?: string) => {
     try {
       flushPendingSave();
-      const item = await bridge.createDriveDocument('slide', name);
+      // A copy stays in the account of the original file.
+      const accountId = (await bridge.getAllDriveItems()).find((i) => i.id === sourceId)?.accountId;
+      const item = await bridge.createDriveDocument('slide', name, null, accountId);
       if (!item) return;
       const remote = bridge.isRemoteDriveFile(item.id);
       markCreatedInApp(item.id);
       if (remote) await bridge.getFileContent(item.id, { trackVersion: true }).catch(() => undefined);
-      writeStoredDeck(item.id, deck, remote);
+      if (!sameSession()) return;
+      keepDeck(item.id, deck, remote);
       await bridge.saveFileContent(item.id, encodeBase64Utf8(JSON.stringify(deck)));
       setDriveDecks((prev) => [item, ...prev]);
       showDeck(item.id, deck, true);
@@ -1011,7 +1022,7 @@ export default function SlidesApp({
         const base = bridge.getRemoteBase(item.id);
         markOurRemoteVersion(item.id, base?.modifiedTime);
         const latest = readStoredDeck(item.id)?.bundle ?? deck;
-        writeStoredDeck(item.id, latest, JSON.stringify(latest.slides) !== JSON.stringify(deck.slides), base);
+        keepDeck(item.id, latest, JSON.stringify(latest.slides) !== JSON.stringify(deck.slides), base);
       }
       toast(
         ok
@@ -1024,7 +1035,7 @@ export default function SlidesApp({
   };
 
   const handleMakeDeckCopy = async () => {
-    await createDeckFile(`Cópia de ${title}`, JSON.parse(JSON.stringify(bundle)) as SlideDeckBundle);
+    await createDeckFile(`Cópia de ${title}`, JSON.parse(JSON.stringify(bundle)) as SlideDeckBundle, activeDeckId);
   };
 
   const handleApplyLayout = (layout: SlideLayoutId) => {

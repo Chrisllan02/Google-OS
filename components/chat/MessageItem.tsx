@@ -154,7 +154,7 @@ function MessageItem({
             ) : (
               <ChatFormattedMessageBody
                 text={msg.text}
-                attachments={msg.attachments}
+                attachments={msg.gifUrls?.map((uri) => ({ name: 'GIF', contentType: 'image/gif', thumbnailUri: uri }))}
                 messageId={msg.id}
                 isFromMe={mine}
                 isDarkMode={isDarkMode}

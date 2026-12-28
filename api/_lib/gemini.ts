@@ -307,6 +307,14 @@ export async function handleGeminiRequest(
   const parsed = parseInput(input.body);
   if (!parsed) return { status: 400, body: { error: 'Requisição inválida.' } };
   if (!apiKey) return { status: 503, body: { error: 'IA não configurada.' } };
+  const allowedEmails = (process.env.GEMINI_ALLOWED_EMAILS || '')
+    .toLowerCase()
+    .split(',')
+    .map((email) => email.trim())
+    .filter(Boolean);
+  if (allowedEmails.length > 0 && !allowedEmails.includes((verifiedUser.email || '').toLowerCase())) {
+    return { status: 403, body: { error: 'Esta conta não tem acesso ao assistente em nuvem.' } };
+  }
   if (userRateLimiter.isLimited(`uid:${verifiedUser.uid}`)) {
     return { status: 429, body: { error: 'Muitas requisições. Tente em instantes.' } };
   }

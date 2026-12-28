@@ -3,6 +3,7 @@ import {
   alertText,
   ingestNotifications,
   pruneNotifications,
+  resolveNotifications,
   shouldAlert,
   type FeedItem,
   type NotificationEntry,
@@ -54,6 +55,8 @@ export function useNotifications(
   const openRef = useRef(onOpen);
   openRef.current = onOpen;
   const accountKey = accountIds.join('|');
+  // Only what this tab saw leave counts: another tab may hold older data.
+  const previousFeedRef = useRef<FeedItem[]>([]);
 
   useEffect(() => {
     const timer = window.setInterval(() => setMinute((m) => m + 1), 60_000);
@@ -68,14 +71,18 @@ export function useNotifications(
   }, []);
 
   useEffect(() => {
+    const before = previousFeedRef.current;
+    previousFeedRef.current = feed;
     if (!accountKey) {
+      previousFeedRef.current = [];
       setState(readNotifications());
       return;
     }
     withLock(() => {
       const current = readNotifications();
       const ids = accountKey.split('|');
-      const res = ingestNotifications(pruneNotifications(current, ids), feed, ids, ready, Date.now());
+      const known = resolveNotifications(pruneNotifications(current, ids), before, feed);
+      const res = ingestNotifications(known, feed, ids, ready, Date.now());
       if (res.state !== current) {
         writeNotifications(res.state);
         setState(res.state);

@@ -1180,8 +1180,28 @@ export async function fetchGoogleProfilePhoto(accessToken?: string | null): Prom
 }
 
 const ensuredProfiles = new Set<string>();
+const profilesInFlight = new Map<string, Promise<boolean>>();
 
-async function ensureUserProfileDocument(user: User | null, overridePhotoUrl?: string): Promise<boolean> {
+/** No primeiro acesso várias gravações pedem o perfil juntas: só uma pode criar o documento. */
+function ensureUserProfileDocument(user: User | null, overridePhotoUrl?: string): Promise<boolean> {
+  const uid = user?.uid || '';
+  const running = profilesInFlight.get(uid);
+  if (running && !overridePhotoUrl) return running;
+  // A foto escolhida no login não pode se perder: grava depois da que já corre.
+  const write = running
+    ? running.then(() => {
+        ensuredProfiles.delete(uid);
+        return writeUserProfileDocument(user, overridePhotoUrl);
+      })
+    : writeUserProfileDocument(user, overridePhotoUrl);
+  const run: Promise<boolean> = write.finally(() => {
+    if (profilesInFlight.get(uid) === run) profilesInFlight.delete(uid);
+  });
+  profilesInFlight.set(uid, run);
+  return run;
+}
+
+async function writeUserProfileDocument(user: User | null, overridePhotoUrl?: string): Promise<boolean> {
   if (!user || !user.emailVerified || !isOnline()) return false;
   const uid = sanitizeFirestoreId(user.uid);
   if (uid !== user.uid) return false;

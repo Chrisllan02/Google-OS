@@ -45,6 +45,33 @@ export interface WorkspaceFormItem {
   /** Item ids this copy was loaded with; only these can be deleted remotely. */
   remoteItemIds?: string[];
   incomplete?: boolean;
+  /** Edits saved on this device that were not sent to Google Forms yet. */
+  localPending?: boolean;
+}
+
+/** A sync must not replace unsent edits (or a complete copy) with what Google returned. */
+export function pickSyncedForm(fresh: WorkspaceFormItem, previous?: WorkspaceFormItem): WorkspaceFormItem {
+  if (!previous) return fresh;
+  if (previous.localPending) return { ...previous, responses: fresh.incomplete ? previous.responses : fresh.responses };
+  return fresh.incomplete && !previous.incomplete ? previous : fresh;
+}
+
+/** Versão do Google no lugar das edições locais. Respostas que não vieram continuam as que já estavam aqui. */
+export function restoreSyncedForm(local: WorkspaceFormItem, remote: WorkspaceFormItem): WorkspaceFormItem {
+  return {
+    ...local,
+    ...remote,
+    accountId: local.accountId,
+    accountEmail: local.accountEmail,
+    responses: remote.responses.length > 0 ? remote.responses : local.responses,
+    localPending: false,
+    incomplete: false,
+  };
+}
+
+export function hasFormContentChanged(a: WorkspaceFormItem, b: WorkspaceFormItem): boolean {
+  const content = (f: WorkspaceFormItem) => JSON.stringify([f.title, f.description, f.questions]);
+  return content(a) !== content(b);
 }
 
 export interface FormQuestionAnalytics {

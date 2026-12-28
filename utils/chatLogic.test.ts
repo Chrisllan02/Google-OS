@@ -235,3 +235,25 @@ test('computeChatSpaceUnreadCount synchronizes spaceReadState and preserves fall
   });
   assert.equal(case5.unreadCount, 2);
 });
+
+test('GIF escolhido no Google Chat chega à mensagem e a própria foto é achada pelo id', () => {
+  const msg = normalizeGoogleChatMessage(
+    {
+      name: 'spaces/A/messages/1',
+      createTime: '2026-12-24T10:00:00Z',
+      sender: { name: 'users/123' },
+      attachedGifs: [{ uri: 'https://media.tenor.com/x/gato.gif' }],
+    },
+    'eu@empresa.com::spaces/A',
+    'spaces/A',
+    {
+      accountId: 'eu@empresa.com',
+      accountEmail: 'eu@empresa.com',
+      accountColor: '#000000',
+      currentUserId: '123',
+      avatarLookup: (key) => (key === 'users/123' ? 'https://lh3.googleusercontent.com/eu' : undefined),
+    },
+  );
+  assert.deepEqual(msg.gifUrls, ['https://media.tenor.com/x/gato.gif']);
+  assert.equal(msg.senderAvatar, 'https://lh3.googleusercontent.com/eu');
+});

@@ -115,7 +115,8 @@ function ConversationPane({
       return membersRef.current.list;
     }
     const list = await bridge.getChatSpaceMembers(space.id);
-    membersRef.current = { spaceId: space.id, list };
+    // Lista vazia pode ser falha: não guarda, para tentar de novo na próxima vez.
+    membersRef.current = list.length ? { spaceId: space.id, list } : null;
     setMembers(list);
     return list;
   }, [space.id]);
@@ -266,7 +267,7 @@ function ConversationPane({
           <IconButton label={muted ? 'Ativar notificações' : 'Silenciar conversa'} active={muted} onClick={() => handlers.toggleMute(space.id)}>
             <BellOff className="w-3.5 h-3.5" />
           </IconButton>
-          <IconButton data-testid="chat-toggle-unread-btn" label={space.unreadCount > 0 ? 'Marcar como lida' : 'Marcar como não lida'} onClick={() => handlers.toggleUnread(space.id)}>
+          <IconButton data-testid="chat-toggle-unread-btn" label={unread > 0 ? 'Marcar como lida' : 'Marcar como não lida'} onClick={() => handlers.toggleUnread(space.id)}>
             <MailOpen className="w-3.5 h-3.5" />
           </IconButton>
           <IconButton data-testid="chat-start-meet-btn" label="Criar chamada do Google Meet" onClick={() => void startMeet()}>

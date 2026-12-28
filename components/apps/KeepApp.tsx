@@ -23,7 +23,7 @@ import { GoogleIcons } from '../GoogleIcons';
 import { isSafeImageUrl } from '../../utils/sanitize';
 import { getCalendarEventKey } from '../../utils/calendarLogic';
 import { makeInitialsAvatar, resolvePreferredAvatar } from '../../utils/avatars';
-import { toTaskDay } from '../../utils/tasksLogic';
+import { findTaskById, flattenTasks, patchTaskById, toTaskDay } from '../../utils/tasksLogic';
 
 interface KeepAppProps {
   onClose: () => void;
@@ -158,11 +158,13 @@ export default function KeepApp({
     }
   }, [data?.notes]);
 
+  const saveNoteModalRef = useRef<() => Promise<void>>(async () => undefined);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       if (drawingTargetNoteId !== null) setDrawingTargetNoteId(null);
-      else if (isModalOpen) setIsModalOpen(false);
+      else if (isModalOpen) void saveNoteModalRef.current();
       else if (activeChatNoteId !== null) setActiveChatNoteId(null);
       else {
         setOpenMenuNoteId(null);
@@ -296,7 +298,7 @@ export default function KeepApp({
   const handleEmptyTrash = async () => {
     const remaining = notes.filter((n) => !n.trashed);
     await syncNotes(remaining);
-    toast('Lixeira do Google Keep esvaziada!');
+    toast('Lixeira de notas esvaziada.');
   };
 
   const handleDuplicateNote = async (note: NoteItem, e?: React.MouseEvent) => {
@@ -402,7 +404,7 @@ export default function KeepApp({
     setQuickChecklistDraft('');
     setQuickImages([]);
     setIsQuickCaptureExpanded(false);
-    toast('Nota adicionada ao Google Keep!');
+    toast('Nota salva neste aparelho.');
   };
 
   // --- CREATE / DELETE LABELS ---
@@ -635,11 +637,9 @@ export default function KeepApp({
     const updatedNotes = notes.map((n) => (n.id === note.id ? { ...n, status: nextStatus } : n));
     try {
       if (note.linkedTaskId && data?.tasks && onUpdateTasks) {
-        const linked = data.tasks.find((t: TaskItem) => t.id === note.linkedTaskId);
+        const linked = findTaskById(data.tasks, note.linkedTaskId);
         if (linked?.completed !== completed && !(await bridge.toggleTask(note.linkedTaskId))) return;
-        onUpdateTasks(
-          data.tasks.map((t: TaskItem) => (t.id === note.linkedTaskId ? { ...t, completed } : t)),
-        );
+        onUpdateTasks(patchTaskById(data.tasks, note.linkedTaskId, { completed }));
         await syncNotes(updatedNotes);
         toast(completed ? 'Nota e atividade no Tasks concluídas!' : 'Nota e atividade reabertas no Tasks.');
       } else {
@@ -816,6 +816,17 @@ export default function KeepApp({
       return;
     }
 
+    const unchanged =
+      editingNote &&
+      (editingNote.title || '') === formTitle.trim() &&
+      (editingNote.content || '') === formContent.trim() &&
+      (editingNote.color || 'default') === formColor &&
+      JSON.stringify(editingNote.checklist || []) === JSON.stringify(finalChecklist);
+    if (unchanged) {
+      setIsModalOpen(false);
+      return;
+    }
+
     if (editingNote) {
       const updated = notes.map((n) =>
         n.id === editingNote.id
@@ -858,14 +869,14 @@ export default function KeepApp({
     setFormChecklistDraft('');
   };
 
+  saveNoteModalRef.current = handleSaveNoteModal;
+
   const handleToggleSidebarTask = async (task: TaskItem) => {
     const nextCompleted = !task.completed;
     try {
       if (!(await bridge.toggleTask(task.id))) return;
       if (onUpdateTasks && data?.tasks) {
-        onUpdateTasks(
-          data.tasks.map((t: TaskItem) => (t.id === task.id ? { ...t, completed: nextCompleted } : t)),
-        );
+        onUpdateTasks(patchTaskById(data.tasks, task.id, { completed: nextCompleted }));
       }
       await syncNotes(
         notes.map((n) =>
@@ -883,7 +894,7 @@ export default function KeepApp({
   const leftColumnNotes = filteredNotes.filter((_, idx) => idx % 2 === 0);
   const rightColumnNotes = filteredNotes.filter((_, idx) => idx % 2 === 1);
 
-  const allTasks: TaskItem[] = data?.tasks || [];
+  const allTasks: TaskItem[] = flattenTasks(data?.tasks || []);
   const allEvents: CalendarEvent[] = data?.events || [];
   const activeNotesList = notes.filter((n) => !n.trashed);
   const totalCount = activeNotesList.length + allTasks.length + allEvents.length;
@@ -2112,7 +2123,7 @@ export default function KeepApp({
       {isModalOpen && (
         <div
           className="absolute inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4"
-          onClick={() => setIsModalOpen(false)}
+          onClick={() => void handleSaveNoteModal()}
         >
           <div
             onClick={(e) => e.stopPropagation()}
@@ -2127,7 +2138,7 @@ export default function KeepApp({
               <button
                 type="button"
                 aria-label="Fechar"
-                onClick={() => setIsModalOpen(false)}
+                onClick={() => void handleSaveNoteModal()}
                 className="p-1.5 rounded-full hover:bg-black/5 dark:hover:bg-white/10"
               >
                 <X size={18} />

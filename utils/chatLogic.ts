@@ -74,6 +74,8 @@ export interface ChatMessage {
   myReactions?: string[];
   edited?: boolean;
   attachments?: ChatAttachmentItem[];
+  /** GIFs escolhidos no botão de GIF do próprio Google Chat. */
+  gifUrls?: string[];
   createTimeIso: string;
   timestampMs: number;
   isDemo?: boolean;
@@ -121,6 +123,7 @@ export interface RawGoogleChatMessage {
   thread?: {
     name?: string;
   };
+  attachedGifs?: Array<{ uri?: string }>;
   emojiReactionSummaries?: Array<{
     emoji?: { unicode?: string };
     reactionCount?: number;
@@ -256,7 +259,10 @@ export function normalizeGoogleChatMessage(
       ? senderUserId === `users/${account.currentUserId}`
       : Boolean(lowerMe && lowerSender === lowerMe);
   const senderAvatar = isFromMe
-    ? account.currentUserAvatar || account.avatarLookup?.(senderName) || account.avatarLookup?.(account.accountEmail)
+    ? account.currentUserAvatar ||
+      account.avatarLookup?.(senderUserId) ||
+      account.avatarLookup?.(senderName) ||
+      account.avatarLookup?.(account.accountEmail)
     : account.avatarLookup?.(senderName) || account.avatarLookup?.(senderUserId);
   const threadName = raw.thread?.name?.trim() || undefined;
   const reactions: ChatReactionSummary[] | undefined =
@@ -282,6 +288,8 @@ export function normalizeGoogleChatMessage(
           }))
       : undefined;
 
+  const gifUrls = (raw.attachedGifs || []).map((g) => g.uri?.trim() || '').filter(Boolean);
+
   return {
     id: raw.name?.trim() || `msg_${timestampMs}_${Math.random().toString(36).slice(2, 7)}`,
     spaceId,
@@ -298,6 +306,7 @@ export function normalizeGoogleChatMessage(
     ...(threadName ? { threadName } : {}),
     ...(reactions && reactions.length > 0 ? { reactions } : {}),
     ...(attachments && attachments.length > 0 ? { attachments } : {}),
+    ...(gifUrls.length > 0 ? { gifUrls } : {}),
     ...(raw.lastUpdateTime && raw.lastUpdateTime !== createTimeIso ? { edited: true } : {}),
     createTimeIso,
     timestampMs,
