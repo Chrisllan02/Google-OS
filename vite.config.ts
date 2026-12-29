@@ -194,7 +194,11 @@ function googleOAuthDevApi(envVars: Record<string, string>): Plugin {
         try {
           const ip = extractTrustedClientIp(req.headers, req.socket.remoteAddress);
           let body: unknown;
-          if (subPath === '/start' || subPath === '/token' || subPath === '/disconnect') {
+          const methodUpper = (req.method ?? '').toUpperCase();
+          if (
+            methodUpper !== 'GET' &&
+            (subPath === '/start' || subPath === '/token' || subPath === '/disconnect')
+          ) {
             const parsed = await readJsonBody(req, 16 * 1024);
             if ('error' in parsed) {
               setApiSecurityHeaders(res);

@@ -1,6 +1,8 @@
 import React, { useState } from 'react';
-import { RefreshCw } from 'lucide-react';
+import { RefreshCw, ShieldCheck } from 'lucide-react';
 import { bridge } from '../../utils/GASBridge';
+import { getAccountSessionPersistence } from '../../utils/firebase';
+import { isServerOAuthAvailable } from '../../utils/serverOAuth';
 import { normalizeAccountId, type ConnectedAccountRecord } from '../../utils/accountsStore';
 import type { SyncChannel } from '../../utils/activityFeed';
 import { useSyncStatus } from './hubStore';
@@ -34,6 +36,7 @@ export default function AccountHealth({ accounts, onReconnect }: Props) {
   const chat = bridge.getChatSyncMeta().accountDiagnostics;
   const broken = accounts.filter(accountNeedsReconnect);
   const next = queue.find((email) => broken.some((a) => a.email === email));
+  const serverVaultActive = isServerOAuthAvailable();
 
   // Called straight from the click so the browser does not block the Google popup.
   const reconnect = async (email: string) => {
@@ -85,6 +88,8 @@ export default function AccountHealth({ accounts, onReconnect }: Props) {
           const id = normalizeAccountId(a.id || a.email);
           const needs = accountNeedsReconnect(a);
           const chatIssue = chat.find((d) => d.accountId === id && d.status !== 'connected');
+          const persistence = getAccountSessionPersistence(id);
+          const canUpgradeToPersistent = !needs && persistence === 'temporary' && serverVaultActive;
           return (
             <article
               key={id}
@@ -95,14 +100,29 @@ export default function AccountHealth({ accounts, onReconnect }: Props) {
                 <p className="text-sm font-semibold break-all">{a.email}</p>
                 <p className={`text-xs ${needs ? 'text-amber-700 dark:text-amber-300 font-medium' : 'text-[#5f6368] dark:text-[#9aa0a6]'}`}>
                   {needs ? 'Precisa reconectar' : a.status === 'paused' ? 'Pausada pelo limite do Google' : 'Conectada'} · E-mail sincronizado {relative(a.lastSyncAt)}
+                  {!needs && persistence === 'persistent' && ' · Renovação automática ativa'}
+                  {!needs && persistence === 'temporary' && ' · Sessão temporária (~1h)'}
                 </p>
                 {!needs && chatIssue?.message && (
                   <p className="text-xs mt-1 text-amber-700 dark:text-amber-300">{chatIssue.message}</p>
                 )}
               </div>
-              <button type="button" className={needs ? primary : 'inline-flex items-center gap-1.5 px-3 min-h-[38px] rounded-xl border border-black/10 dark:border-white/15 text-xs cursor-pointer disabled:opacity-50'} disabled={Boolean(busy)} onClick={() => void reconnect(a.email)}>
-                <RefreshCw className={`w-3.5 h-3.5 ${busy === a.email ? 'animate-spin' : ''}`} aria-hidden="true" />
-                Reconectar
+              <button
+                type="button"
+                className={
+                  needs || canUpgradeToPersistent
+                    ? primary
+                    : 'inline-flex items-center gap-1.5 px-3 min-h-[38px] rounded-xl border border-black/10 dark:border-white/15 text-xs cursor-pointer disabled:opacity-50'
+                }
+                disabled={Boolean(busy)}
+                onClick={() => void reconnect(a.email)}
+              >
+                {canUpgradeToPersistent ? (
+                  <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
+                ) : (
+                  <RefreshCw className={`w-3.5 h-3.5 ${busy === a.email ? 'animate-spin' : ''}`} aria-hidden="true" />
+                )}
+                {canUpgradeToPersistent ? 'Ativar renovação' : 'Reconectar'}
               </button>
             </article>
           );

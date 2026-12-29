@@ -15,11 +15,11 @@ function canAttemptNeonCall(): boolean {
   return Boolean(auth.currentUser);
 }
 
-async function buildAuthHeaders(): Promise<Record<string, string> | null> {
+async function buildAuthHeaders(forceRefresh = false): Promise<Record<string, string> | null> {
   const user = auth.currentUser;
   if (!user) return null;
   try {
-    const idToken = await user.getIdToken();
+    const idToken = await user.getIdToken(forceRefresh);
     if (!idToken) return null;
     return {
       Authorization: `Bearer ${idToken}`,
@@ -32,20 +32,35 @@ async function buildAuthHeaders(): Promise<Record<string, string> | null> {
 }
 
 async function fetchNeonWithTimeout(input: string, init: RequestInit): Promise<Response | null> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-  try {
-    const res = await fetch(input, { ...init, signal: controller.signal });
-    if (res.status === 503) {
-      unconfiguredUntilMs = Date.now() + UNCONFIGURED_COOLDOWN_MS;
+  const attempt = async (headersOverride?: Record<string, string>): Promise<Response | null> => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    try {
+      const res = await fetch(input, {
+        ...init,
+        headers: headersOverride ?? init.headers,
+        signal: controller.signal,
+      });
+      if (res.status === 503) {
+        unconfiguredUntilMs = Date.now() + UNCONFIGURED_COOLDOWN_MS;
+        return null;
+      }
+      return res;
+    } catch {
       return null;
+    } finally {
+      clearTimeout(timer);
     }
-    return res;
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
+  };
+
+  const first = await attempt();
+  if (first && first.status === 401 && auth.currentUser) {
+    const freshHeaders = await buildAuthHeaders(true);
+    if (freshHeaders) {
+      return attempt(freshHeaders);
+    }
   }
+  return first;
 }
 
 export interface NeonMailPushPayload {

@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -13,12 +13,14 @@ import {
   Upload,
 } from 'lucide-react';
 import { GoogleIcons } from './GoogleIcons';
+import firebaseConfig from '../firebase-applet-config.json';
 import {
   clearByokGoogleOAuthConfig,
   loadByokGoogleOAuthConfig,
   parseGoogleOAuthCredentialsJson,
   saveByokGoogleOAuthConfig,
 } from '../utils/byokConfig';
+import { preloadGoogleIdentityScript } from '../utils/googleGisOAuth';
 
 interface LoginScreenProps {
   darkMode: boolean;
@@ -30,8 +32,10 @@ interface LoginScreenProps {
   onContinueWithoutAccount: () => void;
 }
 
-const FIREBASE_AUTH_DOMAINS_URL =
-  'https://console.firebase.google.com/project/gen-lang-client-0911184903/authentication/settings';
+const FIREBASE_PROJECT_ID = firebaseConfig.projectId || '';
+const FIREBASE_AUTH_DOMAINS_URL = FIREBASE_PROJECT_ID
+  ? `https://console.firebase.google.com/project/${encodeURIComponent(FIREBASE_PROJECT_ID)}/authentication/settings`
+  : 'https://console.firebase.google.com/';
 
 function GoogleColorMark() {
   return (
@@ -73,12 +77,36 @@ export default function LoginScreen({
   const [copiedDomain, setCopiedDomain] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  useEffect(() => {
+    const syncByokFromStorage = () => {
+      const cfg = loadByokGoogleOAuthConfig();
+      const active = Boolean(cfg.enabled && cfg.clientId);
+      setByokActive(active);
+      setClientIdInput(cfg.clientId || '');
+      if (active) setByokOpen(true);
+    };
+    window.addEventListener('focus', syncByokFromStorage);
+    window.addEventListener('storage', syncByokFromStorage);
+    return () => {
+      window.removeEventListener('focus', syncByokFromStorage);
+      window.removeEventListener('storage', syncByokFromStorage);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (byokOpen || byokActive) {
+      preloadGoogleIdentityScript();
+    }
+  }, [byokOpen, byokActive]);
+
   const currentOrigin = typeof window !== 'undefined' ? window.location.origin : '';
   const currentHost = typeof window !== 'undefined' ? window.location.hostname : '';
+  const normalizedAuthError = authError.toLowerCase();
   const isUnauthorizedDomainError =
-    authError.toLowerCase().includes('não está autorizado') ||
-    authError.toLowerCase().includes('unauthorized') ||
-    authError.toLowerCase().includes('invalid');
+    normalizedAuthError.includes('não está autorizado') ||
+    normalizedAuthError.includes('unauthorized-domain') ||
+    normalizedAuthError.includes('domain is unauthorized') ||
+    normalizedAuthError.includes('requested action is invalid');
 
   const textColor = darkMode ? 'text-[#E3E3E3]' : 'text-[#202124]';
   const subTextColor = darkMode ? 'text-white/65' : 'text-[#5f6368]';
@@ -106,6 +134,7 @@ export default function LoginScreen({
       setByokFeedback(parsed.error || 'Client ID inválido.');
       return;
     }
+    preloadGoogleIdentityScript();
     saveByokGoogleOAuthConfig({
       enabled: true,
       clientId: parsed.clientId,
@@ -131,6 +160,7 @@ export default function LoginScreen({
         setByokFeedback(parsed.error || 'Arquivo JSON sem Client ID OAuth válido.');
         return;
       }
+      preloadGoogleIdentityScript();
       saveByokGoogleOAuthConfig({
         enabled: true,
         clientId: parsed.clientId,

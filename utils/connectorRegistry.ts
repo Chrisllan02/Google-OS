@@ -8,6 +8,7 @@ import {
 export interface ConnectorAuthResult {
   account: ConnectedAccountRecord | null;
   accessToken?: string | null;
+  warning?: string;
 }
 
 export interface ServiceConnector {

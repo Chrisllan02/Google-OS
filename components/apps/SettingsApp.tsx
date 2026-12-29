@@ -88,6 +88,7 @@ import { PWAInstallButton } from '../PWAStatusBar';
 import { useOnlineStatus } from '../../hooks/usePWAInstall';
 import { isPhotoUrl, makeInitialsAvatar, resolvePreferredAvatar } from '../../utils/avatars';
 import type { ConnectedAccountRecord } from '../../utils/accountsStore';
+import { preloadGoogleIdentityScript } from '../../utils/googleGisOAuth';
 
 interface SettingsAppProps {
   onClose: () => void;
@@ -230,6 +231,7 @@ export default function SettingsApp({
     setByokOAuthWarnings(parsed.warnings);
     setByokOAuthInput(parsed.clientId);
     if (autoSave) {
+      preloadGoogleIdentityScript();
       const saved = saveByokGoogleOAuthConfig({
         enabled: true,
         clientId: parsed.clientId,
@@ -271,7 +273,11 @@ export default function SettingsApp({
     setByokOAuthError('');
     setByokOAuthWarnings([]);
     setShowByokGuide(true);
-    toast('Chave própria do Google removida. Login voltou ao modo padrão.');
+    if (cloudUser?.uid?.startsWith('byok:')) {
+      toast('Chave própria removida. Clique em "Sair de todas" e entre novamente para usar o login padrão.');
+    } else {
+      toast('Chave própria do Google removida. Login voltou ao modo padrão.');
+    }
   };
 
   const handleSaveAIConfig = (e?: React.FormEvent) => {

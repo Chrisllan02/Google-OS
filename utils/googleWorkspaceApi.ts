@@ -81,7 +81,7 @@ export function setOnWorkspaceUnauthorized(listener: ((failedAccessToken?: strin
 export { WORKSPACE_SCOPES } from './workspaceScopes';
 
 export function isScopeOrPermission401Error(errText: string): boolean {
-  return /ACCESS_TOKEN_SCOPE_INSUFFICIENT|insufficient.*scope|insufficientPermissions|insufficient authentication scopes|not authorized for|Chat app not found/i.test(
+  return /ACCESS_TOKEN_SCOPE_INSUFFICIENT|ACCESS_TOKEN_TYPE_UNSUPPORTED|SERVICE_DISABLED|PERMISSION_DENIED|API_KEY_SERVICE_BLOCKED|accessNotConfigured|insufficient.*scope|insufficientPermissions|insufficient authentication scopes|invalid_scope|does not have permission|not authorized for|has not been used in project|service has not been enabled|only available to google workspace|not a google workspace user|not supported for consumer|unsupported for consumer|Chat app not found/i.test(
     errText || '',
   );
 }
@@ -1954,8 +1954,12 @@ async function gmailBatchGetJsonRemote<T>(
       );
 
       if (res.status === 401) {
-        unauthorizedListener?.(accessToken);
-        throw new GoogleApiAuthError();
+        const errText = await res.text().catch(() => '');
+        if (!isScopeOrPermission401Error(errText)) {
+          unauthorizedListener?.(accessToken);
+          throw new GoogleApiAuthError();
+        }
+        throw new Error(`Batch HTTP 401: ${errText || 'Permissão insuficiente.'}`);
       }
       if (!res.ok) {
         const errText = await res.text().catch(() => '');
@@ -1981,8 +1985,11 @@ async function gmailBatchGetJsonRemote<T>(
           const part = byIndex.get(i);
           if (!part) continue;
           if (part.status === 401) {
-            unauthorizedListener?.(accessToken);
-            throw new GoogleApiAuthError();
+            if (!isScopeOrPermission401Error(part.errorText || '')) {
+              unauthorizedListener?.(accessToken);
+              throw new GoogleApiAuthError();
+            }
+            continue;
           }
           if (isQuotaOrRateLimitResponse(part.status, part.errorText || '')) {
             throw new GoogleApiQuotaError(part.status, part.retryAfterSec);
@@ -4922,7 +4929,7 @@ async function googleChatRequest(
     }
     const errText = await res.text().catch(() => '');
     if (res.status === 401) {
-      if (/scope|permission|insufficient|chat app|not authorized/i.test(errText)) {
+      if (isScopeOrPermission401Error(errText) || /scope|permission|insufficient|chat app|not authorized/i.test(errText)) {
         throw new GoogleChatPermissionError();
       }
       unauthorizedListener?.(accessToken);

@@ -53,7 +53,10 @@ import {
 } from './utils/dockConfig';
 import { askGemini, GeminiUnavailableError } from "./utils/gemini";
 import {
+  auth,
+  ensureFreshWorkspaceTokens,
   fetchGoogleProfilePhoto,
+  getAccountSessionPersistence,
   hasWorkspaceAccessToken,
   isWorkspaceTokenExpired,
   signInWithGoogle,
@@ -63,6 +66,7 @@ import {
   subscribeTokenExpiry,
   waitForPendingAccountRemovals,
 } from './utils/firebase';
+import { isServerOAuthAvailable } from './utils/serverOAuth';
 import {
   extractFirebaseUserPhotoUrl,
   isPhotoUrl,
@@ -166,6 +170,7 @@ export default function App() {
   const [profileAvatarFailed, setProfileAvatarFailed] = useState(false);
   const [hasWorkspaceToken, setHasWorkspaceToken] = useState<boolean>(() => hasWorkspaceAccessToken());
   const [workspaceTokenExpired, setWorkspaceTokenExpired] = useState<boolean>(false);
+  const [persistencePromptDismissed, setPersistencePromptDismissed] = useState<boolean>(false);
   const [authBusy, setAuthBusy] = useState(false);
   const [connectedAccounts, setConnectedAccounts] = useState<ConnectedAccountRecord[]>(() =>
     bridge.getConnectedAccounts({ provider: 'google' }),
@@ -450,7 +455,26 @@ export default function App() {
       setConnectedAccounts(googleAccounts);
       const hasAny = hasWorkspaceAccessToken();
       setHasWorkspaceToken(hasAny);
-      if (hasAny) setWorkspaceTokenExpired(false);
+      if (hasAny) {
+        setWorkspaceTokenExpired(false);
+        // If a child app connected a Google account while in guest mode, exit guest bypass cleanly.
+        const activeAccount = googleAccounts.find((a) => a.status === 'connected');
+        if (activeAccount && !cloudUserRef.current) {
+          const displayName = activeAccount.name || activeAccount.email.split('@')[0] || 'Usuário';
+          setCloudUser({
+            uid: activeAccount.externalId || `byok:${activeAccount.id}`,
+            name: displayName,
+            email: activeAccount.email,
+            avatar: resolvePreferredAvatar([activeAccount.avatar], displayName),
+          });
+          setGuestBypass(false);
+          try {
+            window.sessionStorage.removeItem('google_os_guest_session_v1');
+          } catch {
+            // ignore storage errors
+          }
+        }
+      }
     }, { provider: 'google' });
     return () => {
       unsubscribe();
@@ -461,13 +485,24 @@ export default function App() {
 
   useEffect(() => {
     if (!hasWorkspaceToken) return;
+    let cancelled = false;
     const timer = setInterval(() => {
-      if (isWorkspaceTokenExpired()) {
-        setHasWorkspaceToken(false);
-        setWorkspaceTokenExpired(true);
-      }
+      if (!isWorkspaceTokenExpired()) return;
+      void ensureFreshWorkspaceTokens().then((stillValid) => {
+        if (cancelled) return;
+        if (stillValid) {
+          setHasWorkspaceToken(true);
+          setWorkspaceTokenExpired(false);
+        } else {
+          setHasWorkspaceToken(false);
+          setWorkspaceTokenExpired(true);
+        }
+      });
     }, 60_000);
-    return () => clearInterval(timer);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
   }, [hasWorkspaceToken]);
 
   const handleContinueWithoutAccount = () => {
@@ -492,10 +527,16 @@ export default function App() {
   };
 
   const handleGoogleSignIn = async () => {
+    // If a primary Firebase user is already signed in (and not in BYOK mode), add/reconnect an account
+    // instead of overwriting cloudUser with a secondary account's identity.
+    if (auth.currentUser && !hasActiveByokGoogleClientId()) {
+      await handleAddGoogleAccount();
+      return;
+    }
     setAuthBusy(true);
     setLoginError('');
     try {
-      const { user, accessToken, account } = await signInWithGoogle();
+      const { user, accessToken, account, warning } = await signInWithGoogle();
       const displayName = user.displayName || user.email?.split('@')[0] || 'Usuário';
       let photoUrl = extractFirebaseUserPhotoUrl(user);
       if (!photoUrl && account && isPhotoUrl(account.avatar)) {
@@ -512,6 +553,7 @@ export default function App() {
       };
       setCloudUser(profile);
       setGuestBypass(false);
+      setPersistencePromptDismissed(false);
       try {
         window.sessionStorage.removeItem('google_os_guest_session_v1');
       } catch {
@@ -523,9 +565,11 @@ export default function App() {
       const hydrated = await bridge.hydrateFromCloud(profile);
       setData(hydrated);
       addToast(
-        accessToken
-          ? `Conta Google conectada (${user.email}). Dados sincronizados direto no seu navegador.`
-          : `Conectado como ${user.displayName || user.email}.`,
+        warning
+          ? warning
+          : accessToken
+            ? `Conta Google conectada (${user.email}). Dados sincronizados direto no seu navegador.`
+            : `Conectado como ${user.displayName || user.email}.`,
       );
       setShowProfileMenu(false);
     } catch (err) {
@@ -795,7 +839,9 @@ export default function App() {
           setHasWorkspaceToken(tokenNow);
           if (tokenNow) setWorkspaceTokenExpired(false);
           const email = res.account?.email;
-          if (loginHint && email && normalizeAccountId(email) !== normalizeAccountId(loginHint)) {
+          if (res.warning) {
+              addToast(res.warning);
+          } else if (loginHint && email && normalizeAccountId(email) !== normalizeAccountId(loginHint)) {
               addToast(`Você entrou com ${email}. A conta ${loginHint} continua desconectada.`);
           } else {
               addToast(
@@ -1627,6 +1673,43 @@ export default function App() {
           </button>
         </div>
       )}
+
+      {cloudUser &&
+        !workspaceTokenExpired &&
+        hasWorkspaceToken &&
+        !persistencePromptDismissed &&
+        !cloudUser.uid.startsWith('byok:') &&
+        isServerOAuthAvailable() &&
+        getAccountSessionPersistence(cloudUser.email) === 'temporary' && (
+          <div
+            role="status"
+            data-testid="primary-account-persistence-banner"
+            className={`fixed top-16 right-3 sm:right-6 z-[70] max-w-[calc(100vw-24px)] flex items-center gap-2.5 px-3.5 py-2.5 rounded-2xl border shadow-xl backdrop-blur-xl text-xs ${
+              darkMode
+                ? 'bg-[#202124]/95 border-[#8ab4f8]/35 text-white'
+                : 'bg-white/95 border-[#1A73E8]/30 text-[#202124]'
+            }`}
+          >
+            <RefreshCw size={15} className="text-[#1A73E8] dark:text-[#8ab4f8] shrink-0" />
+            <span className="font-medium">Ative a renovação automática para manter {cloudUser.email} conectada sem expirar.</span>
+            <button
+              type="button"
+              disabled={authBusy}
+              onClick={() => void handleAddGoogleAccount(cloudUser.email)}
+              className="px-3 py-1.5 rounded-full bg-[#1A73E8] hover:bg-[#1557B0] text-white font-semibold whitespace-nowrap transition-colors disabled:opacity-60 cursor-pointer"
+            >
+              {authBusy ? 'Ativando...' : 'Ativar renovação'}
+            </button>
+            <button
+              type="button"
+              aria-label="Dispensar sugestão de renovação automática"
+              onClick={() => setPersistencePromptDismissed(true)}
+              className={`p-1 rounded-full cursor-pointer ${darkMode ? 'hover:bg-white/10 text-white/60' : 'hover:bg-black/5 text-black/50'}`}
+            >
+              <X size={14} />
+            </button>
+          </div>
+        )}
 
       <div
         aria-hidden={aiMode || undefined}

@@ -1529,15 +1529,52 @@ test('buildCalendarCreateRequest emits sendUpdates, focusTimeProperties, and ext
   });
 });
 
-test('isScopeOrPermission401Error distinguishes insufficient scope 401 from expired/invalid credential 401', () => {
+test('isScopeOrPermission401Error distinguishes insufficient scope/service 401 from expired/invalid credential 401', () => {
   assert.equal(
     isScopeOrPermission401Error('{"error":{"code":401,"message":"Request had insufficient authentication scopes.","status":"PERMISSION_DENIED","details":[{"reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}'),
+    true,
+  );
+  assert.equal(
+    isScopeOrPermission401Error('{"error":{"code":401,"message":"Google Chat API has not been used in project 123 or it is disabled.","status":"SERVICE_DISABLED"}}'),
+    true,
+  );
+  assert.equal(
+    isScopeOrPermission401Error('{"error":{"code":401,"message":"This API is only available to Google Workspace users."}}'),
     true,
   );
   assert.equal(
     isScopeOrPermission401Error('{"error":{"code":401,"message":"Invalid Credentials","status":"UNAUTHENTICATED"}}'),
     false,
   );
+});
+
+test('batchGetGmailThreadsRemote does not fire unauthorized callback on scope/permission 401 responses', async () => {
+  const { batchGetGmailThreadsRemote } = await import('./googleWorkspaceApi');
+  const origFetch = globalThis.fetch;
+  let unauthorizedCalled = false;
+  setOnWorkspaceUnauthorized(() => {
+    unauthorizedCalled = true;
+  });
+  try {
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      if (String(input).includes('/batch/gmail/v1')) {
+        return new Response(
+          '{"error":{"code":401,"message":"Request had insufficient authentication scopes.","details":[{"reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}',
+          { status: 401 },
+        );
+      }
+      return new Response(
+        '{"error":{"code":401,"message":"Request had insufficient authentication scopes.","details":[{"reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}',
+        { status: 401 },
+      );
+    }) as typeof fetch;
+
+    await batchGetGmailThreadsRemote('valid-token', [{ id: 'thr-1' }], { format: 'metadata' }).catch(() => undefined);
+    assert.equal(unauthorizedCalled, false, 'Permission/scope 401 must never wipe a valid OAuth token');
+  } finally {
+    globalThis.fetch = origFetch;
+    setOnWorkspaceUnauthorized(null);
+  }
 });
 
 

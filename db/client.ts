@@ -50,6 +50,46 @@ export function getNeonStatus(env: NeonEnvSource = process.env): NeonConfigSumma
   return getNeonConfigSummary(env);
 }
 
+/**
+ * Executes a tenant-scoped operation with `app.current_uid` set inside a local transaction when
+ * supported by the underlying Drizzle/Neon client, ensuring PostgreSQL RLS policies in
+ * `0001_oauth_and_rls.sql` work even under restricted (non-owner) database roles.
+ */
+export async function withTenantRls<T>(
+  db: WorkspaceNeonDb,
+  ownerUid: string,
+  operation: (txDb: WorkspaceNeonDb) => Promise<T>,
+): Promise<T> {
+  const cleanUid = (ownerUid || '').trim();
+  if (!cleanUid) {
+    return operation(db);
+  }
+  const maybeTx = db as unknown as {
+    transaction?: <R>(fn: (tx: WorkspaceNeonDb) => Promise<R>) => Promise<R>;
+    execute?: (query: unknown) => Promise<unknown>;
+  };
+  if (typeof maybeTx.transaction === 'function') {
+    try {
+      return await maybeTx.transaction(async (tx) => {
+        const txExec = tx as unknown as { execute?: (query: unknown) => Promise<unknown> };
+        if (typeof txExec.execute === 'function') {
+          const { sql: drizzleSql } = await import('drizzle-orm');
+          await txExec.execute(drizzleSql`SELECT set_config('app.current_uid', ${cleanUid}, true)`);
+        }
+        return operation(tx);
+      });
+    } catch (err) {
+      // neon-http only supports batch transactions without interactive async callbacks;
+      // fall through gracefully to parameterized owner_uid filtering on HTTP driver.
+      const msg = err instanceof Error ? err.message : '';
+      if (!/transaction|interactive|neon-http|batch/i.test(msg)) {
+        throw err;
+      }
+    }
+  }
+  return operation(db);
+}
+
 export function resetNeonClientCacheForTests(): void {
   globalThis._workspaceNeonClient = undefined;
 }

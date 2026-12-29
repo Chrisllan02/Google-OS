@@ -342,3 +342,259 @@ test('invalid_client on refresh is a server problem and does not mark the accoun
   assert.equal(accounts[0].status, 'error');
   assert.deepEqual(statusUpdates.map((u) => u.status), ['connected']);
 });
+
+test('handleGoogleOAuthTokens persists rotated refresh_token and coalesces concurrent refreshes', async () => {
+  const { repo, store } = createInMemoryOAuthRepo();
+  const encrypted = encryptSecret('1//rt-initial', TEST_ENC_KEY, 'uid-rot::google::rot@empresa.com', 1);
+  await repo.upsertConnection({
+    ownerUid: 'uid-rot',
+    ownerEmail: 'rot@empresa.com',
+    email: 'rot@empresa.com',
+    scopes: ['openid', 'email'],
+    refreshTokenCiphertext: encrypted.ciphertext,
+    iv: encrypted.iv,
+    authTag: encrypted.authTag,
+    keyVersion: 1,
+  });
+  const initialCiphertext = store.get('uid-rot::rot@empresa.com')?.refreshTokenCiphertext;
+
+  let upstreamCalls = 0;
+  const fetchImpl: typeof fetch = (async () => {
+    upstreamCalls += 1;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    return new Response(
+      JSON.stringify({
+        access_token: 'ya29.rotated-access',
+        refresh_token: '1//rt-rotated-new',
+        expires_in: 3599,
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  }) as typeof fetch;
+
+  const verify = async () => ({ uid: 'uid-rot', email: 'rot@empresa.com', emailVerified: true });
+  const [res1, res2] = await Promise.all([
+    handleGoogleOAuthTokens(
+      { method: 'POST', headers: VALID_HEADERS, body: {}, ip: '10.2.0.3' },
+      { verifyToken: verify, env: TEST_ENV, repo, fetchImpl },
+    ),
+    handleGoogleOAuthTokens(
+      { method: 'POST', headers: VALID_HEADERS, body: {}, ip: '10.2.0.4' },
+      { verifyToken: verify, env: TEST_ENV, repo, fetchImpl },
+    ),
+  ]);
+
+  assert.equal(res1.status, 200);
+  assert.equal(res2.status, 200);
+  assert.equal(upstreamCalls, 1, 'Concurrent refreshes for the same account must share a single Google token request');
+  const updatedCiphertext = store.get('uid-rot::rot@empresa.com')?.refreshTokenCiphertext;
+  assert.ok(updatedCiphertext);
+  assert.notEqual(updatedCiphertext, initialCiphertext, 'Rotated refresh_token must be encrypted and persisted');
+});
+
+test('handleGoogleOAuthStart uses prompt=consent when loginHint is provided to avoid redundant account picker', async () => {
+  const { repo } = createInMemoryOAuthRepo();
+  const withHint = await handleGoogleOAuthStart(
+    { method: 'POST', headers: VALID_HEADERS, body: { loginHint: 'user@empresa.com' }, ip: '10.2.0.5' },
+    { verifyToken: mockVerifyOk, env: TEST_ENV, repo },
+  );
+  assert.equal(withHint.status, 200);
+  const hintUrl = new URL(String(withHint.body?.authUrl || ''));
+  assert.equal(hintUrl.searchParams.get('prompt'), 'consent');
+  assert.equal(hintUrl.searchParams.get('login_hint'), 'user@empresa.com');
+
+  const withoutHint = await handleGoogleOAuthStart(
+    { method: 'POST', headers: VALID_HEADERS, body: {}, ip: '10.2.0.6' },
+    { verifyToken: mockVerifyOk, env: TEST_ENV, repo },
+  );
+  assert.equal(withoutHint.status, 200);
+  const noHintUrl = new URL(String(withoutHint.body?.authUrl || ''));
+  assert.equal(noHintUrl.searchParams.get('prompt'), 'consent select_account');
+});
+
+test('concurrent OAuth popups use isolated per-flow PKCE cookies and never collide', async () => {
+  const { repo } = createInMemoryOAuthRepo();
+  const now = 1_800_100_000_000;
+
+  const startA = await handleGoogleOAuthStart(
+    { method: 'POST', headers: VALID_HEADERS, body: { loginHint: 'a@empresa.com' }, ip: '10.2.0.10' },
+    { verifyToken: mockVerifyOk, env: TEST_ENV, repo, nowMs: () => now },
+  );
+  const startB = await handleGoogleOAuthStart(
+    { method: 'POST', headers: VALID_HEADERS, body: { loginHint: 'b@empresa.com' }, ip: '10.2.0.10' },
+    { verifyToken: mockVerifyOk, env: TEST_ENV, repo, nowMs: () => now + 10 },
+  );
+
+  assert.equal(startA.status, 200);
+  assert.equal(startB.status, 200);
+  const cookieA = String(startA.headers?.['Set-Cookie'] || '').split(';')[0];
+  const cookieB = String(startB.headers?.['Set-Cookie'] || '').split(';')[0];
+  const nameA = cookieA.split('=')[0];
+  const nameB = cookieB.split('=')[0];
+  assert.match(nameA, /^google_os_oauth_tx_[A-Za-z0-9_-]+$/);
+  assert.match(nameB, /^google_os_oauth_tx_[A-Za-z0-9_-]+$/);
+  assert.notEqual(nameA, nameB, 'Each OAuth start must receive its own isolated PKCE cookie');
+
+  const stateA = new URL(String(startA.body?.authUrl || '')).searchParams.get('state') || '';
+  const stateB = new URL(String(startB.body?.authUrl || '')).searchParams.get('state') || '';
+
+  const makeMockFetch = (email: string): typeof fetch =>
+    (async (url: string | URL | Request) => {
+      const u = String(url);
+      if (u.includes('oauth2.googleapis.com/token')) {
+        return new Response(
+          JSON.stringify({ access_token: `ya29.${email}`, refresh_token: `1//rt-${email}`, expires_in: 3600 }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({ email, name: email }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch;
+
+  // Browser sends both cookies simultaneously; callback B finishes before callback A.
+  const combinedCookies = `${cookieA}; ${cookieB}`;
+  const cbB = await handleGoogleOAuthCallback(
+    {
+      method: 'GET',
+      url: `/api/auth/google/callback?code=code-b&state=${encodeURIComponent(stateB)}`,
+      headers: { host: 'localhost:5173', cookie: combinedCookies },
+      ip: '10.2.0.10',
+    },
+    { env: TEST_ENV, repo, fetchImpl: makeMockFetch('b@empresa.com'), nowMs: () => now + 5_000 },
+  );
+  const cbA = await handleGoogleOAuthCallback(
+    {
+      method: 'GET',
+      url: `/api/auth/google/callback?code=code-a&state=${encodeURIComponent(stateA)}`,
+      headers: { host: 'localhost:5173', cookie: combinedCookies },
+      ip: '10.2.0.10',
+    },
+    { env: TEST_ENV, repo, fetchImpl: makeMockFetch('a@empresa.com'), nowMs: () => now + 6_000 },
+  );
+
+  assert.equal(cbB.status, 200);
+  assert.equal(cbA.status, 200);
+  assert.ok(cbA.html?.includes('google-os-oauth-popup-v1'), 'Callback HTML should include BroadcastChannel fallback');
+});
+
+test('HTTPS requests set SameSite=None; Secure; Partitioned cookies while localhost HTTP uses SameSite=Lax', async () => {
+  const { repo } = createInMemoryOAuthRepo();
+  const httpsRes = await handleGoogleOAuthStart(
+    {
+      method: 'POST',
+      headers: {
+        host: 'googleos.example.com',
+        origin: 'https://googleos.example.com',
+        'x-forwarded-proto': 'https',
+        'x-requested-with': 'GoogleOS',
+        authorization: 'Bearer valid-firebase-jwt',
+      },
+      body: { loginHint: 'pessoal@gmail.com' },
+      ip: '10.2.0.11',
+    },
+    { verifyToken: mockVerifyOk, env: TEST_ENV, repo },
+  );
+  assert.equal(httpsRes.status, 200);
+  const httpsCookie = String(httpsRes.headers?.['Set-Cookie'] || '');
+  assert.ok(httpsCookie.includes('SameSite=None'));
+  assert.ok(httpsCookie.includes('Secure'));
+  assert.ok(httpsCookie.includes('Partitioned'));
+
+  // Gmail consumer login hint should omit Workspace-only Chat/Directory scopes
+  const scopeStr = new URL(String(httpsRes.body?.authUrl || '')).searchParams.get('scope') || '';
+  assert.equal(scopeStr.includes('chat.spaces'), false);
+  assert.equal(scopeStr.includes('directory.readonly'), false);
+
+  const httpRes = await handleGoogleOAuthStart(
+    { method: 'POST', headers: VALID_HEADERS, body: { loginHint: 'work@empresa.com' }, ip: '10.2.0.12' },
+    { verifyToken: mockVerifyOk, env: TEST_ENV, repo },
+  );
+  assert.equal(httpRes.status, 200);
+  const httpCookie = String(httpRes.headers?.['Set-Cookie'] || '');
+  assert.ok(httpCookie.includes('SameSite=Lax'));
+  const corpScopeStr = new URL(String(httpRes.body?.authUrl || '')).searchParams.get('scope') || '';
+  assert.ok(corpScopeStr.includes('chat.spaces'));
+});
+
+test('callback without refresh_token warns when no vault row exists and preserves persistence when vault row exists', async () => {
+  const { repo } = createInMemoryOAuthRepo();
+  const now = 1_800_200_000_000;
+
+  const runCallback = async (email: string, withRefreshToken: boolean) => {
+    const startRes = await handleGoogleOAuthStart(
+      { method: 'POST', headers: VALID_HEADERS, body: { loginHint: email }, ip: '10.2.0.13' },
+      { verifyToken: mockVerifyOk, env: TEST_ENV, repo, nowMs: () => now },
+    );
+    const cookiePair = String(startRes.headers?.['Set-Cookie'] || '').split(';')[0];
+    const state = new URL(String(startRes.body?.authUrl || '')).searchParams.get('state') || '';
+    const mockFetch: typeof fetch = (async (url: string | URL | Request) => {
+      if (String(url).includes('oauth2.googleapis.com/token')) {
+        return new Response(
+          JSON.stringify({
+            access_token: 'ya29.temp-token',
+            ...(withRefreshToken ? { refresh_token: '1//rt-saved' } : {}),
+            expires_in: 3600,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ email, name: 'Test User' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    return handleGoogleOAuthCallback(
+      {
+        method: 'GET',
+        url: `/api/auth/google/callback?code=code-1&state=${encodeURIComponent(state)}`,
+        headers: { host: 'localhost:5173', cookie: cookiePair },
+        ip: '10.2.0.13',
+      },
+      { env: TEST_ENV, repo, fetchImpl: mockFetch, nowMs: () => now + 2_000 },
+    );
+  };
+
+  // First connect without refresh_token -> persistent: false + warning
+  const firstRes = await runCallback('norefresh@empresa.com', false);
+  assert.equal(firstRes.status, 200);
+  assert.ok(firstRes.html?.includes('"persistent":false'));
+  assert.ok(firstRes.html?.includes('"warning":'));
+
+  // Connect with refresh_token -> stored in vault
+  const secondRes = await runCallback('saved@empresa.com', true);
+  assert.equal(secondRes.status, 200);
+  assert.ok(secondRes.html?.includes('"persistent":true'));
+
+  // Reconnect same account without a new refresh_token -> existing vault row preserves persistent: true
+  const thirdRes = await runCallback('saved@empresa.com', false);
+  assert.equal(thirdRes.status, 200);
+  assert.ok(thirdRes.html?.includes('"persistent":true'));
+});
+
+test('GET /api/auth/google/token returns capability probe without requiring auth or leaking secrets', async () => {
+  const { repo } = createInMemoryOAuthRepo();
+  const baseHeaders = {
+    host: 'localhost:5173',
+    origin: 'http://localhost:5173',
+    'x-requested-with': 'GoogleOS',
+  };
+
+  const configuredRes = await handleGoogleOAuthTokens(
+    { method: 'GET', headers: baseHeaders, ip: '10.2.0.20' },
+    { env: TEST_ENV, repo },
+  );
+  assert.equal(configuredRes.status, 200);
+  assert.deepEqual(configuredRes.body, { configured: true, mode: 'neon-oauth' });
+
+  const unconfiguredRes = await handleGoogleOAuthTokens(
+    { method: 'GET', headers: baseHeaders, ip: '10.2.0.21' },
+    { env: {}, repo: null },
+  );
+  assert.equal(unconfiguredRes.status, 200);
+  assert.deepEqual(unconfiguredRes.body, { configured: false, mode: 'client-popup' });
+});
+
+

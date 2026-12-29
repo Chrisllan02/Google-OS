@@ -11,7 +11,7 @@ import {
   type UpsertOAuthConnectionInput,
 } from '../../db/repositories/oauthRepository.ts';
 import { createSlidingWindowRateLimiter, withTimeout } from '../../utils/perfUtils.ts';
-import { WORKSPACE_SCOPES } from '../../utils/workspaceScopes.ts';
+import { getWorkspaceScopesForAccount } from '../../utils/workspaceScopes.ts';
 import {
   extractBearerToken,
   isSameOriginRequest,
@@ -32,6 +32,7 @@ import {
 } from './tokenCrypto.ts';
 
 const OAUTH_COOKIE_NAME = 'google_os_oauth_tx';
+const OAUTH_POPUP_CHANNEL_NAME = 'google-os-oauth-popup-v1';
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
 const GOOGLE_AUTH_ENDPOINT = 'https://accounts.google.com/o/oauth2/v2/auth';
 const GOOGLE_TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token';
@@ -173,15 +174,27 @@ function parseCookies(cookieHeader: string): Record<string, string> {
   return out;
 }
 
-function buildSetCookieHeader(value: string, secure: boolean, maxAgeSec: number): string {
+function buildFlowCookieName(nonce?: string): string {
+  const suffix = (nonce || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 12);
+  return suffix ? `${OAUTH_COOKIE_NAME}_${suffix}` : OAUTH_COOKIE_NAME;
+}
+
+function buildSetCookieHeader(
+  value: string,
+  secure: boolean,
+  maxAgeSec: number,
+  cookieName = OAUTH_COOKIE_NAME,
+): string {
   const parts = [
-    `${OAUTH_COOKIE_NAME}=${encodeURIComponent(value)}`,
+    `${cookieName}=${encodeURIComponent(value)}`,
     'HttpOnly',
-    'SameSite=Lax',
+    secure ? 'SameSite=None' : 'SameSite=Lax',
     'Path=/api/auth/google',
     `Max-Age=${maxAgeSec}`,
   ];
-  if (secure) parts.push('Secure');
+  if (secure) {
+    parts.push('Secure', 'Partitioned');
+  }
   return parts.join('; ');
 }
 
@@ -203,6 +216,7 @@ function renderPopupResultHtml(
   const scriptNonce = generateOpaqueNonce(16);
   const safePayloadJson = JSON.stringify(payload).replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
   const safeOriginJson = JSON.stringify(targetOrigin).replace(/</g, '\\u003c');
+  const safeChannelJson = JSON.stringify(OAUTH_POPUP_CHANNEL_NAME);
   const csp = `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${scriptNonce}'; base-uri 'none'; form-action 'none'`;
   const html = `<!doctype html>
 <html lang="pt-BR">
@@ -223,9 +237,17 @@ function renderPopupResultHtml(
   </div>
   <script nonce="${scriptNonce}">
     (function () {
+      var payload = ${safePayloadJson};
       try {
         if (window.opener && !window.opener.closed) {
-          window.opener.postMessage(${safePayloadJson}, ${safeOriginJson});
+          window.opener.postMessage(payload, ${safeOriginJson});
+        }
+      } catch (e) {}
+      try {
+        if (typeof BroadcastChannel === 'function') {
+          var ch = new BroadcastChannel(${safeChannelJson});
+          ch.postMessage(payload);
+          setTimeout(function () { try { ch.close(); } catch (e) {} }, 150);
         }
       } catch (e) {}
       setTimeout(function () { window.close(); }, 350);
@@ -335,14 +357,16 @@ export async function handleGoogleOAuthStart(
   );
   const cookieValue = Buffer.from(JSON.stringify(encryptedTx), 'utf8').toString('base64url');
   const secureCookie = origin.startsWith('https://');
+  const flowCookieName = buildFlowCookieName(nonce);
+  const scopesForAccount = getWorkspaceScopesForAccount(loginHint);
 
   const params = new URLSearchParams({
     client_id: cfg.clientId,
     redirect_uri: redirectUri,
     response_type: 'code',
-    scope: ['openid', 'email', 'profile', ...WORKSPACE_SCOPES].join(' '),
+    scope: ['openid', 'email', 'profile', ...scopesForAccount].join(' '),
     access_type: 'offline',
-    prompt: 'consent select_account',
+    prompt: loginHint ? 'consent' : 'consent select_account',
     include_granted_scopes: 'true',
     state,
     code_challenge: codeChallenge,
@@ -355,7 +379,7 @@ export async function handleGoogleOAuthStart(
   return {
     status: 200,
     headers: {
-      'Set-Cookie': buildSetCookieHeader(cookieValue, secureCookie, Math.floor(OAUTH_STATE_TTL_MS / 1000)),
+      'Set-Cookie': buildSetCookieHeader(cookieValue, secureCookie, Math.floor(OAUTH_STATE_TTL_MS / 1000), flowCookieName),
     },
     body: {
       configured: true,
@@ -413,6 +437,8 @@ export async function handleGoogleOAuthCallback(
 
   const verifiedState = verifyOAuthState(stateParam, cfg.stateSigningKey, now);
   const targetOrigin = verifiedState?.origin || fallbackOrigin;
+  const flowCookieName = verifiedState?.nonce ? buildFlowCookieName(verifiedState.nonce) : OAUTH_COOKIE_NAME;
+  const clearFlowCookieHeader = buildSetCookieHeader('', secureCookie, 0, flowCookieName);
 
   if (oauthError) {
     const rendered = renderPopupResultHtml(
@@ -426,7 +452,7 @@ export async function handleGoogleOAuthCallback(
       html: rendered.html,
       headers: {
         'Content-Security-Policy': rendered.csp,
-        'Set-Cookie': clearCookieHeader,
+        'Set-Cookie': clearFlowCookieHeader,
       },
     };
   }
@@ -443,13 +469,13 @@ export async function handleGoogleOAuthCallback(
       html: rendered.html,
       headers: {
         'Content-Security-Policy': rendered.csp,
-        'Set-Cookie': clearCookieHeader,
+        'Set-Cookie': clearFlowCookieHeader,
       },
     };
   }
 
   const cookies = parseCookies(readHeader(req.headers, 'cookie'));
-  const rawTxCookie = cookies[OAUTH_COOKIE_NAME];
+  const rawTxCookie = cookies[flowCookieName] || cookies[OAUTH_COOKIE_NAME];
   if (!rawTxCookie) {
     const rendered = renderPopupResultHtml(
       targetOrigin,
@@ -462,7 +488,7 @@ export async function handleGoogleOAuthCallback(
       html: rendered.html,
       headers: {
         'Content-Security-Policy': rendered.csp,
-        'Set-Cookie': clearCookieHeader,
+        'Set-Cookie': clearFlowCookieHeader,
       },
     };
   }
@@ -593,6 +619,7 @@ export async function handleGoogleOAuthCallback(
     const expiresAtMs = now + expiresInSec * 1000;
     const grantedScopes = (tokenJson.scope || '').split(/\s+/).filter(Boolean);
 
+    let isPersistent = false;
     if (tokenJson.refresh_token) {
       const encryptedRefresh = encryptSecret(
         tokenJson.refresh_token,
@@ -613,6 +640,7 @@ export async function handleGoogleOAuthCallback(
         keyVersion: encryptedRefresh.keyVersion,
         accessTokenExpiresAtMs: expiresAtMs,
       });
+      isPersistent = true;
     } else {
       // Google may omit refresh_token if the user already granted offline access earlier;
       // keep any existing vault entry healthy if already stored.
@@ -623,15 +651,21 @@ export async function handleGoogleOAuthCallback(
           accessTokenExpiresAtMs: expiresAtMs,
           lastError: null,
         });
+        isPersistent = true;
       }
     }
+
+    const warning = isPersistent
+      ? undefined
+      : 'O Google não emitiu token de renovação automática para esta conta. A sessão ficará ativa por cerca de 1 hora.';
 
     const rendered = renderPopupResultHtml(
       targetOrigin,
       {
         type: 'google-os-oauth-complete',
         ok: true,
-        persistent: Boolean(tokenJson.refresh_token),
+        persistent: isPersistent,
+        ...(warning ? { warning } : {}),
         account: {
           id: email,
           email,
@@ -642,14 +676,16 @@ export async function handleGoogleOAuthCallback(
         },
       },
       'Conta conectada',
-      'Tudo pronto. Esta janela será fechada automaticamente.',
+      isPersistent
+        ? 'Tudo pronto com renovação automática. Esta janela será fechada.'
+        : 'Conta conectada em modo temporário (~1h). Esta janela será fechada.',
     );
     return {
       status: 200,
       html: rendered.html,
       headers: {
         'Content-Security-Policy': rendered.csp,
-        'Set-Cookie': clearCookieHeader,
+        'Set-Cookie': clearFlowCookieHeader,
       },
     };
   } catch (err) {
@@ -665,11 +701,25 @@ export async function handleGoogleOAuthCallback(
       html: rendered.html,
       headers: {
         'Content-Security-Policy': rendered.csp,
-        'Set-Cookie': clearCookieHeader,
+        'Set-Cookie': clearFlowCookieHeader,
       },
     };
   }
 }
+
+interface RefreshedAccountTokenResult {
+  accountId: string;
+  email: string;
+  name: string;
+  avatar?: string;
+  color?: string;
+  status: 'connected' | 'needs_reconnect' | 'error';
+  accessToken: string | null;
+  expiresIn: number;
+  errorCode?: string;
+}
+
+const inFlightTokenRefreshes = new Map<string, Promise<RefreshedAccountTokenResult>>();
 
 /**
  * POST /api/auth/google/token
@@ -680,7 +730,8 @@ export async function handleGoogleOAuthTokens(
   req: GoogleOAuthApiRequest,
   deps?: GoogleOAuthApiDeps,
 ): Promise<GoogleOAuthApiResult> {
-  if ((req.method || '').toUpperCase() !== 'POST') {
+  const method = (req.method || '').toUpperCase();
+  if (method !== 'POST' && method !== 'GET') {
     return { status: 405, body: { error: 'Método não permitido.' } };
   }
   if (!isSameOriginRequest(req.headers)) {
@@ -688,6 +739,24 @@ export async function handleGoogleOAuthTokens(
   }
   if (ipRateLimiter.isLimited(`ip:${req.ip || 'unknown'}`)) {
     return { status: 429, body: { error: 'Muitas requisições. Tente em instantes.' } };
+  }
+
+  // Lightweight unauthenticated capability probe so the frontend knows whether the Neon OAuth vault
+  // is active BEFORE the user clicks "Add account" or "Reconnect" (never returns user data or secrets).
+  if (method === 'GET') {
+    const env = deps?.env ?? process.env;
+    const cfg = resolveOAuthConfig(env);
+    const repo = deps?.repo !== undefined ? deps.repo : createDefaultOAuthRepo(env);
+    if (!cfg.configured || !repo) {
+      return {
+        status: 200,
+        body: { configured: false, mode: 'client-popup' },
+      };
+    }
+    return {
+      status: 200,
+      body: { configured: true, mode: 'neon-oauth' },
+    };
   }
 
   const token = extractBearerToken(req.headers);
@@ -741,94 +810,141 @@ export async function handleGoogleOAuthTokens(
 
     const settled = await Promise.allSettled(
       connections.map(async (conn) => {
-        let refreshToken: string;
-        try {
-          refreshToken = decryptSecret(
-            {
-              ciphertext: conn.refreshTokenCiphertext,
-              iv: conn.iv,
-              authTag: conn.authTag,
-            },
-            cfg.encryptionKey,
-            buildTokenAad(user.uid, conn.email),
+        const inflightKey = `${user.uid}::${conn.publicAccountId}`;
+        const existingInFlight = inFlightTokenRefreshes.get(inflightKey);
+        if (existingInFlight) {
+          return existingInFlight;
+        }
+
+        const refreshPromise: Promise<RefreshedAccountTokenResult> = (async () => {
+          let refreshToken: string;
+          try {
+            refreshToken = decryptSecret(
+              {
+                ciphertext: conn.refreshTokenCiphertext,
+                iv: conn.iv,
+                authTag: conn.authTag,
+              },
+              cfg.encryptionKey,
+              buildTokenAad(user.uid, conn.email),
+            );
+          } catch {
+            await repo.updateStatus(user.uid, conn.publicAccountId, {
+              status: 'needs_reconnect',
+              lastError: 'chave_criptografia_alterada',
+            });
+            return {
+              accountId: conn.publicAccountId,
+              email: conn.email,
+              name: conn.displayName,
+              avatar: conn.avatarUrl,
+              color: conn.color,
+              status: 'needs_reconnect' as const,
+              accessToken: null,
+              expiresIn: 0,
+              errorCode: 'chave_criptografia_alterada',
+            };
+          }
+
+          const tokenRes = await withTimeout(
+            fetchFn(GOOGLE_TOKEN_ENDPOINT, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+              body: new URLSearchParams({
+                client_id: cfg.clientId,
+                client_secret: cfg.clientSecret,
+                refresh_token: refreshToken,
+                grant_type: 'refresh_token',
+              }).toString(),
+            }),
+            UPSTREAM_TIMEOUT_MS,
+            'Tempo limite ao renovar sessão da conta Google.',
           );
-        } catch {
-          await repo.updateStatus(user.uid, conn.publicAccountId, {
-            status: 'needs_reconnect',
-            lastError: 'chave_criptografia_alterada',
-          });
+
+          const tokenJson = (await tokenRes.json()) as {
+            access_token?: string;
+            refresh_token?: string;
+            expires_in?: number;
+            scope?: string;
+            error?: string;
+          };
+
+          if (!tokenRes.ok || !tokenJson.access_token) {
+            const isRevoked =
+              tokenJson.error === 'invalid_grant' || tokenJson.error === 'unauthorized_client';
+            const errorCode = tokenJson.error || `http_${tokenRes.status}`;
+            await repo.updateStatus(user.uid, conn.publicAccountId, {
+              status: isRevoked ? 'needs_reconnect' : 'connected',
+              lastError: errorCode,
+            });
+            return {
+              accountId: conn.publicAccountId,
+              email: conn.email,
+              name: conn.displayName,
+              avatar: conn.avatarUrl,
+              color: conn.color,
+              status: isRevoked ? ('needs_reconnect' as const) : ('error' as const),
+              accessToken: null,
+              expiresIn: 0,
+              errorCode,
+            };
+          }
+
+          const expiresInSec =
+            typeof tokenJson.expires_in === 'number' && Number.isFinite(tokenJson.expires_in)
+              ? Math.max(300, Math.trunc(tokenJson.expires_in))
+              : 3300;
+          const nextExpiresAtMs = now + expiresInSec * 1000;
+
+          if (tokenJson.refresh_token && tokenJson.refresh_token !== refreshToken) {
+            const rotatedEncrypted = encryptSecret(
+              tokenJson.refresh_token,
+              cfg.encryptionKey,
+              buildTokenAad(user.uid, conn.email),
+              conn.keyVersion || 1,
+            );
+            await repo.upsertConnection({
+              ownerUid: user.uid,
+              ownerEmail: user.email || conn.email,
+              email: conn.email,
+              displayName: conn.displayName,
+              avatarUrl: conn.avatarUrl,
+              color: conn.color,
+              scopes: tokenJson.scope ? tokenJson.scope.split(/\s+/).filter(Boolean) : conn.scopes,
+              refreshTokenCiphertext: rotatedEncrypted.ciphertext,
+              iv: rotatedEncrypted.iv,
+              authTag: rotatedEncrypted.authTag,
+              keyVersion: rotatedEncrypted.keyVersion,
+              accessTokenExpiresAtMs: nextExpiresAtMs,
+            });
+          } else {
+            await repo.updateStatus(user.uid, conn.publicAccountId, {
+              status: 'connected',
+              accessTokenExpiresAtMs: nextExpiresAtMs,
+              lastError: null,
+            });
+          }
+
           return {
             accountId: conn.publicAccountId,
             email: conn.email,
             name: conn.displayName,
             avatar: conn.avatarUrl,
             color: conn.color,
-            status: 'needs_reconnect' as const,
-            accessToken: null,
-            expiresIn: 0,
+            status: 'connected' as const,
+            accessToken: tokenJson.access_token,
+            expiresIn: expiresInSec,
           };
+        })();
+
+        inFlightTokenRefreshes.set(inflightKey, refreshPromise);
+        try {
+          return await refreshPromise;
+        } finally {
+          if (inFlightTokenRefreshes.get(inflightKey) === refreshPromise) {
+            inFlightTokenRefreshes.delete(inflightKey);
+          }
         }
-
-        const tokenRes = await withTimeout(
-          fetchFn(GOOGLE_TOKEN_ENDPOINT, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: new URLSearchParams({
-              client_id: cfg.clientId,
-              client_secret: cfg.clientSecret,
-              refresh_token: refreshToken,
-              grant_type: 'refresh_token',
-            }).toString(),
-          }),
-          UPSTREAM_TIMEOUT_MS,
-          'Tempo limite ao renovar sessão da conta Google.',
-        );
-
-        const tokenJson = (await tokenRes.json()) as {
-          access_token?: string;
-          expires_in?: number;
-          error?: string;
-        };
-
-        if (!tokenRes.ok || !tokenJson.access_token) {
-          const isRevoked =
-            tokenJson.error === 'invalid_grant' || tokenJson.error === 'unauthorized_client';
-          await repo.updateStatus(user.uid, conn.publicAccountId, {
-            status: isRevoked ? 'needs_reconnect' : 'connected',
-            lastError: tokenJson.error || `http_${tokenRes.status}`,
-          });
-          return {
-            accountId: conn.publicAccountId,
-            email: conn.email,
-            name: conn.displayName,
-            avatar: conn.avatarUrl,
-            color: conn.color,
-            status: isRevoked ? ('needs_reconnect' as const) : ('error' as const),
-            accessToken: null,
-            expiresIn: 0,
-          };
-        }
-
-        const expiresInSec =
-          typeof tokenJson.expires_in === 'number' && Number.isFinite(tokenJson.expires_in)
-            ? Math.max(300, Math.trunc(tokenJson.expires_in))
-            : 3300;
-        await repo.updateStatus(user.uid, conn.publicAccountId, {
-          status: 'connected',
-          accessTokenExpiresAtMs: now + expiresInSec * 1000,
-          lastError: null,
-        });
-
-        return {
-          accountId: conn.publicAccountId,
-          email: conn.email,
-          name: conn.displayName,
-          avatar: conn.avatarUrl,
-          color: conn.color,
-          status: 'connected' as const,
-          accessToken: tokenJson.access_token,
-          expiresIn: expiresInSec,
-        };
       }),
     );
 
@@ -844,6 +960,7 @@ export async function handleGoogleOAuthTokens(
         status: 'error' as const,
         accessToken: null,
         expiresIn: 0,
+        errorCode: 'refresh_failed',
       };
     });
 

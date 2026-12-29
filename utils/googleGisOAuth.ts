@@ -3,6 +3,7 @@ import { fetchWithTimeout } from './perfUtils';
 const GIS_SCRIPT_URL = 'https://accounts.google.com/gsi/client';
 const GOOGLE_USERINFO_URL = 'https://www.googleapis.com/oauth2/v2/userinfo';
 const GIS_LOAD_TIMEOUT_MS = 12_000;
+const GIS_AUTH_TIMEOUT_MS = 120_000;
 const USERINFO_TIMEOUT_MS = 10_000;
 
 interface GisTokenResponse {
@@ -43,6 +44,19 @@ interface GoogleIdentityWindow extends Window {
 
 let gisScriptPromise: Promise<void> | null = null;
 
+function unrefTimer(timer: ReturnType<typeof setTimeout>): void {
+  const maybeNodeTimer = timer as unknown as { unref?: () => void };
+  if (typeof maybeNodeTimer?.unref === 'function') {
+    maybeNodeTimer.unref();
+  }
+}
+
+export function isGoogleIdentityScriptReady(): boolean {
+  if (typeof window === 'undefined') return false;
+  const win = window as GoogleIdentityWindow;
+  return Boolean(win.google?.accounts?.oauth2?.initTokenClient);
+}
+
 function loadGoogleIdentityScript(): Promise<void> {
   if (typeof window === 'undefined' || typeof document === 'undefined') {
     return Promise.reject(new Error('Google Identity Services requer um navegador ativo.'));
@@ -55,39 +69,49 @@ function loadGoogleIdentityScript(): Promise<void> {
 
   gisScriptPromise = new Promise<void>((resolve, reject) => {
     const existing = document.querySelector<HTMLScriptElement>(`script[src="${GIS_SCRIPT_URL}"]`);
-    const timer = window.setTimeout(() => {
+    const timer = setTimeout(() => {
       gisScriptPromise = null;
       reject(new Error('Tempo limite ao carregar o Google Identity Services. Verifique sua conexão.'));
     }, GIS_LOAD_TIMEOUT_MS);
+    unrefTimer(timer);
 
-    const onSuccess = () => {
-      window.clearTimeout(timer);
+    const onSuccess = (scriptEl?: HTMLScriptElement | null) => {
+      clearTimeout(timer);
       if (win.google?.accounts?.oauth2?.initTokenClient) {
+        if (scriptEl) scriptEl.dataset.gisStatus = 'loaded';
         resolve();
       } else {
+        if (scriptEl) scriptEl.dataset.gisStatus = 'error';
         gisScriptPromise = null;
         reject(new Error('Biblioteca de login do Google carregou sem suporte a OAuth2.'));
       }
     };
 
-    const onError = () => {
-      window.clearTimeout(timer);
+    const onError = (scriptEl?: HTMLScriptElement | null) => {
+      clearTimeout(timer);
+      if (scriptEl) scriptEl.dataset.gisStatus = 'error';
       gisScriptPromise = null;
       reject(new Error('Não foi possível carregar o script de login do Google (accounts.google.com).'));
     };
 
-    if (existing) {
-      existing.addEventListener('load', onSuccess, { once: true });
-      existing.addEventListener('error', onError, { once: true });
+    // Only attach to an existing script if it is actively loading right now.
+    // A previously failed or stale tag without initTokenClient would otherwise hang until timeout.
+    if (existing && existing.dataset.gisStatus === 'loading') {
+      existing.addEventListener('load', () => onSuccess(existing), { once: true });
+      existing.addEventListener('error', () => onError(existing), { once: true });
       return;
+    }
+    if (existing) {
+      existing.remove();
     }
 
     const script = document.createElement('script');
     script.src = GIS_SCRIPT_URL;
     script.async = true;
     script.defer = true;
-    script.onload = onSuccess;
-    script.onerror = onError;
+    script.dataset.gisStatus = 'loading';
+    script.onload = () => onSuccess(script);
+    script.onerror = () => onError(script);
     document.head.appendChild(script);
   });
 
@@ -115,6 +139,7 @@ export async function requestByokGoogleAccessToken(params: {
   scopes: readonly string[];
   loginHint?: string;
   prompt?: '' | 'none' | 'select_account' | 'consent' | 'select_account consent';
+  timeoutMs?: number;
 }): Promise<ByokGoogleAuthResult> {
   await loadGoogleIdentityScript();
   const win = window as GoogleIdentityWindow;
@@ -132,16 +157,32 @@ export async function requestByokGoogleAccessToken(params: {
     ]),
   ).join(' ');
 
+  const authTimeoutMs =
+    typeof params.timeoutMs === 'number' && Number.isFinite(params.timeoutMs) && params.timeoutMs > 0
+      ? params.timeoutMs
+      : GIS_AUTH_TIMEOUT_MS;
+
   const tokenData = await new Promise<{ accessToken: string; expiresIn: number }>((resolve, reject) => {
     let settled = false;
+    const timeoutTimer = setTimeout(() => {
+      const origin = typeof window !== 'undefined' && window.location?.origin ? window.location.origin : 'este endereço';
+      finishError(
+        new Error(
+          `O login com sua credencial OAuth expirou sem resposta do Google. Confira se ${origin} está autorizado no Google Cloud Console e tente novamente.`,
+        ),
+      );
+    }, authTimeoutMs);
+
     const finishError = (err: Error) => {
       if (settled) return;
       settled = true;
+      clearTimeout(timeoutTimer);
       reject(err);
     };
     const finishOk = (val: { accessToken: string; expiresIn: number }) => {
       if (settled) return;
       settled = true;
+      clearTimeout(timeoutTimer);
       resolve(val);
     };
 

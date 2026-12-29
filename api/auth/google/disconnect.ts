@@ -11,22 +11,28 @@ export default async function handler(
 ) {
   setApiSecurityHeaders(res);
 
-  const parsed = await readJsonBody(req, MAX_BODY_BYTES);
-  if ('error' in parsed) {
-    res.statusCode = parsed.status;
-    res.end(JSON.stringify({ error: parsed.error }));
-    return;
+  try {
+    const parsed = await readJsonBody(req, MAX_BODY_BYTES);
+    if ('error' in parsed) {
+      res.statusCode = parsed.status;
+      res.end(JSON.stringify({ error: parsed.error }));
+      return;
+    }
+
+    const ip = extractTrustedClientIp(req.headers, req.socket.remoteAddress);
+    const result = await handleGoogleOAuthDisconnect({
+      method: req.method ?? '',
+      url: req.url,
+      body: parsed.value,
+      ip,
+      headers: req.headers,
+    });
+
+    res.statusCode = result.status;
+    res.end(JSON.stringify(result.body ?? {}));
+  } catch (err) {
+    console.error('[api/auth/google/disconnect] Unhandled error:', err instanceof Error ? err.name : 'unknown');
+    res.statusCode = 500;
+    res.end(JSON.stringify({ error: 'Erro interno ao desconectar conta Google.' }));
   }
-
-  const ip = extractTrustedClientIp(req.headers, req.socket.remoteAddress);
-  const result = await handleGoogleOAuthDisconnect({
-    method: req.method ?? '',
-    url: req.url,
-    body: parsed.value,
-    ip,
-    headers: req.headers,
-  });
-
-  res.statusCode = result.status;
-  res.end(JSON.stringify(result.body ?? {}));
 }

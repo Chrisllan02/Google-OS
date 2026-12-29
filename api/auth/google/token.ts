@@ -11,22 +11,33 @@ export default async function handler(
 ) {
   setApiSecurityHeaders(res);
 
-  const parsed = await readJsonBody(req, MAX_BODY_BYTES);
-  if ('error' in parsed) {
-    res.statusCode = parsed.status;
-    res.end(JSON.stringify({ error: parsed.error }));
-    return;
+  try {
+    const method = (req.method ?? '').toUpperCase();
+    let bodyValue: unknown = undefined;
+    if (method !== 'GET') {
+      const parsed = await readJsonBody(req, MAX_BODY_BYTES);
+      if ('error' in parsed) {
+        res.statusCode = parsed.status;
+        res.end(JSON.stringify({ error: parsed.error }));
+        return;
+      }
+      bodyValue = parsed.value;
+    }
+
+    const ip = extractTrustedClientIp(req.headers, req.socket.remoteAddress);
+    const result = await handleGoogleOAuthTokens({
+      method,
+      url: req.url,
+      body: bodyValue,
+      ip,
+      headers: req.headers,
+    });
+
+    res.statusCode = result.status;
+    res.end(JSON.stringify(result.body ?? {}));
+  } catch (err) {
+    console.error('[api/auth/google/token] Unhandled error:', err instanceof Error ? err.name : 'unknown');
+    res.statusCode = 500;
+    res.end(JSON.stringify({ error: 'Erro interno ao renovar sessão Google.' }));
   }
-
-  const ip = extractTrustedClientIp(req.headers, req.socket.remoteAddress);
-  const result = await handleGoogleOAuthTokens({
-    method: req.method ?? '',
-    url: req.url,
-    body: parsed.value,
-    ip,
-    headers: req.headers,
-  });
-
-  res.statusCode = result.status;
-  res.end(JSON.stringify(result.body ?? {}));
 }

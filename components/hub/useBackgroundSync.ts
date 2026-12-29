@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { bridge, type DashboardData } from '../../utils/GASBridge';
+import { ensureFreshWorkspaceTokens } from '../../utils/firebase';
 import { SYNC_INTERVALS, nextSyncDelay, pickBackgroundChannel, type SyncChannel } from '../../utils/activityFeed';
 import { normalizeAccountId } from '../../utils/accountsStore';
 import { publishSyncStatus, readNotifyPrefs, type ChannelStatus } from './hubStore';
@@ -122,6 +123,8 @@ export function useBackgroundSync(options: {
         status[channel] = { lastOkAt: status[channel]?.lastOkAt ?? null, error: message };
       };
       try {
+        await ensureFreshWorkspaceTokens();
+        if (cancelled) return;
         const run = await runChannel(channel);
         if (cancelled) return;
         latest.current.onData(run.patch);

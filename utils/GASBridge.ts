@@ -1,6 +1,7 @@
 import { escapeHtml, isSafeImageUrl, isSafeRasterImageMime } from './sanitize';
 import { makeInitialsAvatar } from './avatars';
 import {
+  ensureFreshWorkspaceTokens,
   getAllConnectedGoogleTokens,
   getConnectedAccountIds,
   getConnectedAccountsWithStatus,
@@ -1382,12 +1383,13 @@ class GASBridge {
   ): Promise<{
     account: ConnectedAccountRecord;
     syncResult?: GmailSyncResult;
+    warning?: string;
   }> {
     const connector = getConnector(providerId);
     if (!connector) {
       throw new Error(`Conector "${providerId}" não está registrado neste aplicativo.`);
     }
-    const { account } = await connector.connect(hint, options);
+    const { account, warning } = await connector.connect(hint, options);
     if (!account) {
       throw new Error('Não foi possível concluir a conexão da conta.');
     }
@@ -1408,9 +1410,10 @@ class GASBridge {
       return {
         account,
         syncResult: syncResult.status === 'fulfilled' ? syncResult.value : undefined,
+        warning,
       };
     }
-    return { account };
+    return { account, warning };
   }
 
   async disconnectAccount(
@@ -1585,11 +1588,13 @@ class GASBridge {
   ): Promise<{
     account: GoogleAccountRecord;
     syncResult: GmailSyncResult;
+    warning?: string;
   }> {
-    const { account, syncResult } = await this.connectAccount('google', loginHint, options);
+    const { account, syncResult, warning } = await this.connectAccount('google', loginHint, options);
     return {
       account,
       syncResult: syncResult || (await this.syncGmailNow({ targetAccountId: account.id, forceFull: true, manualRetry: true })),
+      warning,
     };
   }
 
@@ -1805,6 +1810,11 @@ class GASBridge {
           },
         ];
         this.writeStoreLocalOnly('workspace_calendars_v2', defaultCalendars);
+      }
+
+      const storedGoogleAccounts = loadStoredAccounts({ provider: 'google' });
+      if (storedGoogleAccounts.some((acc) => !getWorkspaceAccessToken(acc.id))) {
+        await ensureFreshWorkspaceTokens().catch(() => false);
       }
 
       const liveTokens = getAllConnectedGoogleTokens();

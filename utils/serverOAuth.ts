@@ -28,6 +28,7 @@ export interface ServerOAuthAccountToken {
   status: 'connected' | 'needs_reconnect' | 'error';
   accessToken: string | null;
   expiresIn: number;
+  errorCode?: string;
 }
 
 export interface ServerOAuthPopupResult {
@@ -36,6 +37,7 @@ export interface ServerOAuthPopupResult {
   persistent?: boolean;
   cancelled?: boolean;
   error?: string;
+  warning?: string;
   account?: {
     id: string;
     email: string;
@@ -53,11 +55,11 @@ function canAttemptServerOAuth(): boolean {
   return Boolean(auth.currentUser);
 }
 
-async function buildAuthHeaders(): Promise<Record<string, string> | null> {
+async function buildAuthHeaders(forceRefresh = false): Promise<Record<string, string> | null> {
   const user = auth.currentUser;
   if (!user) return null;
   try {
-    const idToken = await user.getIdToken();
+    const idToken = await user.getIdToken(forceRefresh);
     if (!idToken) return null;
     return {
       Authorization: `Bearer ${idToken}`,
@@ -86,6 +88,64 @@ async function fetchWithGuard(input: string, init: RequestInit): Promise<Respons
   }
 }
 
+async function authorizedFetchWithRetry(
+  input: string,
+  init: Omit<RequestInit, 'headers'>,
+): Promise<{ res: Response | null; missingAuth: boolean }> {
+  const headers = await buildAuthHeaders(false);
+  if (!headers) return { res: null, missingAuth: true };
+
+  let res = await fetchWithGuard(input, { ...init, headers });
+  if (res && res.status === 401) {
+    // Firebase ID tokens expire every ~60 minutes (or right after device sleep).
+    // Force-refresh once before giving up on the server OAuth vault call.
+    const freshHeaders = await buildAuthHeaders(true);
+    if (freshHeaders) {
+      res = await fetchWithGuard(input, { ...init, headers: freshHeaders });
+    }
+  }
+  return { res, missingAuth: false };
+}
+
+let probeInFlight: Promise<boolean> | null = null;
+
+/**
+ * Lightweight preflight probe (`GET /api/auth/google/token`) run on app startup so
+ * `isServerOAuthAvailable()` is already resolved BEFORE the user clicks "+ Adicionar conta" or "Reconectar".
+ */
+export async function probeServerOAuthAvailability(): Promise<boolean> {
+  if (typeof window === 'undefined' || typeof fetch !== 'function') return false;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
+  if (serverOAuthAvailability === 'available' && Date.now() >= unconfiguredUntilMs) return true;
+  if (serverOAuthAvailability === 'unavailable' && Date.now() < unconfiguredUntilMs) return false;
+  if (probeInFlight) return probeInFlight;
+
+  probeInFlight = (async () => {
+    const res = await fetchWithGuard(OAUTH_TOKEN_ENDPOINT, {
+      method: 'GET',
+      headers: { 'X-Requested-With': 'GoogleOS' },
+    });
+    if (!res || res.status === 503 || res.status === 404) return false;
+    if (!res.ok) return false;
+    try {
+      const data = (await res.json()) as { configured?: boolean };
+      if (data?.configured) {
+        serverOAuthAvailability = 'available';
+        return true;
+      }
+      serverOAuthAvailability = 'unavailable';
+      unconfiguredUntilMs = Date.now() + UNCONFIGURED_COOLDOWN_MS;
+      return false;
+    } catch {
+      return false;
+    }
+  })().finally(() => {
+    probeInFlight = null;
+  });
+
+  return probeInFlight;
+}
+
 /**
  * Fetches silently refreshed access tokens for all Google accounts stored in the server vault
  * (Neon `oauth_connections`), allowing multi-account sessions to survive page reloads (F5).
@@ -97,14 +157,12 @@ export async function fetchPersistentGoogleTokens(accountId?: string): Promise<{
   if (!canAttemptServerOAuth()) {
     return { configured: Date.now() >= unconfiguredUntilMs, accounts: [] };
   }
-  const headers = await buildAuthHeaders();
-  if (!headers) return { configured: true, accounts: [] };
 
-  const res = await fetchWithGuard(OAUTH_TOKEN_ENDPOINT, {
+  const { res, missingAuth } = await authorizedFetchWithRetry(OAUTH_TOKEN_ENDPOINT, {
     method: 'POST',
-    headers,
     body: JSON.stringify(accountId ? { accountId } : {}),
   });
+  if (missingAuth) return { configured: true, accounts: [] };
   if (res && (res.status === 503 || res.status === 404)) {
     return { configured: false, accounts: [] };
   }
@@ -168,17 +226,14 @@ export async function startServerGoogleOAuthPopup(loginHint?: string): Promise<S
     return closedByUser ? { configured: true, ok: false, cancelled: true } : result;
   };
 
-  const headers = await buildAuthHeaders();
-  if (!headers) return abort({ configured: false, ok: false });
-
-  const res = await fetchWithGuard(OAUTH_START_ENDPOINT, {
+  const { res, missingAuth } = await authorizedFetchWithRetry(OAUTH_START_ENDPOINT, {
     method: 'POST',
-    headers,
     body: JSON.stringify({
       loginHint,
       ownerEmail: auth.currentUser?.email || undefined,
     }),
   });
+  if (missingAuth) return abort({ configured: false, ok: false });
   if (!res || res.status === 503 || res.status === 404) {
     return abort({ configured: false, ok: false });
   }
@@ -203,22 +258,44 @@ export async function startServerGoogleOAuthPopup(loginHint?: string): Promise<S
   if (!authUrl || popup.closed) {
     return abort({ configured: false, ok: false });
   }
+
+  const allowedOrigins = new Set<string>([window.location.origin]);
+  try {
+    const parsedAuth = new URL(authUrl);
+    const redirectParam = parsedAuth.searchParams.get('redirect_uri');
+    if (redirectParam) {
+      allowedOrigins.add(new URL(redirectParam).origin);
+    }
+  } catch {
+    // keep window.location.origin
+  }
+
+  const navigatedAt = Date.now();
   popup.location.href = authUrl;
 
   return await new Promise<ServerOAuthPopupResult>((resolve) => {
     let settled = false;
+    let popupChannel: BroadcastChannel | null = null;
+
     const finish = (result: ServerOAuthPopupResult) => {
       if (settled) return;
       settled = true;
       window.removeEventListener('message', onMessage);
+      if (popupChannel) {
+        try {
+          popupChannel.close();
+        } catch {
+          // ignore
+        }
+        popupChannel = null;
+      }
       clearInterval(closePoll);
       clearTimeout(timeoutId);
       resolve(result);
     };
 
-    const onMessage = (event: MessageEvent) => {
-      if (event.origin !== window.location.origin) return;
-      const data = event.data as Record<string, unknown> | null;
+    const handlePayload = (rawData: unknown) => {
+      const data = rawData as Record<string, unknown> | null;
       if (!data || data.type !== 'google-os-oauth-complete') return;
       if (data.ok === true && data.account && typeof data.account === 'object') {
         const acc = data.account as Record<string, unknown>;
@@ -229,6 +306,7 @@ export async function startServerGoogleOAuthPopup(loginHint?: string): Promise<S
             configured: true,
             ok: true,
             persistent: Boolean(data.persistent),
+            warning: typeof data.warning === 'string' ? data.warning : undefined,
             account: {
               id: email,
               email,
@@ -248,14 +326,71 @@ export async function startServerGoogleOAuthPopup(loginHint?: string): Promise<S
       });
     };
 
+    const onMessage = (event: MessageEvent) => {
+      if (!allowedOrigins.has(event.origin)) return;
+      handlePayload(event.data);
+    };
+
     window.addEventListener('message', onMessage);
+
+    if (typeof BroadcastChannel === 'function') {
+      try {
+        popupChannel = new BroadcastChannel('google-os-oauth-popup-v1');
+        (popupChannel as unknown as { unref?: () => void }).unref?.();
+        popupChannel.onmessage = (event: MessageEvent) => {
+          handlePayload(event.data);
+        };
+      } catch {
+        popupChannel = null;
+      }
+    }
 
     const closePoll = setInterval(() => {
       try {
         if (popup.closed) {
           clearInterval(closePoll);
-          // The result message can arrive after the window is already reported as closed.
-          setTimeout(() => finish({ configured: true, ok: false, cancelled: true }), 700);
+          const openDurationMs = Date.now() - navigatedAt;
+          // The result message can arrive slightly after the window reports closed.
+          setTimeout(() => {
+            if (settled) return;
+            // If the popup stayed open long enough for a real OAuth flow (e.g. COOP severed window.opener),
+            // check the server vault once before assuming the user cancelled.
+            if (openDurationMs >= 2_000) {
+              void fetchPersistentGoogleTokens(loginHint)
+                .then((vault) => {
+                  if (settled) return;
+                  const normalizedHint = loginHint?.trim().toLowerCase();
+                  const recovered = vault.accounts.find(
+                    (a) =>
+                      a.status === 'connected' &&
+                      Boolean(a.accessToken) &&
+                      (!normalizedHint || a.email.toLowerCase() === normalizedHint),
+                  );
+                  if (recovered && recovered.accessToken) {
+                    finish({
+                      configured: true,
+                      ok: true,
+                      persistent: true,
+                      account: {
+                        id: recovered.accountId || recovered.email,
+                        email: recovered.email,
+                        name: recovered.name || recovered.email,
+                        avatar: recovered.avatar,
+                        accessToken: recovered.accessToken,
+                        expiresIn: recovered.expiresIn || 3300,
+                      },
+                    });
+                    return;
+                  }
+                  finish({ configured: true, ok: false, cancelled: true });
+                })
+                .catch(() => {
+                  finish({ configured: true, ok: false, cancelled: true });
+                });
+              return;
+            }
+            finish({ configured: true, ok: false, cancelled: true });
+          }, 700);
         }
       } catch {
         // ignore COOP cross-origin checks while Google page is loaded
@@ -275,11 +410,8 @@ export async function startServerGoogleOAuthPopup(loginHint?: string): Promise<S
 
 export async function disconnectServerGoogleOAuth(accountId: string): Promise<boolean> {
   if (!accountId || !canAttemptServerOAuth()) return false;
-  const headers = await buildAuthHeaders();
-  if (!headers) return false;
-  const res = await fetchWithGuard(OAUTH_DISCONNECT_ENDPOINT, {
+  const { res } = await authorizedFetchWithRetry(OAUTH_DISCONNECT_ENDPOINT, {
     method: 'DELETE',
-    headers,
     body: JSON.stringify({ accountId }),
     keepalive: true,
   });
@@ -289,6 +421,7 @@ export async function disconnectServerGoogleOAuth(accountId: string): Promise<bo
 export function resetServerOAuthCooldownForTests(): void {
   unconfiguredUntilMs = 0;
   serverOAuthAvailability = 'unknown';
+  probeInFlight = null;
 }
 
 export function resetServerOAuthAvailabilityForTests(): void {
